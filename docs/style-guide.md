@@ -176,6 +176,21 @@ Use **Complete**, **Needs attention**, **Current**, and **Not yet available**
 with the same meanings as the browser. Do not invent synonyms for workflow
 states.
 
+## Quiet default view and contextual help
+
+Keep page titles, stage labels, choices, current values, relevant results,
+required decisions, and next actions visible. Move optional explanations out
+of the default view. Use nearby question-mark help for a short explanation,
+a collapsed **About this step** section for longer page help, **Help and
+guides** for walkthroughs, and **Support details** for technical evidence.
+
+Remove repeated success messages, explanatory subtitles, and routine
+reassurance when the controls and saved state already communicate the result.
+Keep errors, missing decisions, and consequences needed for the current
+choice beside the affected controls. Reserve warning styling for those cases.
+Use the shared accessible help controls without adding a help icon to every
+row. Opening help must preserve unsaved choices and must not start a check.
+
 ## Button purpose
 
 Each actionable page or step has one filled red button for the current next

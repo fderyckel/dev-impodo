@@ -1171,7 +1171,6 @@ def build_sources_router(context: WebContext) -> APIRouter:
                 if relationship_review.complete
                 else None
             )
-            generated_plan_count = 0
             if guided_proposal is None or guided_proposal.issues:
                 relationship_scope_unchanged = bool(
                     current_scope is not None
@@ -1227,10 +1226,7 @@ def build_sources_router(context: WebContext) -> APIRouter:
                         actor=actor,
                     )
 
-                _saved_workspace_state, capture_selections = await run_local_operation(
-                    publish_complete_capture_plan
-                )
-                generated_plan_count = len(capture_selections)
+                await run_local_operation(publish_complete_capture_plan)
         except (
             ConnectorError,
             WorkspaceStateError,
@@ -1286,12 +1282,6 @@ def build_sources_router(context: WebContext) -> APIRouter:
                 "Related-data review did not produce a guided capture plan"
             )
         if guided_proposal.issues:
-            count = len(guided_proposal.issues)
-            _flash(
-                request,
-                f"Related-data review complete. Review {count} named capture-plan "
-                f"exception{'s' if count != 1 else ''}.",
-            )
             first_model = next(
                 (
                     issue.model
@@ -1309,19 +1299,6 @@ def build_sources_router(context: WebContext) -> APIRouter:
                 ),
                 status_code=303,
             )
-        if generated_plan_count:
-            message = (
-                f"Related-data review complete. Impodo prepared "
-                f"{generated_plan_count} capture plan"
-                f"{'s' if generated_plan_count != 1 else ''} automatically. "
-                "Check the summary, then continue."
-            )
-        else:
-            message = (
-                "Related-data review complete. The current capture plans "
-                "are already ready. Check the summary, then continue."
-            )
-        _flash(request, message)
         return RedirectResponse(
             f"/workspaces/{workspace_id}/sources#capture-next-action",
             status_code=303,

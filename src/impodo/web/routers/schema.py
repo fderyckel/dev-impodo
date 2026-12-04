@@ -840,7 +840,8 @@ def build_schema_router(context: WebContext) -> APIRouter:
                     read_credential_resume_action=f"/workspaces/{workspace_id}/schema/capture",
                     status_code=422,
                 )
-        _flash(request, "Odoo data is ready.")
+        if saved_workspace_state.source_mode is not SourceMode.ODOO:
+            _flash(request, "Odoo data is ready.")
         if saved_workspace_state.source_mode is SourceMode.ODOO:
             def capture_location():
                 schema = context.queries.get_odoo_schema_catalog(workspace_id)
@@ -1001,12 +1002,16 @@ def build_schema_router(context: WebContext) -> APIRouter:
                 request,
                 "Odoo changes need review. Your current work was preserved.",
             )
-        elif current is not None and current.origin is SchemaOrigin.LIVE_API:
+        elif (
+            workspace_state.source_mode is not SourceMode.ODOO
+            and current is not None
+            and current.origin is SchemaOrigin.LIVE_API
+        ):
             _flash(
                 request,
                 "Odoo details are unchanged. Your current work remains available.",
             )
-        else:
+        elif workspace_state.source_mode is not SourceMode.ODOO:
             _flash(request, "Odoo data is ready.")
         if return_to_mapping:
             return RedirectResponse(mapping_location, status_code=303)

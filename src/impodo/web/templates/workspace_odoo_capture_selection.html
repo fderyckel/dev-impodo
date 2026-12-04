@@ -13,31 +13,10 @@
       <p class="eyebrow">Stage {% if download_stage %}3{% else %}2{% endif %} of 6 · {% if download_stage %}Download and freeze{% else %}Select data to download{% endif %}</p>
       {% if plans_complete and not show_capture_plan_editor %}
         <h1>Review and freeze the Odoo source</h1>
-        <p>The capture plans are saved. Count the selected source records, then freeze all datasets as one source version.</p>
       {% else %}
         <h1>Choose the Odoo data to move</h1>
-        <p>Review the linked values below. Impodo prepares safe, bounded capture plans automatically and asks you only about exceptions.</p>
       {% endif %}
     </div>
-    {% if current_selections %}<span class="status registered">{{ root_capture_selections|length }} main · {{ linked_capture_selections|length }} linked support</span>{% endif %}
-  </div>
-
-  {% include "_saved_read_credential.html" %}
-
-  <div class="notice warning">
-    <strong>Reading the source is safe and read-only.</strong>
-    Impodo verifies that it is still connected to the same Odoo source before
-    and after it counts or downloads the selected records. If the source
-    changes during that read, Impodo stops and asks you to check again.
-    <details class="technical-details">
-      <summary>Support details</summary>
-      <p>Impodo checks the target, principal, context, and schema before and after reading bounded keyset pages. Native JSON-2 pages do not form one database-wide point-in-time transaction.</p>
-    </details>
-  </div>
-
-  <div class="notice warning">
-    <strong>Updating the captured source instance is disabled.</strong>
-    A transfer to a different Odoo destination remains available after destination matching, review, preflight, and explicit load confirmation.
   </div>
 
   {% if related_data_scope.groups %}
@@ -46,13 +25,10 @@
         <div>
           <p class="eyebrow">Prepared by Impodo</p>
           <h2>Linked data needed for this migration</h2>
-          <p>
-            You choose the main business records. Impodo applies bounded
-            defaults to preserve their populated links, transfer owned rows,
-            reuse destination setup, and leave unrelated collections and
-            history outside the migration.
-          </p>
         </div>
+        {% if related_data_scope.complete %}
+          <span class="status complete" id="relationship-review-complete">Complete</span>
+        {% endif %}
       </div>
 
       {% if related_data_scope.pending_count %}
@@ -63,12 +39,7 @@
             different destination policies. Choose one deliberate policy for
             {{ related_data_scope.conflicting_model_labels|join(', ') }}.
           {% else %}
-            <strong>Impodo has prepared the safe relationship plan.</strong>
-            {{ related_data_scope.safe_default_count }} newly found linked
-            value{% if related_data_scope.safe_default_count != 1 %}s{% endif %}
-            can use bounded defaults. You do not need to confirm each record
-            type. Continue once and Impodo will check the remaining graph
-            automatically.
+            <strong>{{ related_data_scope.safe_default_count }} linked record type{% if related_data_scope.safe_default_count != 1 %}s{% endif %} prepared.</strong>
           {% endif %}
         </div>
       {% endif %}
@@ -78,17 +49,9 @@
           Refresh or extend the available Odoo record types before checking or freezing records. Impodo will not treat an unavailable relationship as excluded.
         </div>
       {% endif %}
-      {% if related_data_scope.complete %}
-        <div class="notice success" id="relationship-review-complete">
-          <strong>Related-data review complete.</strong>
-          Every relationship currently exposed by the selected record types has a saved decision or a verified automatic handling.
-        </div>
-      {% endif %}
-
       {% if related_data_scope.saved_choice_models %}
         <div class="notice" id="saved-linked-data-choices" role="status">
           <strong>Your saved linked-data choices</strong>
-          <p>Impodo will keep these choices when you refresh this page or update the linked-data plan.</p>
           <ul>
             {% for model in related_data_scope.saved_choice_models %}
               <li><strong>{{ model.label }}:</strong> {{ model.action_title }}</li>
@@ -271,6 +234,9 @@
             Your linked-data choices have unsaved changes. Select
             <strong>Save linked-data choices</strong> first. Impodo will then
             update the available field choices.
+            {% if current_selections %}
+              Changing these choices clears the current capture plans for review.
+            {% endif %}
           </div>
           <div class="actions">
             {% if related_data_scope.selectable_model_names and not related_data_scope.unavailable_count %}
@@ -278,19 +244,6 @@
             {% endif %}
             <a class="button action" href="{{ related_data_scope.all_choices_url }}">Review all available Odoo data</a>
           </div>
-          <p class="muted">
-            Keep linked value reuses a destination match or prepares only its
-            identity and required values when no match exists. It does not
-            expand that record type's graph. If those values cannot be proven
-            safe, Impodo asks for a decision before any load. Record transfer,
-            existing-only matching, and exclusion remain available under Advanced.
-            Saving refreshes eligible fields from Odoo; it does not download
-            business records.
-            {% if current_selections %}
-              Changing a related-data choice clears the current capture plans so you can review
-              every selected record type against the refreshed fields.
-            {% endif %}
-          </p>
       {% if related_data_scope.selectable_model_names %}
         </form>
       {% endif %}
@@ -830,4 +783,55 @@
       </div>
     </section>
   {% endif %}
+
+  <details class="technical-details" id="capture-step-help">
+    <summary>About this step</summary>
+    <p>Impodo prepares safe, bounded capture plans automatically and asks you only about exceptions.</p>
+    {% if plans_complete and not show_capture_plan_editor %}
+      <p>The capture plans are saved. Count the selected source records, then freeze all datasets as one source version.</p>
+    {% endif %}
+    {% if current_selections %}
+      <p>{{ root_capture_selections|length }} main · {{ linked_capture_selections|length }} linked support</p>
+    {% endif %}
+    {% include "_saved_read_credential.html" %}
+    <p>
+      <strong>Reading the source is safe and read-only.</strong>
+      Impodo verifies that it is still connected to the same Odoo source before
+      and after it counts or downloads the selected records. If the source
+      changes during that read, Impodo stops and asks you to check again.
+    </p>
+    <p>
+      <strong>Updating the captured source instance is disabled.</strong>
+      A transfer to a different Odoo destination remains available after destination matching, review, preflight, and explicit load confirmation.
+    </p>
+    {% if related_data_scope.groups %}
+      <h3>Linked data</h3>
+      <p>
+        You choose the main business records. Impodo applies bounded
+        defaults to preserve their populated links, transfer owned rows,
+        reuse destination setup, and leave unrelated collections and
+        history outside the migration.
+      </p>
+      {% if related_data_scope.pending_count and not related_data_scope.decision_required_count %}
+        <p>
+          Impodo has prepared the safe relationship plan.
+          You do not need to confirm each record type. Continue once and Impodo
+          will check the remaining graph automatically.
+        </p>
+      {% endif %}
+      <p>
+        Keep linked value reuses a destination match or prepares only its
+        identity and required values when no match exists. It does not
+        expand that record type's graph. If those values cannot be proven
+        safe, Impodo asks for a decision before any load. Record transfer,
+        existing-only matching, and exclusion remain available under Advanced.
+        Saving refreshes eligible fields from Odoo; it does not download
+        business records.
+      </p>
+    {% endif %}
+    <details class="technical-details">
+      <summary>Support details</summary>
+      <p>Impodo checks the target, principal, context, and schema before and after reading bounded keyset pages. Native JSON-2 pages do not form one database-wide point-in-time transaction.</p>
+    </details>
+  </details>
 {% endblock %}
