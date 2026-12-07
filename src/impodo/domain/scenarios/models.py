@@ -21,12 +21,12 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from impodo.domain.execution.models import MAX_CREATE_BATCH_ROWS
+from impodo.domain.odoo_source_policy import capture_field_names_fit_request
 from impodo.domain.recipe.value_rules import validate_formula
 from impodo.domain.serialization import content_hash
 
 SCENARIO_CONTRACT_VERSION = 1
 MAX_CAPTURE_MODELS = 10
-MAX_CAPTURE_FIELDS_PER_MODEL = 50
 MAX_CAPTURE_ROWS_PER_MODEL = 10_000
 MAX_CAPTURE_TOTAL_ROWS = 100_000
 MAX_CAPTURE_DEPTH = 8
@@ -218,10 +218,7 @@ class OdooCaptureModel(StrictScenarioModel):
     """Bound the fields, rows, and relationship edges for one source model."""
 
     model: str = Field(min_length=3, max_length=200)
-    fields: tuple[str, ...] = Field(
-        min_length=1,
-        max_length=MAX_CAPTURE_FIELDS_PER_MODEL,
-    )
+    fields: tuple[str, ...] = Field(min_length=1)
     maximum_rows: int = Field(ge=1, le=MAX_CAPTURE_ROWS_PER_MODEL)
     active_records: Literal["ACTIVE_ONLY", "ACTIVE_AND_ARCHIVED"] = "ACTIVE_ONLY"
     relationships: tuple[OdooCaptureRelationship, ...] = ()
@@ -233,6 +230,8 @@ class OdooCaptureModel(StrictScenarioModel):
         fields = _unique(self.fields, "capture fields")
         if any(_TECHNICAL_NAME.fullmatch(item) is None for item in fields):
             raise ValueError("capture field is invalid")
+        if not capture_field_names_fit_request(fields):
+            raise ValueError("capture field names exceed the Odoo request size limit")
         relationship_fields = tuple(item.field for item in self.relationships)
         if len(set(relationship_fields)) != len(relationship_fields):
             raise ValueError("capture relationship fields must be unique per model")

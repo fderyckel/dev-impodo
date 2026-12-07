@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import unittest
 
@@ -10,7 +11,6 @@ from impodo.domain.guided_odoo_capture import (
 )
 from impodo.domain.odoo_capture import (
     MAX_ODOO_CAPTURE_DATASETS,
-    MAX_ODOO_CAPTURE_FIELDS,
     MAX_ODOO_CAPTURE_ROOT_DATASETS,
     OdooCaptureFilterPolicy,
     OdooCaptureRole,
@@ -21,7 +21,10 @@ from impodo.domain.odoo_relationship_scope import (
     OdooRelationshipScope,
     OdooRelationshipScopeDecision,
 )
-from impodo.domain.odoo_source_policy import ODOO_SOURCE_POLICY_HASH
+from impodo.domain.odoo_source_policy import (
+    ODOO_SOURCE_POLICY_HASH,
+    odoo_source_policy_hash,
+)
 from impodo.domain.odoo_source_scope import RelatedDataHandling
 from impodo.domain.shared.models import UniqueConstraintMetadata
 from impodo.domain.workspace.contracts import (
@@ -351,12 +354,31 @@ class GuidedOdooCapturePlanTests(unittest.TestCase):
         self.assertIn("including related support", proposal.issues[0].reason)
         self.assertIn("in total", proposal.issues[0].reason)
 
-    def test_field_limit_is_not_silently_truncated(self) -> None:
+    def test_wide_root_plan_keeps_every_eligible_business_field(self) -> None:
+        names = tuple(f"x_field_{index:03d}" for index in range(182))
+        model = _model(
+            "x.wide",
+            tuple(_field(name, name) for name in names),
+        )
+        for major in (19, 20):
+            with self.subTest(major=major):
+                proposal = propose_guided_odoo_capture_plans(
+                    replace(
+                        _schema(model),
+                        odoo_version=f"{major}.0",
+                        policy_hash=odoo_source_policy_hash(major),
+                    ),
+                    _scope(root_models=(model.name,)),
+                )
+                self.assertTrue(proposal.complete)
+                self.assertEqual(proposal.drafts[0].field_names, names)
+
+    def test_request_byte_limit_is_not_silently_truncated(self) -> None:
         model = _model(
             "x.wide",
             tuple(
-                _field(f"field_{index:02d}", f"Field {index}")
-                for index in range(MAX_ODOO_CAPTURE_FIELDS + 1)
+                _field(f"x_{index:03d}_" + "a" * 122, f"Field {index}")
+                for index in range(600)
             ),
         )
 
@@ -370,7 +392,8 @@ class GuidedOdooCapturePlanTests(unittest.TestCase):
             proposal.issues[0].code,
             GuidedOdooCaptureIssueCode.FIELD_LIMIT,
         )
-        self.assertIn(str(MAX_ODOO_CAPTURE_FIELDS + 1), proposal.issues[0].reason)
+        self.assertIn("600", proposal.issues[0].reason)
+        self.assertIn("request size limit", proposal.issues[0].reason)
 
     def test_truncated_automatic_dataset_names_do_not_collide_silently(self) -> None:
         shared = "x." + "a" * 70

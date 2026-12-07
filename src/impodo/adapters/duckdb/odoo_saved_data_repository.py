@@ -771,6 +771,29 @@ class DuckDbSavedOdooDataRepository:
         with self._connect() as connection:
             return self._binding(connection, workspace_id)
 
+    def get_restore_binding_for_generation(
+        self, project_id: str, saved_data_id: str, generation_id: str
+    ) -> SavedOdooRestoreBinding | None:
+        """Find the exact previously created restore operation without provisioning."""
+
+        self._identifiers(project_id, saved_data_id)
+        require_uuid(generation_id, "generation_id")
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT workspace_id FROM saved_odoo_restore_binding
+                   WHERE project_id = ? AND saved_data_id = ? AND generation_id = ?""",
+                [project_id, saved_data_id, generation_id],
+            ).fetchone()
+            if row is None:
+                return None
+            binding = self._binding(connection, str(row[0]))
+            if binding is None or (
+                binding.project_id != project_id or binding.saved_data_id != saved_data_id
+                or binding.generation_id != generation_id
+            ):
+                raise self._corruption()
+            return binding
+
     def list_restore_bindings(
         self, project_id: str, saved_data_id: str, *, limit: int = 100, offset: int = 0
     ) -> tuple[SavedOdooRestoreBinding, ...]:

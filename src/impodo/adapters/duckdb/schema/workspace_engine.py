@@ -19,6 +19,7 @@ from ..transfer_navigation import (
     PROGRESS_COLUMNS,
     create_transfer_navigation,
     upgrade_transfer_navigation,
+    upgrade_transfer_navigation_versions,
 )
 from .advanced_coverage import create_advanced_coverage_schema
 from .business_intent import BUSINESS_INTENT_COLUMNS, create_business_intent_schema
@@ -1325,4 +1326,5 @@ WORKSPACE_ENGINE_UPGRADES: dict[int, ForwardSchemaUpgrade] = {
     7: ForwardSchemaUpgrade("private-operator-errors-v8", create_operator_error_schema),
     9: ForwardSchemaUpgrade("transfer-navigation-v10", upgrade_transfer_navigation),
     8: ForwardSchemaUpgrade("current-mapping-validation-v9", _upgrade_current_mapping_validation),
+    10: ForwardSchemaUpgrade("transfer-navigation-versions-v11", upgrade_transfer_navigation_versions),
 }

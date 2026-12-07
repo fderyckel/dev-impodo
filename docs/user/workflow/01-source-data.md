@@ -168,6 +168,15 @@ requires a fresh capture; existing accepted data does not acquire new fields.
    - an unclassified one-to-many or many-to-many collection uses **Do not
      include** instead of widening the migration silently.
 
+   For example, BOM headers and lines normally keep their linked Unit of
+   Measure. Additional Product packaging units are optional, so include them
+   only when the migration needs them.
+
+   For a hierarchy, keep its ancestors and the relationships needed for the
+   matching identity. This also applies to custom hierarchies. For example,
+   a blank Company assignment establishes that an Odoo 20 Product Category
+   is shared; Impodo must retain the evidence of that blank assignment.
+
    Select **Save linked-data choices** once. This is separate from saving the
    fields for one record type. Impodo saves the linked-data choices, refreshes
    any newly reached record types, and applies the same bounded rules for up to
@@ -273,16 +282,20 @@ requires a fresh capture; existing accepted data does not acquire new fields.
    unticked because Odoo supplies it when creating destination records. You
    can still include it deliberately. Saved plans keep your existing choices.
    Use **Select all fields**, **Clear selection**, or individual checkboxes
-   to adjust the current record type. The count shows your selection. Select
+   to adjust the current record type. You can keep every eligible field,
+   including on wide record types, subject to the capture size safeguards.
+   The count shows your selection. Select
    **Save fields and continue** to move to the next required action.
 
    Open **Advanced capture options** only to change the dataset name or
-   request size. **Change record types** returns to the main-record choices.
+   maximum records per request. Impodo uses smaller batches if a response is
+   too large, keeping the same fields and records. **Change record types**
+   returns to the main-record choices.
 4. If Impodo included linked support, review **Relationship fields used to
    find linked records** and confirm **I reviewed the selected relationship
    fields above**. Then select **Count selected source records and continue**.
    Impodo shows the count and request estimate for each dataset and for the
-   complete capture.
+   complete capture. Wide records may require more requests than estimated.
 5. Confirm the read-only action and wait while Impodo freezes every dataset as
    one source version. A failure leaves the previous complete version current.
 

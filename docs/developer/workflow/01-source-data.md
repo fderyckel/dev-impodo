@@ -453,8 +453,13 @@ replace another model's current selection. The complete set must contain one
 plan for every model in the current schema, with distinct dataset names. At
 most ten explicit root models may define the main migration scope;
 relationship preservation may add linked-only support up to a separate
-50-model total. Current policy permits at most 50 closed scalar fields and
-10,000 rows per model. The eligible value types include finite Odoo `float`
+50-model total. Current policy permits up to 10,000 rows per model and all
+eligible scalar fields that fit the bounded request. Source policy version 6
+replaces the original 50-value-field ceiling with the 64 KiB request-byte
+limit. Selection and planning reject a projected field-name list that cannot
+fit; the adapter checks the entire request, including context and filters.
+The 50-relationship-field limit remains unchanged. The eligible value types
+include finite Odoo `float`
 values, which the source snapshot records as numeric values and presents as
 decimal candidates. The Odoo-source policy hash changes when this capture
 surface changes, so an earlier saved selection cannot silently acquire the
@@ -466,8 +471,10 @@ compute and inverse evidence use their declared editable surface. Known absent
 inverses, read-only calculations, related projections, and company-dependent
 storage remain excluded. This is not proof of a custom inverse's durability.
 The capture retains its verified context and later loading requires exact
-destination read-back. Version-4 policy hashes remain readable as historical
-evidence but cannot authorize a new capture under the expanded policy.
+destination read-back. Version-4 and version-5 policy hashes remain readable
+as historical evidence but cannot authorize a new capture under the expanded
+policy. Refresh the Odoo details and review the capture plans before another
+freeze.
 The [capability tests](../../../tests/domain/odoo/test_field_capabilities.py)
 cover native metadata distinctions. The
 [scalar transfer tests](../../../tests/integration/odoo/test_editable_scalar_transfer.py)
@@ -505,8 +512,14 @@ and stored links against discovery, then rescans the closure before publication
 to detect changed membership or discovery links. The complete manifest set is
 still promoted together. Because JSON-2 does not provide a database-wide
 snapshot, a source change that reverts between checks remains a limitation.
-The reader fetches 10, 100, or 500-row keyset
-pages as the saved plan specifies. It shares the start and end identity and schema
+The reader fetches keyset pages of up to 10, 100, or 500 rows as the saved plan
+specifies. If a value response exceeds 8 MiB, it halves the page size and
+retries the same keyset and full projection, retaining the smaller size for
+the remaining stream. If even one record cannot fit the response limit,
+capture stops. It does not retry a request-byte, individual value, row,
+snapshot, authorization or consistency failure by reducing the page size.
+The accounting records the response-limit retries separately; response bytes
+cover completed bounded responses. The reader shares the start and end identity and schema
 checks across the set. Root models use one bounded value stream; linked models
 use one stream for each protected 100-ID chunk. The live
 reader accepts only service-generated requests. It exposes no raw domain,
@@ -524,6 +537,26 @@ for an operation's Work Center and a Work Center's Working Hours. Owned BoM
 lines, operations, and working-time rows use the same full-transfer outcome.
 These are profile recommendations above the generic engine, not hard-coded
 traversal branches.
+
+The independently versioned `impodo.standard.odoo.unit.relationships` profile
+uses the captured type and relation to recommend preserving the linked Unit of
+Measure for BOM headers and lines. It recognizes `product_uom_id` on Odoo 19
+and `uom_id` on Odoo 20. The Product packaging collection `uom_ids` is
+optional business data and stays excluded until the data manager chooses it.
+The [source scope tests](../../../tests/domain/test_odoo_source_scope.py)
+cover both native field shapes and reject a recommendation when the captured
+relationship type or model differs.
+
+Recursive business identities require complete protected parent origins,
+and any additional reviewed identity-scope relationship. The bounded capture
+planner follows identity relationships obtained from captured unique rules or
+qualified recommendations, not model names. For example, a linked-only Odoo
+20 Category retains its ancestor chain and Company evidence even when the
+company assignment is blank. The same capture closure is exercised with
+arbitrary custom parent and additional scope field names on both supported
+majors. Where a custom identity is selected later, its required relationships
+and ancestors must already be present in the capture; review and freeze the
+source again when they are not.
 
 An unknown direct many-to-one has no profile classification and receives the
 bounded `PRESERVE_LINKED` default when its related model exists in the current

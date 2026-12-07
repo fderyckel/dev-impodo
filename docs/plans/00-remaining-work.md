@@ -43,6 +43,9 @@ does not override this list.
 1. **Broaden the [Odoo-to-Odoo migration](05-odoo-to-odoo-migration.md).**
    This remains a high-value feature. Extend the qualified Contact path to
    Product, bills of materials, empty destinations, interruption, and recovery.
+   The [multi-company Odoo transfer plan](36-multi-company-odoo-transfer.md)
+   owns the proposed company-aware extension, starting with shared accounts
+   and the Chart of Accounts.
 2. **Add [exact-record repair for known load fallout](06-load-fallout-source-cell-workbook.md).**
    This remains important even though it is not the normal path. When a load
    partly fails, repairing only the reviewed target records can save a data

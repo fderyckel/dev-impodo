@@ -74,6 +74,27 @@ repository gate reports module and import counts and digests. See the [dependenc
 tests](../../tests/architecture/test_dependency_rules.py) and [inventory
 tests](../../tests/architecture/test_inventory.py).
 
+## Model-agnostic Odoo transfer
+
+Source capture, destination matching, dependency planning, review, execution,
+verification and recovery use the selected model's captured metadata,
+reviewed portable identities and relationship crosswalks. A standard model is
+a qualification example, not a reason to branch in the shared engine. Preserve
+the same contract for installed custom models with equivalent field and
+relationship capabilities.
+
+Keep standard business-key and relationship recommendations in declarative
+profiles. Native version differences that require a special search or business
+operation belong in an explicit compatibility policy or adapter, with metadata
+qualification and separate native tests. Do not use a model-name switch to
+select a different matching, compiler or recovery implementation.
+
+The [model-independence architecture test](../../tests/architecture/test_odoo_transfer_model_independence.py)
+rejects literal model dispatch in the shared transfer modules. New identity
+capabilities also require controlled behavioral evidence from an unrelated
+custom model on Odoo 19 and Odoo 20. Both checks are necessary: a shared code
+path alone does not prove that the metadata-driven behavior works.
+
 ## Ports and transaction boundaries
 
 Application ports name the operation or evidence a use case needs. For example,

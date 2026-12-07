@@ -16,7 +16,7 @@ from impodo.application.odoo_dependency_capture import (
     discover_dependency_closure,
     require_capture_matches_discovery,
 )
-from impodo.domain.shared.access import LOCAL_ACTOR
+from impodo.domain.shared.access import AuthorizationError, Capability, LOCAL_ACTOR
 from impodo.application.odoo_source_capture_service import (
     OdooSourceCaptureService,
     PreparedOdooCaptureAssessment,
@@ -45,6 +45,7 @@ from impodo.domain.odoo_source_capture import (
     OdooSourceCaptureConsistencyError,
     OdooSourceCaptureLimitError,
     OdooSourceCaptureRowLimitExceeded,
+    OdooSourceCaptureResponseLimitError,
     OdooSourceCaptureRequest,
     plan_odoo_source_capture,
     validate_odoo_capture_selection_reference,
@@ -55,6 +56,7 @@ from impodo.domain.odoo_source_policy import (
     PREVIOUS_ODOO_SOURCE_POLICY_HASH,
     READABLE_ODOO_SOURCE_POLICY_HASHES,
     TargetInstanceAssurance,
+    odoo_source_policy_hash,
 )
 from impodo.domain.odoo_provenance import OdooOriginBatch, OdooRelationshipOriginColumn
 from impodo.domain.odoo_relationship_scope import (
@@ -425,15 +427,16 @@ class OdooSourceCaptureAdapterTests(unittest.TestCase):
         schema = _schema(workspace_id)
         previous_hash = PREVIOUS_ODOO_SOURCE_POLICY_HASH
         self.assertIn(previous_hash, READABLE_ODOO_SOURCE_POLICY_HASHES)
-        prior_policy = replace(
-            CURRENT_ODOO_SOURCE_POLICY,
-            contract_version=3,
-            capture_field_types=tuple(
+        prior_policy = {
+            **CURRENT_ODOO_SOURCE_POLICY.to_dict(),
+            "contract_version": 3,
+            "max_fields": 50,
+            "capture_field_types": tuple(
                 field for field in CURRENT_ODOO_SOURCE_POLICY.capture_field_types
                 if field != "float"
             ),
-        )
-        self.assertEqual(content_hash(prior_policy.to_dict()), previous_hash)
+        }
+        self.assertEqual(content_hash(prior_policy), previous_hash)
         previous = replace(
             _selection(workspace_id, schema),
             policy_hash=previous_hash,
@@ -475,6 +478,86 @@ class OdooSourceCaptureAdapterTests(unittest.TestCase):
                 self.assertTrue(
                     all(page.row_count <= page_size for page in pages)
                 )
+
+    def test_wide_value_pages_reduce_only_after_byte_overflow(self) -> None:
+        fields = tuple(f"x_field_{index:03d}" for index in range(182))
+        rows = [
+            {"id": identifier, "write_date": "2026-08-12 10:11:12",
+             **{field: f"{field}:{identifier}" for field in fields}}
+            for identifier in range(1, 26)
+        ]
+        for major in (19, 20):
+            for mode in ("LOCAL", "REMOTE"):
+                with self.subTest(major=major, mode=mode):
+                    transport = DatasetTransport(rows)
+                    request = _request(
+                        policy_hash=odoo_source_policy_hash(major),
+                        projection=tuple(
+                            OdooCaptureFieldProjection(field, "char")
+                            for field in fields
+                        ),
+                        page_size=100,
+                        max_response_bytes=40_000,
+                    )
+                    adapter = Json2OdooSourceCapture(
+                        Json2Config(
+                            base_url=("http://127.0.0.1:8069" if mode == "LOCAL"
+                                      else "https://odoo.example.test"),
+                            database="production", api_key="secret",
+                            connection_mode=mode, retries=0,
+                        ),
+                        transport=transport,
+                    )
+                    session = adapter.open_capture(request, _context())
+                    pages = list(session.pages())
+                    self.assertEqual(
+                        tuple(identifier for page in pages for identifier in page.odoo_ids),
+                        tuple(range(1, 26)),
+                    )
+                    self.assertEqual(
+                        [column.field_name for column in pages[0].columns],
+                        list(fields),
+                    )
+                    self.assertEqual(
+                        tuple(value for page in pages for value in page.columns[-1].values),
+                        tuple(row[fields[-1]] for row in rows),
+                    )
+                    value_calls = [
+                        call for call in transport.calls if "write_date" in call.get("fields", ())
+                    ]
+                    self.assertGreater(session.accounting.response_limit_retry_count, 0)
+                    self.assertEqual(session.accounting.record_request_count, len(transport.calls))
+                    self.assertEqual(session.accounting.row_count, len(rows))
+                    self.assertEqual(
+                        len(value_calls), len(pages) + session.accounting.response_limit_retry_count
+                    )
+                    self.assertTrue(all(
+                        call["fields"] == ["id", "write_date", *fields] for call in value_calls
+                    ))
+                    self.assertTrue(all(
+                        page.response_bytes <= request.max_response_bytes for page in pages
+                    ))
+                    self.assertEqual(
+                        [call["limit"] for call in value_calls],
+                        sorted((call["limit"] for call in value_calls), reverse=True),
+                    )
+
+    def test_oversized_single_value_response_fails_without_partial_page(self) -> None:
+        transport = DatasetTransport([{**_row(1), "name": "x" * 1_000}])
+        session = self._adapter(transport).open_capture(
+            _request(page_size=10, max_response_bytes=100),
+            _context(),
+        )
+        with self.assertRaisesRegex(
+            OdooSourceCaptureResponseLimitError, "Even one res.partner record"
+        ):
+            next(session.pages())
+        self.assertEqual(
+            [call["limit"] for call in transport.calls if "name" in call.get("fields", ())],
+            [10, 5, 2, 1],
+        )
+        with self.assertRaisesRegex(OdooSourceCaptureConsistencyError, "unavailable"):
+            _ = session.accounting
 
     def test_high_water_excludes_later_insert_and_keyset_survives_delete(self) -> None:
         transport = DatasetTransport(_rows(501))
@@ -590,6 +673,21 @@ class OdooSourceCaptureAdapterTests(unittest.TestCase):
         self.assertEqual(sample.page.row_count, 2)
         self.assertEqual(len(transport.calls), 1)
         self.assertEqual(sample.page.columns[0].values, ("Name 1", "Name 2"))
+
+    def test_oversized_sample_retries_a_smaller_full_projection(self) -> None:
+        transport = DatasetTransport([
+            {**_row(identifier), "name": "x" * 100}
+            for identifier in range(1, 9)
+        ])
+        sample = self._adapter(transport).sample(
+            _request(max_response_bytes=500), _context(), limit=8,
+        )
+        self.assertTrue(sample.non_authoritative)
+        self.assertEqual(sample.page.odoo_ids, (1, 2))
+        self.assertEqual([call["limit"] for call in transport.calls], [8, 4, 2])
+        self.assertTrue(all(
+            call["fields"] == ["id", "write_date", "name"] for call in transport.calls
+        ))
 
     def test_type_aware_false_null_and_empty_text_are_distinct(self) -> None:
         rows = [
@@ -1243,6 +1341,31 @@ class OdooSourceCaptureServiceTests(unittest.TestCase):
             self.schemas,
             workspace_access_service(),
         )
+
+    def test_plan_review_preserves_view_and_capture_authority(self):
+        viewer = replace(LOCAL_ACTOR, capabilities=frozenset({Capability.PROJECT_VIEW}))
+        errors = self.service.review_current_plans(
+            self.workspace_id, actor=viewer, workspace_state=self.workspace_state,
+            schema=self.schema, selections=(self.selection,),
+        )
+        self.assertEqual(errors, {})
+        with self.assertRaises(AuthorizationError):
+            self.service.validate_current_plans(
+                self.workspace_id, actor=viewer,
+                review_inputs=(self.workspace_state, self.schema, (self.selection,)),
+            )
+        protected = replace(
+            self.selection, contract_version=PROTECTED_FILTER_CONTRACT_VERSION,
+            protected_filter_artifact_hash=HASH,
+            content_hash="", _calculate_content_hash=True,
+        )
+        self.service._capture_filters = Mock()
+        with self.assertRaises(AuthorizationError):
+            self.service.review_current_plans(
+                self.workspace_id, actor=viewer, workspace_state=self.workspace_state,
+                schema=self.schema, selections=(protected,),
+            )
+        self.service._capture_filters.read.assert_not_called()
 
     def test_protected_plan_review_is_linear_and_reuses_verified_page_inputs(self):
         filters = Mock()

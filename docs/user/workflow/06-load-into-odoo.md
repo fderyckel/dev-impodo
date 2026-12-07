@@ -94,9 +94,11 @@ record that still needs an excluded related record remains blocked; Impodo
 does not silently drop its relationship or the included record.
 
 Use a business reference, code, or another stable value. Do not use a numeric
-Odoo record ID. For Product Categories, Impodo applies the required name and
-parent scope automatically so equal names under different parents remain
-separate.
+Odoo record ID. For standard Odoo records, Impodo may recommend or require a
+matching rule appropriate to the connected Odoo version and fields. For
+example, two Product Categories with the same name under different parents
+must remain distinct. The matching rules also work with custom record types
+when their selected fields establish the same kind of identity.
 
 For each record type, choose its **Destination handling** in Stage 4:
 
@@ -123,19 +125,32 @@ own stable matching fields. Each referenced parent must already have exactly
 one destination match; create missing parents in a separate transfer before
 checking the children.
 
-This choice currently supports one direct parent or company link whose parent
+For a direct link to another record type, this choice supports a parent or
+company whose record
 has its own standalone identifier. A blank link, missing or ambiguous parent,
 or parent that itself needs a matching scope stops the check. Another
 transferred record cannot yet refer to a record type matched this way. Repeated
 identifiers within the same parent still need another stable matching field.
 Leave **All records** selected only when the complete identifier is unique
-across that record type. Product Category paths retain their existing automatic
-handling.
+across that record type.
+
+For a hierarchy within one record type, choose its parent relationship under
+**Match within**. Select **Reuse existing destination records only**, or the
+existing-reference outcome appropriate to the related-data decision. Keep all
+captured records and ancestors. An optional **Additional hierarchy scope**
+must be explicitly blank for every hierarchy record. For example, Impodo
+requires Odoo 20 shared Product Categories to have no company assignment.
+Each complete hierarchy identity must match exactly once in the destination.
+Impodo can then use those matched records in links from other transferred data
+without changing the hierarchy. If a node or ancestor is missing, prepare the
+hierarchy separately before checking again. Odoo 19's standard Product Category
+uses the qualified stored complete path.
 
 For records matched within a parent, **Put this source record aside** is not
 available for identity issues. Correct the identifier or parent choice and
 recapture changed source data when needed. **Rows to use** remains available
-when you deliberately want to restrict the transfer population.
+for direct scopes when you deliberately want to restrict the transfer population;
+keep every captured row for an existing recursive hierarchy.
 
 Choosing **Match within** a Company does not map that source company to a
 differently identified destination company. The company must be found using

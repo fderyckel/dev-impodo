@@ -146,6 +146,14 @@ class SavedProjectStartupTests(unittest.TestCase):
                         "INSERT INTO schema_migration VALUES "
                         "(1, 2, 'saved-odoo-data-and-restore-v2')"
                     )
+                # Data versions already saved under registry v2 also predate
+                # the nullable protected company-choice reference.
+                for path in root.rglob("data-version.duckdb"):
+                    with duckdb.connect(str(path)) as connection:
+                        connection.execute(
+                            "ALTER TABLE source_package_state DROP COLUMN odoo_company_scope_json"
+                        )
+                        connection.execute("UPDATE schema_version SET version = 1")
             schemas = {
                 "registry.duckdb": (MIGRATION_REGISTRY_GENERATION, MIGRATION_REGISTRY_VERSION),
                 "data-version.duckdb": (DATA_VERSION_STORE_GENERATION, DATA_VERSION_STORE_VERSION),
@@ -197,5 +205,7 @@ class SavedProjectStartupTests(unittest.TestCase):
                                     (4, 5, "odoo-database-generation-authority-v5"),
                                 ]
                                 if historical_registry and path.name == "registry.duckdb"
+                                else [(1, 2, "odoo-source-company-scope-v2")]
+                                if historical_registry and path.name == "data-version.duckdb"
                                 else [],
                             )

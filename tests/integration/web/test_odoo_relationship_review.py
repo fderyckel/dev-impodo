@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from impodo.adapters.duckdb.request_timing import collect_duckdb_request_timings
+from impodo.application.odoo_source_capture_service import OdooCaptureSetAssessment
 from impodo.domain.guided_odoo_capture import (
     GuidedOdooCaptureIssueCode,
     GuidedOdooCapturePlanIssue,
@@ -14,6 +16,7 @@ from impodo.domain.guided_odoo_capture import (
 from impodo.domain.odoo.contracts import (
     ConnectorTransportError,
 )
+from impodo.domain.odoo_capture import odoo_capture_selection_set_hash
 from impodo.domain.odoo_relationship_scope import (
     OdooRelationshipCaptureAction,
     OdooRelationshipScope,
@@ -22,6 +25,7 @@ from impodo.domain.odoo_relationship_scope import (
 from impodo.domain.odoo_source_scope import propose_related_odoo_data
 from impodo.domain.odoo_source_policy import odoo_source_policy_hash
 from impodo.domain.odoo_source_capture import (
+    OdooCaptureAssessment,
     OdooSourceCaptureConfigurationError,
     plan_odoo_source_capture,
 )
@@ -30,6 +34,7 @@ from impodo.domain.workspace.contracts import (
     OdooModelSummary,
     SchemaField,
 )
+from impodo.domain.workspace.workbench import OdooConnectionMode
 from impodo.web.target_credentials import (
     TargetCredentialRole,
     store_target_credential,
@@ -42,6 +47,7 @@ from tests.support.browser_scenarios import (
     uuid4,
 )
 from tests.support.identity import resolve_local_actor
+from tests.support.database_probe import count_duckdb_statements
 
 
 class OdooRelationshipReviewBrowserTests(ProjectSetupBrowserTestCase):
@@ -49,8 +55,12 @@ class OdooRelationshipReviewBrowserTests(ProjectSetupBrowserTestCase):
         self,
         *,
         include_ambiguous_owner: bool = False,
+        odoo_major: int = 19,
+        connection_mode: OdooConnectionMode = OdooConnectionMode.REMOTE,
     ):
-        workspace_state, schema = self._registered_remote_schema_workspace()
+        workspace_state, schema = self._registered_odoo_schema_workspace(
+            odoo_major=odoo_major, connection_mode=connection_mode,
+        )
         context = self.app.state.context
         fields_by_name = {field.name: field for field in schema.models[0].fields}
         name_field = replace(
@@ -762,12 +772,18 @@ class OdooRelationshipReviewBrowserTests(ProjectSetupBrowserTestCase):
         capture_schema.assert_awaited_once()
 
     def test_linked_identity_publication_ignores_unreviewed_leaf_relationships(self):
-        for major in (19, 20):
-            with self.subTest(major=major):
+        for major, mode in product((19, 20), OdooConnectionMode):
+            with self.subTest(major=major, mode=mode):
                 workspace_state, schema, model_catalog = (
-                    self._guided_relationship_capture_workspace()
+                    self._guided_relationship_capture_workspace(
+                        odoo_major=major, connection_mode=mode,
+                    )
                 )
                 context = self.app.state.context
+                credential = store_target_credential(
+                    self.secrets, workspace_state, TargetCredentialRole.READ,
+                    "fixture-read-key", persistent=False,
+                )
                 company = next(model for model in schema.models if model.name == "res.company")
                 relation = next(field for field in schema.models[0].fields if field.name == "company_id")
                 company = replace(
@@ -783,11 +799,13 @@ class OdooRelationshipReviewBrowserTests(ProjectSetupBrowserTestCase):
                     odoo_version=f"{major}.0",
                     policy_hash=odoo_source_policy_hash(major),
                     content_hash="sha256:" + "9" * 64,
+                    read_credential_binding_hash=credential.binding_hash,
                 )
                 model_catalog = replace(
                     model_catalog,
                     odoo_version=f"{major}.0",
                     policy_hash=schema.policy_hash,
+                    read_credential_binding_hash=credential.binding_hash,
                 )
                 context.schema_workspace.schemas.save_odoo_model_catalog(
                     workspace_state.workspace_id, model_catalog,
@@ -827,10 +845,111 @@ class OdooRelationshipReviewBrowserTests(ProjectSetupBrowserTestCase):
                      "model": root.model, "field_names": "name", "page_size": "100"},
                 )
                 self.assertEqual(saved.status_code, 303, saved.text[-1000:])
-                reopened = self.client.get(saved.headers["location"])
+                with (
+                    collect_duckdb_request_timings() as timings,
+                    count_duckdb_statements() as statements,
+                ):
+                    reopened = self.client.get(saved.headers["location"])
                 self.assertEqual(reopened.status_code, 200)
                 self.assertIn("1 main record type selected", reopened.text)
                 self.assertIn("1 automatic linked-value support record type", reopened.text)
+                self.assertNotIn("This capture plan needs review", reopened.text)
+                self.assertIn("Count selected source records and continue", reopened.text)
+                self.assertEqual(reopened.context["capture_plan_errors"], {})
+                self.assertLessEqual(timings.connection_count, 4)
+                self.assertLessEqual(timings.schema_check_count, 4)
+                self.assertLessEqual(len(statements), 120)
+                invalid_schema = replace(schema, models=tuple(
+                    replace(model, fields=tuple(
+                        replace(field, exportable=False) if field.name == "name" else field
+                        for field in model.fields
+                    )) if model.name == company.name else model
+                    for model in schema.models
+                ))
+                with patch.object(
+                    context.queries, "get_odoo_schema_catalog", return_value=invalid_schema,
+                ):
+                    invalid_page = self.client.get(
+                        f"/workspaces/{workspace_state.workspace_id}/sources",
+                    )
+                self.assertIn("Review the saved capture plan for Companies", invalid_page.text)
+                self.assertIn("not eligible", invalid_page.text)
+                self.assertNotIn("Count selected source records and continue", invalid_page.text)
+                self._count_and_submit_scoped_capture(workspace_state.workspace_id)
+
+    def _count_and_submit_scoped_capture(self, workspace_id: str) -> None:
+        """Exercise the real local admission surrounding synthetic Odoo counting."""
+        context = self.app.state.context
+        selections = context.queries.get_current_odoo_capture_selections(workspace_id)
+        selection_hash = odoo_capture_selection_set_hash(selections)
+        path = f"/workspaces/{workspace_id}/sources"
+        gateway = object()
+
+        def assess(prepared, actual_gateway):
+            from impodo.adapters.duckdb.unit_of_work import _read_databases
+
+            self.assertIs(actual_gateway, gateway)
+            self.assertIsNone(getattr(_read_databases, "connections", None))
+            requests = {request.model: request for request, _, _ in prepared.contexts}
+            self.assertEqual(requests["res.company"].relationship_projection, ())
+            self.assertEqual(
+                tuple(field.name for field in requests["x.root"].relationship_projection),
+                ("company_id",),
+            )
+            return OdooCaptureSetAssessment(
+                selection_hash=selection_hash,
+                items=tuple(
+                    (selection, OdooCaptureAssessment(
+                        selection_hash=selection.content_hash,
+                        matching_rows=1,
+                        maximum_rows=selection.max_rows,
+                        page_size=selection.page_size,
+                        observed_at=datetime.now(timezone.utc),
+                    ))
+                    for selection in prepared.selections
+                ),
+            )
+
+        def enqueue(*args, **kwargs):
+            from impodo.adapters.duckdb.unit_of_work import _read_databases
+
+            self.assertIsNone(getattr(_read_databases, "connections", None))
+            return SimpleNamespace(job_id="scoped-capture-job")
+
+        form = {
+            "csrf_token": self.csrf,
+            "selection_id": selections[0].selection_id,
+            "selection_hash": selection_hash,
+        }
+        with (
+            patch.object(context, "source_capture_factory", return_value=gateway),
+            patch.object(context.odoo_source_capture, "assess_prepared", side_effect=assess),
+            patch.object(context.odoo_capture_jobs, "enqueue", side_effect=enqueue) as queued,
+        ):
+            assessed = self._post(
+                f"{path}/odoo-assessment", {**form, "confirm_linked_relationships": "1"},
+            )
+            self.assertEqual(assessed.status_code, 200, assessed.text[-2000:])
+            self.assertIn("data-odoo-capture-assessment-dialog", assessed.text)
+            with (
+                collect_duckdb_request_timings() as timings,
+                count_duckdb_statements() as statements,
+            ):
+                started = self._post(
+                    f"{path}/odoo-capture", {**form, "confirm_capture": "1"},
+                )
+            self.assertEqual(started.status_code, 303, started.text[-2000:])
+            self.assertEqual(
+                started.headers["location"], f"{path}/odoo-capture/scoped-capture-job",
+            )
+            queued.assert_called_once()
+            self.assertLessEqual(timings.connection_count, 8)
+            self.assertLessEqual(timings.schema_check_count, 8)
+            self.assertLessEqual(len(statements), 160)
+        self.assertEqual(
+            context.queries.get_current_odoo_capture_selections(workspace_id),
+            selections,
+        )
 
     def test_saved_main_fields_do_not_claim_the_pending_relationship_review_is_complete(self):
         workspace_state, schema, _catalog = self._guided_relationship_capture_workspace()

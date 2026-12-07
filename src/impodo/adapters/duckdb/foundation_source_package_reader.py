@@ -15,6 +15,7 @@ from impodo.application.data_version.source_packages import (
     SourcePackageState,
 )
 from impodo.application.shared.performance import performance_count, performance_phase
+from impodo.domain.odoo.source_company_scope import OdooSourceCompanyScopeReference
 from impodo.domain.project.foundation import MigrationConflictError
 from impodo.domain.workspace.contracts import SourceDatasetColumn
 
@@ -78,7 +79,8 @@ def read_source_package_store(
         )
     state = connection.execute(
         """
-        SELECT revision, state, origin, package_hash, updated_at, frozen_at
+        SELECT revision, state, origin, package_hash, updated_at, frozen_at,
+               odoo_company_scope_json
           FROM source_package_state WHERE singleton_id = 1
         """
     ).fetchone()
@@ -154,6 +156,13 @@ def read_source_package_store(
             "SELECT * FROM source_package_dataset ORDER BY dataset_id"
         ).fetchall()
     )
+    try:
+        company_scope = (
+            OdooSourceCompanyScopeReference.from_json(str(state[6]))
+            if state[6] is not None else None
+        )
+    except (ValueError, TypeError) as error:
+        raise MigrationConflictError("Stored source company choice is invalid") from error
     package = DataVersionSourcePackage(
         data_version_id=expected_data_version_id,
         project_id=expected_project_id,
@@ -164,6 +173,7 @@ def read_source_package_store(
         catalogs=catalogs,
         configurations=configurations,
         datasets=datasets,
+        odoo_company_scope=company_scope,
         updated_at=datetime.fromisoformat(str(state[4])),
         frozen_at=(
             datetime.fromisoformat(str(state[5]))

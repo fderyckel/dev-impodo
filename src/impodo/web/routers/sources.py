@@ -110,7 +110,6 @@ from ...domain.odoo_source_capture import (
     is_odoo_capture_filter_field,
     is_odoo_capture_relationship_field,
     is_odoo_capture_value_field,
-    plan_odoo_source_capture,
 )
 from ...domain.odoo_source_policy import (
     CURRENT_ODOO_SOURCE_POLICY,
@@ -1618,16 +1617,11 @@ def build_sources_router(context: WebContext) -> APIRouter:
                     "Odoo fields changed. Review the checked Odoo changes before "
                     "freezing another source version."
                 )
-            if any(
-                selection.protected_filter_artifact_hash is not None
-                for selection in selections
-            ):
-                context.odoo_source_capture.validate_current_plans(
-                    workspace_id, actor=actor
-                )
-            else:
-                for selection in selections:
-                    plan_odoo_source_capture(selection, schema)
+            context.odoo_source_capture.validate_current_plans(
+                workspace_id,
+                actor=actor,
+                review_inputs=(workspace_state, schema, selections),
+            )
             expected_assessment_items = [
                 {
                     "model": item.model,
@@ -2196,6 +2190,17 @@ def _render_odoo_capture_selection(
     guided_capture_issue_by_model = {
         item.model: item for item in guided_capture_issues if item.model is not None
     }
+    capture_plan_errors = (
+        context.odoo_source_capture.review_current_plans(
+            workspace_state.workspace_id,
+            actor=actor,
+            workspace_state=workspace_state,
+            schema=schema,
+            selections=current_selections,
+        )
+        if schema is not None and current_selections
+        else {}
+    )
     linked_models = {
         item.model
         for item in current_selections
@@ -2299,7 +2304,10 @@ def _render_odoo_capture_selection(
     named_issue_model_names = frozenset(guided_capture_issue_by_model)
     default_issue_model = next(
         (item.name for item in models if item.name in named_issue_model_names),
-        "",
+        next(
+            (item.name for item in models if item.name in capture_plan_errors),
+            "",
+        ),
     )
     fallback_model_name = (
         current_selections[0].model
@@ -2370,40 +2378,6 @@ def _render_odoo_capture_selection(
             else ""
         )
     )
-    capture_plan_errors: dict[str, str] = {}
-    if schema is not None:
-        has_protected_plans = any(
-            item.protected_filter_artifact_hash is not None
-            for item in current_selections
-        )
-        protected_plan_errors = (
-            context.odoo_source_capture.review_current_plans(
-                workspace_state.workspace_id,
-                actor=actor,
-                workspace_state=workspace_state,
-                schema=schema,
-                selections=current_selections,
-            )
-            if has_protected_plans
-            else {}
-        )
-        for saved_selection in current_selections:
-            try:
-                if not has_protected_plans:
-                    plan_odoo_source_capture(saved_selection, schema)
-                elif saved_selection.model in protected_plan_errors:
-                    raise OdooSourceCaptureConfigurationError(
-                        protected_plan_errors[saved_selection.model]
-                    )
-                if (
-                    not _selection_uses_current_capture_policy(saved_selection)
-                    or saved_selection.page_size not in ODOO_CAPTURE_PAGE_SIZES
-                ):
-                    raise OdooSourceCaptureConfigurationError(
-                        "The saved capture plan uses the earlier row-limit workflow"
-                    )
-            except (OdooSourceCaptureConfigurationError, WorkspaceError) as plan_error:
-                capture_plan_errors[saved_selection.model] = str(plan_error)
     current_plan_error = (
         capture_plan_errors.get(current.model) if current is not None else None
     )

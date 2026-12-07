@@ -276,7 +276,9 @@ class DataVersionOwnedSourceRepository(SourceRepository):
         *,
         actor: Actor,
     ) -> None:
-        if selection.data_version_id != self._package(workspace_id).data_version_id:
+        package = self._package(workspace_id)
+        package.require_single_context_source()
+        if selection.data_version_id != package.data_version_id:
             raise MigrationFoundationError(
                 "The Odoo capture selection belongs to another DataVersion"
             )
@@ -309,7 +311,9 @@ class DataVersionOwnedSourceRepository(SourceRepository):
         selection: SourceSelection,
         snapshots: tuple[SourceSnapshot, ...],
     ) -> None:
-        data_version_id = self._package(workspace_id).data_version_id
+        package = self._package(workspace_id)
+        package.require_single_context_source()
+        data_version_id = package.data_version_id
         if selection.data_version_id != data_version_id or any(
             item.data_version_id != data_version_id for item in snapshots
         ):

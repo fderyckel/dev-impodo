@@ -181,7 +181,8 @@ class StageTwoSupportingModelBrowserTests(ProjectSetupBrowserTestCase):
             "Impodo cannot find Unit of Measure in the current Odoo record-type list.",
             page.text,
         )
-        self.assertIn("Matching rules are waiting for the supporting choices above", page.text)
+        self.assertIn("Why matching rules are waiting", page.text)
+        self.assertIn("Review the required supporting-data choices before confirming matching rules", page.text)
         self.assertIn("Fields:", page.text)
         self.assertIn("Product: Unit of Measure", page.text)
         self.assertIn(

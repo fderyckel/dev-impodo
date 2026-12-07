@@ -227,11 +227,27 @@ class TransferPreflightService:
             for item in fresh_match.model_matches
             if item.destination_handling in DESTINATION_CREATE_ONLY_HANDLINGS
         }
+        hierarchy_dataset_ids = {
+            item.dataset_id for item in package.datasets if item.hierarchical_identity
+        }
+        # Hierarchy-owned relationships are protected identity evidence, not
+        # approved writes. Require that evidence to remain unchanged rather
+        # than treating it as a new write relationship on every recheck.
+        prior_hierarchy_relations = {
+            (item.dataset_id, item.field_name): item
+            for item in approved_match.relationship_matches
+            if item.dataset_id in hierarchy_dataset_ids
+        }
+        fresh_hierarchy_relations = {
+            key: item for key, item in fresh_relations.items()
+            if key[0] in hierarchy_dataset_ids
+        }
         unexpected_relationships = set(fresh_relations) - approved_relation_keys
         if (
             not approved_relation_keys.issubset(fresh_relations)
+            or prior_hierarchy_relations != fresh_hierarchy_relations
             or any(
-                dataset_id not in create_only_dataset_ids
+                dataset_id not in create_only_dataset_ids | hierarchy_dataset_ids
                 for dataset_id, _field_name in unexpected_relationships
             )
         ):
@@ -337,6 +353,8 @@ def _restored_field_name(plan: OdooRestorePlan | None, name: str) -> str:
 def _effective_write_fields(item: DestinationModelMatch, plan: OdooRestorePlan | None = None) -> tuple[str, ...]:
     """Return the exact fields the approved model policy could write."""
 
+    if item.hierarchical_identity:
+        return ()
     if item.destination_handling not in DESTINATION_CREATE_ONLY_HANDLINGS:
         return tuple(sorted(_restored_field_name(plan, name) for name in item.compatible_fields))
     if not item.destination_create_key_count:

@@ -1,23 +1,24 @@
 from __future__ import annotations
 
-from dataclasses import replace
-from datetime import UTC, datetime, timedelta
 import json
 import unittest
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from impodo.application.transfer_review_service import TransferReviewService
-from impodo.application.transfer_preflight_service import TransferPreflightService
 from impodo.application.transfer_order_service import TransferOrderService
+from impodo.application.transfer_preflight_service import TransferPreflightService
+from impodo.application.transfer_review_service import TransferReviewService
 from impodo.domain.shared.access import (
-    CapabilityAuthorizationPolicy,
     LOCAL_ACTOR,
+    CapabilityAuthorizationPolicy,
 )
+from impodo.domain.workspace.destination_matching import DestinationMatchPlan
 from impodo.domain.workspace.errors import WorkspaceError
 from impodo.domain.workspace.transfer_review import (
+    RetiredTransferReviewPackageError,
     TransferReviewApproval,
     TransferReviewPackage,
-    RetiredTransferReviewPackageError,
     transfer_review_actions_hash,
 )
 from impodo.domain.workspace.workbench import WorkspaceStateService
@@ -31,6 +32,49 @@ from tests.application.workspace.test_transfer_order import (
 
 
 class TransferReviewTests(unittest.TestCase):
+    def test_hierarchical_identity_is_bound_without_write_authority(self) -> None:
+        for external_scope in (False, True):
+            with self.subTest(external_scope=external_scope):
+                external = replace(
+                    _model("x.region", "Region"), destination_handling="reference_only",
+                )
+                group = _model("x.group", "Group", existing=2)
+                scope_fields = ("x_ancestor_id", "x_region_id") if external_scope else ("x_ancestor_id",)
+                scope_ids = (group.dataset_id, external.dataset_id) if external_scope else (group.dataset_id,)
+                group = replace(
+                    group, scope_fields=scope_fields, scope_dataset_ids=scope_ids,
+                    destination_handling="reuse_or_create",
+                    compatible_fields=("name", "x_ancestor_id"),
+                )
+                owner = replace(
+                    _model("x.record", "Record", create=1),
+                    compatible_fields=("name", "x_group_id"),
+                )
+                link = replace(
+                    _relation(owner, group, "x_group_id", required=True),
+                    destination_reused_link_count=1, incoming_link_count=0,
+                )
+                models = (owner, group, external) if external_scope else (owner, group)
+                match = _match_plan(models, (link,))
+                self.assertEqual(DestinationMatchPlan.from_json(match.to_json()), match)
+                package = _package(match)
+                reviewed = next(item for item in package.datasets if item.model == group.model)
+                self.assertTrue(reviewed.hierarchical_identity)
+                self.assertEqual(reviewed.scope_dataset_ids, scope_ids)
+                self.assertEqual(reviewed.scalar_write_fields, ())
+                self.assertEqual(reviewed.relationship_write_fields, ())
+                self.assertEqual(reviewed.destination_create_record_count, 0)
+                self.assertEqual(package.relationships[0].field_name, "x_group_id")
+                self.assertEqual(TransferReviewPackage.from_json(package.to_json()), package)
+
+                with self.assertRaisesRegex(ValueError, "existing unchanged records"):
+                    replace(reviewed, model_policy="upsert")
+                if external_scope:
+                    with self.assertRaisesRegex(ValueError, "selected existing-only identity"):
+                        _match_plan((owner, group, replace(external, destination_handling="transfer")), (link,))
+                missing = replace(group, destination_existing_key_count=1, destination_create_key_count=1)
+                self.assertIn("DESTINATION_REUSE_RECORD_MISSING", missing.blocking_reasons)
+
     def test_package_combines_write_scope_order_relations_and_controls(self) -> None:
         product = replace(
             _model("product.template", "Product", existing=1, create=1),

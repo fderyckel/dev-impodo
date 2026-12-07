@@ -18,6 +18,7 @@ from impodo.application.source_workspace_service import (
 from impodo.domain.guided_odoo_capture import (
     GuidedOdooCaptureMode,
     GuidedOdooCapturePlanDraft,
+    propose_guided_odoo_capture_plans,
 )
 from impodo.domain.odoo_capture import (
     OdooCaptureFilterPolicy,
@@ -28,7 +29,10 @@ from impodo.domain.odoo_relationship_scope import (
     OdooRelationshipScope,
     OdooRelationshipScopeDecision,
 )
-from impodo.domain.odoo_source_policy import ODOO_SOURCE_POLICY_HASH
+from impodo.domain.odoo_source_policy import (
+    ODOO_SOURCE_POLICY_HASH,
+    odoo_source_policy_hash,
+)
 from impodo.domain.odoo_source_scope import RelatedDataHandling
 from impodo.domain.shared.access import Actor, ActorIdentity, Capability
 from impodo.domain.workspace.contracts import (
@@ -141,6 +145,32 @@ class GuidedOdooCaptureSelectionBuilderTests(unittest.TestCase):
             )
 
         self.sources.save_odoo_capture_selection.assert_not_called()
+
+    def test_guided_root_keeps_wide_fields_without_expanding_linked_identity(self) -> None:
+        names = tuple(f"x_field_{index:03d}" for index in range(182))
+        company, root = self.schema.models
+        for major in (19, 20):
+            with self.subTest(major=major):
+                schema = replace(
+                    self.schema, odoo_version=f"{major}.0",
+                    policy_hash=odoo_source_policy_hash(major),
+                    models=(company, replace(
+                        root, fields=(
+                            *root.fields,
+                            *(_field(name, name, "char") for name in names),
+                        ),
+                    )),
+                )
+                proposal = propose_guided_odoo_capture_plans(schema, self.scope)
+                self.assertTrue(proposal.complete, proposal.issues)
+                selections = self.service.build_guided_odoo_capture_selections(
+                    self.workspace_id, drafts=proposal.drafts, schema=schema,
+                    relationship_scope=self.scope, actor=self.actor,
+                )
+                by_model = {item.model: item for item in selections}
+                self.assertEqual(by_model[root.name].field_names, ("active", "name", *names))
+                self.assertEqual(by_model[company.name].field_names, ("name",))
+                self.assertEqual(by_model[root.name].policy_hash, odoo_source_policy_hash(major))
 
     def test_merges_a_reviewed_manual_plan_with_remaining_safe_drafts(self) -> None:
         complete = self.service.build_guided_odoo_capture_selections(

@@ -132,3 +132,149 @@ class NestedCategoryLookupTests(unittest.TestCase):
             writer.find_ids_many(model, (domain,))
         with self.assertRaises(OdooReadbackError):
             reader.find_records_many(model, (ReadbackLookup(domain),))
+
+    def test_complete_path_lookups_compare_exact_returned_path(self):
+        for major, mode in product((19, 20), ("LOCAL", "REMOTE")):
+            with self.subTest(major=major, mode=mode):
+                self._check_complete_path_lookups(major, mode)
+
+    def _check_complete_path_lookups(self, major, mode):
+        model = "product.category"
+        categories = (
+            (41, "Sale", "All / Sale", False),
+            (42, "Sale", "Other / Sale", False),
+            (43, "Tools / Supply", "Inventory / Tools / Supply", False),
+            (44, "Repeated", "All / Repeated", False),
+            (45, "Repeated", "All / Repeated", False),
+        )
+        if major == 20:
+            categories += (
+                (46, "Sale", "Private / Sale", 7),
+                (47, "Sale", "Private / Sale", 8),
+            )
+        calls = []
+
+        def transport(url, _headers, body, _timeout, method):
+            self.assertTrue(url.endswith(f"/{model}/search_read"))
+            self.assertEqual(method, "POST")
+            payload = json.loads(body)
+            calls.append(payload)
+
+            def matches(category):
+                _, name, _, company_id = category
+                conditions = iter(payload["domain"])
+
+                def evaluate(condition):
+                    if condition in ("&", "|"):
+                        left = evaluate(next(conditions))
+                        right = evaluate(next(conditions))
+                        return (left and right) if condition == "&" else (left or right)
+                    field, operator, value = condition
+                    # V20's ordinary complete_name search is nonexact. Neither
+                    # major may rely on it for this reviewed identity lookup.
+                    if field == "name":
+                        self.assertEqual(operator, "in")
+                        return name in value
+                    self.assertEqual(field, "company_id")
+                    self.assertEqual(operator, "=")
+                    return company_id == value
+
+                return all([evaluate(condition) for condition in conditions])
+
+            rows = []
+            for category in categories:
+                identifier, name, path, company_id = category
+                if matches(category):
+                    values = {"id": identifier, "name": name, "complete_name": path,
+                              "company_id": [company_id, "Company"] if company_id else False}
+                    rows.append({field: values[field] for field in payload["fields"]})
+            return 200, rows[:payload["limit"]]
+
+        config = Json2Config(
+            base_url="http://127.0.0.1:8069" if mode == "LOCAL" else "https://odoo.example.test",
+            database=f"odoo{major}_fictional", api_key="fixture", connection_mode=mode, retries=0,
+        )
+        scope = OdooApiScope("sha256:" + "1" * 64, (
+            OdooModelScope(model, lookup_fields=("company_id", "complete_name") if major == 20 else ("complete_name",)),
+        ))
+        writer = Json2WriteExecutor(config, scope, transport=transport)
+        reader = Json2ReadbackReader(config, scope, transport=transport)
+        domains = tuple(
+            (("complete_name", "=", path),)
+            for path in ("All / Sale", "Missing / Sale", "Inventory / Tools / Supply", "All / Repeated", "Sale")
+        )
+        expected = ((41,), (), (43,), (44, 45), ())
+        if major == 20:
+            domains += (
+                (("complete_name", "=", "Private / Sale"),),
+                (("complete_name", "=", "Private / Sale"), ("company_id", "=", 8)),
+            )
+            expected += ((46, 47), (47,))
+        self.assertEqual(writer.find_ids(model, domains[0]), (41,))
+        self.assertEqual(writer.find_ids(model, domains[1]), ())
+        self.assertEqual(writer.find_ids_many(model, domains), expected)
+        readback = reader.find_records_many(model, tuple(ReadbackLookup(domain) for domain in domains))
+        self.assertEqual(tuple(tuple(row.odoo_id for row in rows) for rows in readback), expected)
+        self.assertEqual(tuple(row.odoo_id for row in reader.find_records(model, domains[2], ())), (43,))
+        for call in calls:
+            self.assertIn("complete_name", call["fields"])
+            self.assertEqual(call["context"]["active_test"], False)
+            self.assertEqual(call["limit"], 501)
+
+    def test_incomplete_complete_path_candidates_cannot_prove_absence(self):
+        model = "product.category"
+        config = Json2Config("https://odoo.example.test", "fictional", "fixture", retries=0)
+        scope = OdooApiScope("sha256:" + "1" * 64, (
+            OdooModelScope(model, lookup_fields=("complete_name",)),
+        ))
+        domain = (("complete_name", "=", "All / Sale"),)
+        for invalid in ("truncated", "missing_path", "blank_path", "repeated_id"):
+            with self.subTest(invalid=invalid):
+                def transport(_url, _headers, body, _timeout, _method):
+                    limit = json.loads(body)["limit"]
+                    self.assertEqual(limit, 501)
+                    rows = {
+                        "truncated": [{"id": identifier, "complete_name": "Other / Sale"} for identifier in range(1, limit + 1)],
+                        "missing_path": [{"id": 1}],
+                        "blank_path": [{"id": 1, "complete_name": False}],
+                        "repeated_id": [{"id": 1, "complete_name": "Other / Sale"}] * 2,
+                    }
+                    return 200, rows[invalid]
+
+                writer = Json2WriteExecutor(config, scope, transport=transport)
+                reader = Json2ReadbackReader(config, scope, transport=transport)
+                with self.assertRaises(OdooWriteRejected):
+                    writer.find_ids(model, domain)
+                with self.assertRaises(OdooWriteRejected):
+                    writer.find_ids_many(model, (domain,))
+                with self.assertRaises(OdooReadbackError):
+                    reader.find_records_many(model, (ReadbackLookup(domain),))
+
+    def test_category_suffix_expansion_stays_inside_the_request_byte_limit(self):
+        model = "product.category"
+        config = Json2Config("https://odoo.example.test", "fictional", "fixture", retries=0)
+        scope = OdooApiScope("sha256:" + "1" * 64, (
+            OdooModelScope(model, lookup_fields=("complete_name", "name", "parent_id")),
+        ))
+
+        def transport(*_args):
+            self.fail("An oversized category candidate query must stop before transport")
+
+        writer = Json2WriteExecutor(config, scope, transport=transport)
+        reader = Json2ReadbackReader(config, scope, transport=transport)
+        path = "x / " * 4000 + "Leaf"
+        complete_path = (("complete_name", "=", path),)
+        nested_parent = (("name", "=", "Category"), ("parent_id", "=", path))
+        # Each of these two candidate groups fits on its own. Taken together,
+        # the expanded query would exceed the transport request size.
+        path1 = "á / " * 500 + "Leaf A"
+        path2 = "á / " * 500 + "Leaf B"
+        two_paths = ((("complete_name", "=", path1),), (("complete_name", "=", path2),))
+        for domains in ((complete_path,), (nested_parent,), two_paths):
+            with self.subTest(domain_count=len(domains)):
+                with self.assertRaisesRegex(OdooWriteRejected, "category path exceeds the safe lookup request size"):
+                    writer.find_ids_many(model, domains)
+                with self.assertRaisesRegex(OdooReadbackError, "category path exceeds the safe lookup request size"):
+                    reader.find_records_many(model, tuple(ReadbackLookup(domain) for domain in domains))
+        with self.assertRaisesRegex(OdooWriteRejected, "category path exceeds the safe lookup request size"):
+            writer.find_ids(model, complete_path)

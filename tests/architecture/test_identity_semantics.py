@@ -59,6 +59,9 @@ CANONICAL_IDENTITY_FIELDS = {
     ("src/impodo/domain/odoo_database_binding.py", "OdooDatabaseBinding"): {
         "project_id", "workspace_id", "organization_id",
     },
+    ("src/impodo/domain/odoo/source_company_scope.py", "OdooSourceCompanyScope"): {
+        "project_id", "data_version_id",
+    },
 }
 
 
@@ -77,6 +80,9 @@ TRUE_PROJECT_ID_TYPES = frozenset(
         "domain/odoo_saved_data.py::SavedOdooRestoreBinding",
         "domain/odoo_saved_data.py::SavedOdooRestoreProfile",
         "domain/odoo_database_binding.py::OdooDatabaseBinding",
+        # The protected Project evidence belongs to the named DataVersion,
+        # not to the workspace requesting it.
+        "domain/odoo/source_company_scope.py::OdooSourceCompanyScope",
         "domain/cutover/models.py::ApplicationQualificationEvidence",
         "domain/cutover/models.py::CutoverPlan",
         "domain/cutover/models.py::CutoverPlanQualification",
@@ -148,6 +154,10 @@ REMOVED_AMBIGUITY_COUNTS = {
 
 
 CURRENT_IDENTITY_SURFACES = {
+    "protected source company choice": (
+        ("src/impodo/domain/odoo/source_company_scope.py", "class OdooSourceCompanyScope"),
+        ("src/impodo/application/data_version/odoo_company_scope.py", "class DataVersionOdooCompanyScopeService"),
+    ),
     "saved Odoo capture and restore ownership": (
         ("src/impodo/domain/odoo_saved_data.py", "class SavedOdooDataDefinition"),
         ("src/impodo/domain/odoo_saved_data.py", "class SavedOdooDataVersion"),

@@ -102,6 +102,10 @@ class SavedOdooDataRepository(Protocol):
         self, workspace_id: str
     ) -> SavedOdooRestoreBinding | None: ...
 
+    def get_restore_binding_for_generation(
+        self, project_id: str, saved_data_id: str, generation_id: str
+    ) -> SavedOdooRestoreBinding | None: ...
+
     def list_restore_bindings(
         self, project_id: str, saved_data_id: str, *, limit: int = 100, offset: int = 0
     ) -> tuple[SavedOdooRestoreBinding, ...]: ...

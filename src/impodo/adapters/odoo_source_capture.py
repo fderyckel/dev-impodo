@@ -48,6 +48,7 @@ from ..domain.odoo_source_capture import (
     OdooSourceCaptureConsistencyError,
     OdooSourceCaptureLimitError,
     OdooSourceCaptureRequest,
+    OdooSourceCaptureResponseLimitError,
     OdooSourceCaptureRowLimitExceeded,
     normalize_odoo_datetime,
     require_not_cancelled,
@@ -376,20 +377,18 @@ class Json2OdooSourceCapture:
         limit: int,
         cancellation: CancellationProbe | None = None,
     ) -> OdooCaptureSample:
-        """Return one bounded preview call, never final membership evidence."""
+        """Return a bounded preview, never final membership evidence."""
 
         if not 1 <= limit <= request.max_sample_rows:
             raise OdooSourceCaptureConfigurationError(
                 "Odoo capture sample limit is invalid"
             )
         require_not_cancelled(cancellation)
-        raw, response_bytes = self._search_read(
+        raw, response_bytes, limit, _ = self._search_value_page(
             request,
             context,
             domain=_base_domain(request),
-            fields=("id", "write_date", *request.read_field_names),
             limit=limit,
-            order="id asc",
             cancellation=cancellation,
         )
         rows = _require_rows(raw, maximum=limit)
@@ -508,7 +507,8 @@ class Json2OdooSourceCapture:
         ).encode("utf-8")
         if len(body) > request.max_request_bytes:
             raise OdooSourceCaptureLimitError(
-                "Odoo capture request exceeds the fixed byte limit"
+                f"The {request.model} capture request exceeds the byte limit. "
+                "Choose fewer fields or a smaller filter before freezing records."
             )
         url = (
             f"{self._config.base_url}/json/2/"
@@ -537,6 +537,34 @@ class Json2OdooSourceCapture:
             raise OdooSourceCaptureConsistencyError(
                 "Odoo capture returned malformed JSON"
             ) from error
+
+    def _search_value_page(
+        self,
+        request: OdooSourceCaptureRequest,
+        context: ProtectedOdooReadContext,
+        *,
+        domain: list[list[object]],
+        limit: int,
+        cancellation: CancellationProbe | None,
+    ) -> tuple[object, int, int, int]:
+        """Retry only oversized responses, preserving projection and keyset."""
+        reductions = 0
+        while True:
+            try:
+                raw, response_bytes = self._search_read(
+                    request, context, domain=domain,
+                    fields=("id", "write_date", *request.read_field_names),
+                    limit=limit, order="id asc", cancellation=cancellation,
+                )
+                return raw, response_bytes, limit, reductions
+            except OdooSourceCaptureResponseLimitError as error:
+                if limit == 1:
+                    raise OdooSourceCaptureResponseLimitError(
+                        f"Even one {request.model} record exceeds the Odoo response "
+                        "size limit. Choose fewer fields before freezing records."
+                    ) from error
+                limit = max(1, limit // 2)
+                reductions += 1
 
     def _search_count(
         self,
@@ -631,7 +659,11 @@ class Json2OdooSourceCapture:
                 self._sleep(0.05 * (2**attempt))
                 continue
             if len(payload) > request.max_response_bytes:
-                raise OdooSourceCaptureLimitError(
+                if status != 200:
+                    raise OdooSourceCaptureLimitError(
+                        "An unsuccessful Odoo capture response exceeds the fixed byte limit"
+                    )
+                raise OdooSourceCaptureResponseLimitError(
                     "Odoo capture response exceeds the fixed byte limit"
                 )
             if status in _TRANSIENT_STATUSES and attempt < self._config.retries:
@@ -666,6 +698,7 @@ class _Json2CaptureSession:
         self._row_count = 0
         self._page_count = 0
         self._record_request_count = initial_request_count
+        self._response_limit_retry_count = 0
         self._cancellation = cancellation
         self._started = False
         self._finished = False
@@ -681,11 +714,12 @@ class _Json2CaptureSession:
         if self._high_water_id == 0:
             self._finish()
             return
+        page_size = self._request.page_size
         while True:
             require_not_cancelled(self._cancellation)
             remaining_probe = self._request.maximum_rows + 1 - self._row_count
-            limit = min(self._request.page_size, remaining_probe)
-            raw, response_bytes = self._adapter._search_read(
+            limit = min(page_size, remaining_probe)
+            raw, response_bytes, limit, reductions = self._adapter._search_value_page(
                 self._request,
                 self._context,
                 domain=[
@@ -693,12 +727,12 @@ class _Json2CaptureSession:
                     ["id", ">", last_id],
                     ["id", "<=", self._high_water_id],
                 ],
-                fields=("id", "write_date", *self._request.read_field_names),
                 limit=limit,
-                order="id asc",
                 cancellation=self._cancellation,
             )
-            self._record_request_count += 1
+            self._record_request_count += 1 + reductions
+            self._response_limit_retry_count += reductions
+            page_size = min(page_size, limit)
             self._response_bytes += response_bytes
             rows = _require_rows(raw, maximum=limit)
             if not rows:
@@ -753,6 +787,7 @@ class _Json2CaptureSession:
             row_count=self._row_count,
             page_count=self._page_count,
             record_request_count=self._record_request_count,
+            response_limit_retry_count=self._response_limit_retry_count,
             response_bytes=self._response_bytes,
             normalized_bytes=self._normalized_bytes,
             capture_started_at=self._started_at,
@@ -1077,7 +1112,7 @@ def _bounded_urllib_transport(
             if declared is not None:
                 try:
                     if int(declared) > maximum_bytes:
-                        raise OdooSourceCaptureLimitError(
+                        raise OdooSourceCaptureResponseLimitError(
                             "Odoo capture response exceeds the fixed byte limit"
                         )
                 except ValueError as error:
@@ -1086,7 +1121,7 @@ def _bounded_urllib_transport(
                     ) from error
             raw = response.read(maximum_bytes + 1)
             if len(raw) > maximum_bytes:
-                raise OdooSourceCaptureLimitError(
+                raise OdooSourceCaptureResponseLimitError(
                     "Odoo capture response exceeds the fixed byte limit"
                 )
             return response.status, raw

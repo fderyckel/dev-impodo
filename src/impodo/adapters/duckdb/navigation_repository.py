@@ -30,6 +30,7 @@ from impodo.domain.workspace.errors import WorkspaceError
 from impodo.domain.workspace.workbench import (
     SourceMode,
     WorkspaceState,
+    WorkspaceStateCompatibilityError,
     WorkspaceStateNotFoundError,
 )
 
@@ -37,7 +38,7 @@ from .database import DuckDbWorkspaceDatabase
 from .project_load_outcome import read_project_load_outcome
 from .repository import DuckDbRepository
 from .serialization import decode_workspace_state
-from .transfer_navigation import PROGRESS_COLUMNS
+from .transfer_navigation import PROGRESS_COLUMNS, recover_transfer_navigation
 
 _SOURCE_SELECTION_HASH = """
     coalesce((SELECT json_extract_string(try_cast(selection_json AS JSON), '$.content_hash')
@@ -275,6 +276,8 @@ class WorkspaceNavigationRepository(DuckDbRepository):
             return WorkspaceNavigationSnapshot(
                 workspace_state, replace(self._with_projected_source(facts), transfer_progress=progress)
             )
+        except WorkspaceStateCompatibilityError:
+            raise
         except (duckdb.Error, TypeError, ValueError) as error:
             raise WorkspaceError(
                 "Stored workflow navigation evidence is invalid"
@@ -320,6 +323,7 @@ class WorkspaceNavigationRepository(DuckDbRepository):
         progress = None
         if state.source_mode is SourceMode.ODOO and data["workspace_id"] is not None:
             progress = TransferNavigationProgress(*(data[field] for field in PROGRESS_COLUMNS))
+            state, progress = recover_transfer_navigation(state, progress)
         return state, progress
 
     @staticmethod

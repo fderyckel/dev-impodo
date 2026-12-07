@@ -238,8 +238,8 @@ class ProductionReadinessBrowserTests(TestCase):
             self.assertEqual(redirect.status_code, 303)
             self.assertEqual(redirect.headers["location"], self.url)
             overview = self.client.get(f"/projects/{self.project_id}")
-            self.assertIn("Setup needs attention", overview.text)
-            self.assertIn("Continue Production setup", overview.text)
+            self.assertEqual(overview.status_code, 200)
+            self.assertIn(f'href="{self.url}">Continue Production setup</a>', overview.text)
             with self.assertRaisesRegex(WorkspaceError, "Finish Production setup"):
                 _assert_recipe_application_can_prepare(
                     context,
@@ -286,8 +286,9 @@ class ProductionReadinessBrowserTests(TestCase):
             self.assertIn("Production run", run_page.text)
             self.assertIn(f'href="{self.run_url}/odoo"', run_page.text)
             overview = client.get(f"/projects/{self.project_id}")
-            self.assertIn("Setup complete", overview.text)
-            self.assertIn("Continue review and load", overview.text)
+            self.assertEqual(overview.status_code, 200)
+            self.assertIn(f'href="{self.run_url}">Open Production run</a>', overview.text)
+            self.assertNotIn(f'href="{self.url}">Continue Production setup</a>', overview.text)
             ready = client.get(self.url)
             self.assertIn("Production Recipe work areas were created", ready.text)
             replay = client.post(self.url + "/resume", data={"csrf_token": field(ready, "csrf_token")},

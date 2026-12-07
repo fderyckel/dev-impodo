@@ -313,9 +313,15 @@ class SavedOdooRestoreFlowTests(ProjectSetupBrowserTestCase):
         self.assertFalse(result.verified)
 
     def test_retry_completed_operation_keeps_journal_and_exact_approved_evidence(self):
-        definition, version, _ = self._version(20)
-        state, _records, adapters = self._destination(20, OdooConnectionMode.REMOTE)
-        profile = self._profile(definition, OdooConnectionMode.REMOTE)
+        for major in (19, 20):
+            for mode in (OdooConnectionMode.LOCAL, OdooConnectionMode.REMOTE):
+                with self.subTest(major=major, mode=mode):
+                    self._assert_completed_retry_and_pending_admission(major, mode)
+
+    def _assert_completed_retry_and_pending_admission(self, major, mode):
+        definition, version, _ = self._version(major)
+        state, _records, adapters = self._destination(major, mode)
+        profile = self._profile(definition, mode)
         operation_id = str(uuid4())
         first = self._run(
             definition, version, profile, adapters, operation_id=operation_id
@@ -338,16 +344,19 @@ class SavedOdooRestoreFlowTests(ProjectSetupBrowserTestCase):
         bindings = repository.list_restore_bindings(
             definition.project_id, definition.saved_data_id
         )
+        service = self.app.state.context.saved_odoo_data
         with (
             patch.object(
                 type(self.app.state.context.reconciliation), "current", return_value=None
             ),
+            patch.object(service, "prepare_restore", wraps=service.prepare_restore) as prepare,
             self.assertRaises(SavedOdooActionError) as stopped,
         ):
             self._run(
                 definition, version, replace(profile, profile_id=str(uuid4())), adapters
             )
         self.assertEqual(stopped.exception.redirect_url, first.redirect_url)
+        prepare.assert_not_called()
         self.assertEqual(
             repository.list_restore_bindings(
                 definition.project_id, definition.saved_data_id

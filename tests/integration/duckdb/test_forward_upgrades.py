@@ -156,7 +156,7 @@ class ForwardUpgradeCompatibilityTests(unittest.TestCase):
                 ),
                 DATA_VERSION_STORE_GENERATION,
                 DATA_VERSION_STORE_VERSION,
-                "ffa11ff6724b012deda8d389d179cbe0c28541f5f60d42bc6975c49dad8dab01",
+                "216b1638000078abb7e3522d58bdfbccc97f397e33b0205769d97a64f7f85635",
             ),
             (
                 lambda c: initialize_migration_workspace_store(c, workspace),
@@ -172,8 +172,8 @@ class ForwardUpgradeCompatibilityTests(unittest.TestCase):
                 schema._ensure_workspace_database_schema,
                 SCHEMA_GENERATION,
                 SCHEMA_VERSION,
-                # Version 10 adds the bounded transfer navigation projection.
-                "8ca65bec37a9555ef8f44d06d8619f69d973a14774558697b821d97fd5f90aec",
+                # Version 11 binds compact transfer navigation to evidence versions.
+                "316a0ef7cca0c735c844e1f373d49ea45015f0724a4447ec6b55cd113b02157e",
             ),
         )
         for initialize, ensure, generation, version, fingerprint in stores:
@@ -277,7 +277,7 @@ class ForwardUpgradeCompatibilityTests(unittest.TestCase):
                     )
                     self.assertEqual(
                         connection.execute("SELECT * FROM schema_migration").fetchall(),
-                        [(8, 9, "current-mapping-validation-v9"), (9, 10, "transfer-navigation-v10")],
+                        [(8, 9, "current-mapping-validation-v9"), (9, 10, "transfer-navigation-v10"), (10, 11, "transfer-navigation-versions-v11")],
                     )
 
     def test_failed_upgrade_rolls_back_ddl_version_and_ledger(self) -> None:

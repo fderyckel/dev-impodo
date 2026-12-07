@@ -22,6 +22,32 @@ from tests.application.workspace.test_transfer_review import _WorkspaceRepositor
 
 
 class TransferPreflightTests(unittest.TestCase):
+    def test_recursive_reference_rechecks_identity_evidence_without_write_scope(self) -> None:
+        group = _model("x.group", "Group", existing=2)
+        group = replace(
+            group, scope_fields=("x_ancestor_id",), scope_dataset_ids=(group.dataset_id,),
+            compatible_fields=("name", "x_ancestor_id"), destination_handling="reference_only",
+        )
+        parent = replace(
+            _relation(group, group, "x_ancestor_id"),
+            destination_reused_link_count=1, incoming_link_count=0,
+        )
+        match = _match_plan((group,), (parent,))
+        workspace, package, approval = _approve(match)
+        service = TransferPreflightService()
+        report = service.build(workspace, package, approval, match, _fresh(match), recorded_by=LOCAL_ACTOR.identity)
+        self.assertTrue(report.ready)
+        self.assertEqual(report.datasets[0].approved_write_fields, ())
+        self.assertEqual(report.datasets[0].observed_compatible_fields, ())
+        self.assertFalse(report.relationships)
+
+        drifted = service.build(
+            workspace, package, approval, match,
+            _fresh(match, relationship_matches=()), recorded_by=LOCAL_ACTOR.identity,
+        )
+        self.assertFalse(drifted.ready)
+        self.assertIn("DESTINATION_RELATIONSHIP_SCOPE_DRIFT", drifted.blocker_codes)
+
     def test_unchanged_fresh_match_produces_portable_ready_report(self) -> None:
         workspace, package, approval, match = _approved_state()
         fresh = _fresh(match)

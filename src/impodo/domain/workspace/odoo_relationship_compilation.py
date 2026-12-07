@@ -21,6 +21,7 @@ from impodo.domain.mapping.contracts import (
     CategoricalCoveragePolicy,
     DatasetMapping,
     IdentityComponentMapping,
+    IdentityNullPolicy,
     MappingTargetMode,
     ReferenceKeyMapping,
     RelationshipMapping,
@@ -125,7 +126,7 @@ def compile_odoo_relationship_datasets(
                     f"handling for {related.model}"
                 )
         relationships_by_owner[owner.dataset_id].append(
-            _compile_relationship(relationship, related)
+            _compile_relationship(relationship, related, models_by_dataset)
         )
 
     return tuple(
@@ -133,7 +134,9 @@ def compile_odoo_relationship_datasets(
             dataset_id=item.dataset_id,
             target_model=item.model,
             mode=(
-                MappingTargetMode.UPSERT
+                MappingTargetMode.REFERENCE
+                if item.hierarchical_identity
+                else MappingTargetMode.UPSERT
                 if item.destination_handling == "transfer"
                 else MappingTargetMode.CREATE
                 if item.destination_handling in DESTINATION_CREATE_ONLY_HANDLINGS
@@ -142,6 +145,7 @@ def compile_odoo_relationship_datasets(
             on_existing=(
                 "unchanged"
                 if item.destination_handling in DESTINATION_CREATE_ONLY_HANDLINGS
+                and not item.hierarchical_identity
                 else None
             ),
             source_identity_column_keys=item.source_column_keys,
@@ -153,6 +157,14 @@ def compile_odoo_relationship_datasets(
                 IdentityComponentMapping(
                     source_column_keys=models_by_dataset[parent_id].source_column_keys,
                     target_fields=(field,),
+                    null_policy=(
+                        IdentityNullPolicy.OPTIONAL_SCOPE_NULL
+                        if item.hierarchical_identity else IdentityNullPolicy.REJECT
+                    ),
+                    blank_source_column_key=(
+                        models_by_dataset[parent_id].source_column_keys[0]
+                        if item.hierarchical_identity else None
+                    ),
                     resolver=RelationshipResolver(
                         origin=ResolverOrigin.TARGET_CATALOG,
                         model=models_by_dataset[parent_id].model,
@@ -178,9 +190,12 @@ def compile_odoo_relationship_datasets(
 def _compile_relationship(
     relationship: DestinationRelationshipMatch,
     related: DestinationModelMatch,
+    models_by_dataset: dict[str, DestinationModelMatch],
 ) -> RelationshipMapping:
-    origin = resolver_origin_for_destination_handling(
-        related.destination_handling
+    origin = (
+        ResolverOrigin.TARGET_CATALOG
+        if related.hierarchical_identity
+        else resolver_origin_for_destination_handling(related.destination_handling)
     )
     if (
         origin is ResolverOrigin.TARGET_CATALOG
@@ -205,6 +220,17 @@ def _compile_relationship(
             strict=True,
         )
     )
+    # The protected relationship crosswalk supplies the nested parent and optional
+    # explicitly empty scope when resolving an admitted hierarchy. The dependency
+    # projection retains those target fields and existing-only lookup meaning.
+    scope_mappings = (
+        tuple(
+            ReferenceKeyMapping(models_by_dataset[scope_dataset].source_column_keys[0], field)
+            for field, scope_dataset in zip(related.scope_fields, related.scope_dataset_ids, strict=True)
+        )
+        if related.hierarchical_identity
+        else ()
+    )
     return RelationshipMapping(
         target_field=relationship.field_name,
         kind=relationship.kind,
@@ -218,6 +244,7 @@ def _compile_relationship(
             ),
             model=related.model,
             key_mappings=key_mappings,
+            scope_mappings=scope_mappings,
         ),
         required=relationship.required,
         required_on_create=relationship.required,

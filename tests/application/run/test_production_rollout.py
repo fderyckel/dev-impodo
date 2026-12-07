@@ -350,8 +350,9 @@ class ProductionRolloutTests(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 200)
         self.assertIn("Production rollout", response.text)
-        self.assertIn("separate", response.text.casefold())
         self.assertEqual(new_setup.status_code, 200)
+        self.assertIn("different Production Odoo database", new_setup.text)
+        self.assertIn("separate read and write access", new_setup.text)
         today = datetime.now(UTC).astimezone().date().isoformat()
         self.assertIn(
             f'<input type="date" name="export_as_of" value="{today}" required>',

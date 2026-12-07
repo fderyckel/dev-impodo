@@ -485,6 +485,9 @@ class OdooSourceCaptureService:
                 record_request_count=sum(
                     item.record_request_count for item in accounting_segments
                 ),
+                response_limit_retry_count=sum(
+                    item.response_limit_retry_count for item in accounting_segments
+                ),
                 response_bytes=sum(item.response_bytes for item in accounting_segments),
                 normalized_bytes=sum(
                     item.normalized_bytes for item in accounting_segments
@@ -874,6 +877,7 @@ class OdooSourceCaptureService:
             WorkspaceState, OdooSchemaCatalog, tuple[OdooCaptureSelection, ...]
         ] | None = None,
         errors: dict[str, str] | None = None,
+        capability: Capability = Capability.SOURCE_CAPTURE,
     ) -> tuple[
         tuple[
             OdooSourceCaptureRequest,
@@ -886,7 +890,7 @@ class OdooSourceCaptureService:
 
         access = self._authorization.require(
             actor,
-            Capability.SOURCE_CAPTURE,
+            capability,
             workspace_id=workspace_id,
         )
         workspace_state = (
@@ -1093,12 +1097,19 @@ class OdooSourceCaptureService:
         workspace_id: str,
         *,
         actor: Actor,
+        review_inputs: tuple[
+            WorkspaceState, OdooSchemaCatalog, tuple[OdooCaptureSelection, ...]
+        ] | None = None,
     ) -> tuple[OdooSourceCaptureRequest, ...]:
-        """Validate current plans, including encrypted predicates, without Odoo I/O."""
+        """Validate current plans against the reviewed scope without Odoo I/O.
+
+        A caller inside a bounded local operation can reuse its verified inputs.
+        """
 
         return tuple(
             request for request, _, _ in self._contexts(
-                workspace_id, actor=actor, require_complete=False
+                workspace_id, actor=actor, require_complete=False,
+                review_inputs=review_inputs,
             )
         )
 
@@ -1108,13 +1119,21 @@ class OdooSourceCaptureService:
         schema: OdooSchemaCatalog,
         selections: tuple[OdooCaptureSelection, ...],
     ) -> dict[str, str]:
-        """Review each protected plan once using this page's verified inputs."""
+        """Review each plan against the saved scope using verified page inputs."""
 
         errors: dict[str, str] = {}
         try:
             self._contexts(
                 workspace_id, actor=actor, require_complete=False,
                 review_inputs=(workspace_state, schema, selections), errors=errors,
+                capability=(
+                    Capability.SOURCE_CAPTURE
+                    if any(
+                        item.protected_filter_artifact_hash is not None
+                        for item in selections
+                    )
+                    else Capability.PROJECT_VIEW
+                ),
             )
         except (
             OdooCaptureContractError, OdooSourceCaptureConfigurationError, WorkspaceError

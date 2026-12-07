@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
+from impodo.domain.odoo.compatibility import recognize_odoo_version
+from impodo.domain.shared.models import ModelMetadata
 from impodo.domain.workspace.contracts import SchemaField, SchemaModel
+from impodo.domain.workspace.hierarchical_transfer_identity import (
+    HierarchyIdentitySpec,
+    hierarchy_identity_schema_problem,
+)
 from impodo.domain.workspace.reference_keys import (
     COUNTRY_REFERENCE_KEY,
     CURRENCY_REFERENCE_KEY,
@@ -34,7 +41,14 @@ _SUPPORTED_KEY_TYPES = frozenset(
 )
 
 
-BUSINESS_KEY_POLICY_VERSION = 1
+BUSINESS_KEY_POLICY_VERSION = 2
+
+_CATEGORY_MODEL = "product.category"
+_CATEGORY_HIERARCHY_SCOPE_FIELDS = ("parent_id", "company_id")
+_CATEGORY_HIERARCHY_SPEC = HierarchyIdentitySpec(
+    _CATEGORY_MODEL, ("name",), _CATEGORY_HIERARCHY_SCOPE_FIELDS,
+    (_CATEGORY_MODEL, "res.company"),
+)
 
 
 class BusinessKeyRecommendationBasis(StrEnum):
@@ -75,6 +89,21 @@ class BusinessKeyRecommendationAssessment:
     outcome: BusinessKeyRecommendationOutcome
     preferred: BusinessKeyRecommendation | None
     alternatives: tuple[BusinessKeyRecommendation, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class GovernedTransferIdentity:
+    """Mandatory identity recommendations from a qualified Odoo model profile."""
+
+    key_fields: tuple[str, ...]
+    scope_fields: tuple[str, ...]
+    title: str
+    reason: str
+    warning: str = ""
+    comparison_field: str | None = None
+    hierarchy_spec: HierarchyIdentitySpec | None = None
+    required_reference_only: bool = False
+    problem: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +205,10 @@ _CURATED_RULES = {
         ),
     ),
     "uom.uom": _CuratedRule(
+        # Apply only when the connected schema actually contains the category.
+        # Standard relative-unit hierarchies in both majors have no such
+        # field. A name within relative_uom_id needs a verified self-scoped
+        # identity and must not be suggested as a simple scalar match.
         key_fields=("name",),
         scope_fields=("category_id",),
         fields=(
@@ -231,6 +264,145 @@ _CURATED_RULES = {
 }
 
 
+_COMPANY_CATEGORY_RULE = _CuratedRule(
+    key_fields=("name",),
+    scope_fields=_CATEGORY_HIERARCHY_SCOPE_FIELDS,
+    fields=(
+        _CuratedField("name", "char"),
+        _CuratedField("parent_id", "many2one", _CATEGORY_MODEL),
+        _CuratedField("company_id", "many2one", "res.company"),
+    ),
+    reason="A category name identifies a record within its parent path and company assignment.",
+    description="Category name within parent category and company",
+    warning=(
+        "Odoo can permit repeated names under one parent and distinguish shared "
+        "categories from company-owned categories. Data readiness must prove "
+        "every complete category path and its company assignments."
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _TransferIdentityProfile:
+    identity: GovernedTransferIdentity
+    required_fields: tuple[_CuratedField, ...]
+    incompatible_fields: tuple[str, ...]
+    problem: str
+
+
+_TRANSFER_IDENTITY_PROFILES = {
+    (_CATEGORY_MODEL, 19): _TransferIdentityProfile(
+        identity=GovernedTransferIdentity(
+            key_fields=("name",), scope_fields=("parent_id",), comparison_field="complete_name",
+            title="Category name within its full parent path",
+            reason="Odoo 19 stores the complete category path, which distinguishes identical names beneath different parents.",
+            warning="Every complete category path must match exactly.",
+        ),
+        required_fields=(
+            _CuratedField("name", "char"),
+            _CuratedField("parent_id", "many2one", _CATEGORY_MODEL),
+            _CuratedField("complete_name", "char"),
+        ),
+        incompatible_fields=("company_id", "company_ids"),
+        problem=(
+            "Product Category matching needs a verified full path and company "
+            "identity for this Odoo configuration. Use the file-based hierarchy "
+            "workflow for these categories and dependent products."
+        ),
+    ),
+    (_CATEGORY_MODEL, 20): _TransferIdentityProfile(
+        identity=GovernedTransferIdentity(
+            key_fields=("name",), scope_fields=_CATEGORY_HIERARCHY_SCOPE_FIELDS,
+            hierarchy_spec=_CATEGORY_HIERARCHY_SPEC,
+            required_reference_only=True,
+            title="Category name within its shared hierarchy",
+            reason="Match each category by its name, complete parent path and shared company assignment.",
+            warning="Every selected category and ancestor must have no assigned company and already exist in the destination.",
+        ),
+        required_fields=_COMPANY_CATEGORY_RULE.fields,
+        incompatible_fields=("company_ids",),
+        problem=(
+            "Odoo 20 Product Categories need verified Name, Parent Category "
+            "and Company fields. Refresh the Odoo source fields and capture "
+            "the complete category hierarchy."
+        ),
+    ),
+}
+_GOVERNED_TRANSFER_MODELS = frozenset(model for model, _ in _TRANSFER_IDENTITY_PROFILES)
+
+
+def governed_transfer_identity(
+    model: SchemaModel | ModelMetadata, *, odoo_version: str,
+) -> GovernedTransferIdentity | None:
+    """Qualify a declarative model/version compatibility rule against actual metadata."""
+    model_name = model.model if isinstance(model, ModelMetadata) else model.name
+    if model_name not in _GOVERNED_TRANSFER_MODELS:
+        return None
+    major = recognize_odoo_version(odoo_version).major
+    profile = _TRANSFER_IDENTITY_PROFILES.get((model_name, major)) if major is not None else None
+    if profile is None:
+        return GovernedTransferIdentity(
+            key_fields=(), scope_fields=(), title="Review the matching rule",
+            reason="The mandatory identity needs a supported Odoo version.",
+            problem="Choose a supported Odoo version and check the destination again.",
+        )
+    fields = model.fields if isinstance(model, ModelMetadata) else {field.name: field for field in model.fields}
+    identity = profile.identity
+    incompatible = (
+        any(name in fields for name in profile.incompatible_fields)
+        or any(
+            (field := fields.get(contract.name)) is None
+            or field.type != contract.field_type or field.relation != contract.relation
+            for contract in profile.required_fields
+        )
+    )
+    if identity.hierarchy_spec is not None:
+        incompatible = incompatible or hierarchy_identity_schema_problem(
+            identity.hierarchy_spec, fields, require_exportable=not isinstance(model, ModelMetadata),
+        ) is not None
+    elif identity.comparison_field is not None:
+        comparison = fields.get(identity.comparison_field)
+        incompatible = incompatible or comparison is None or comparison.stored is False or comparison.searchable is False
+    if incompatible:
+        return replace(identity, problem=profile.problem)
+    return identity
+
+
+def governed_transfer_identity_shape_problem(
+    *, model: str, odoo_version: str, key_fields: Sequence[str], scope_fields: Sequence[str],
+) -> str | None:
+    """Reject stale mandatory identity shapes before an unjournalled execution."""
+    if model not in _GOVERNED_TRANSFER_MODELS:
+        return None
+    major = recognize_odoo_version(odoo_version).major
+    profile = _TRANSFER_IDENTITY_PROFILES.get((model, major)) if major is not None else None
+    if profile is None:
+        return "Choose a supported Odoo version and check the destination again."
+    identity = profile.identity
+    expected_key = (identity.comparison_field,) if identity.comparison_field is not None else identity.key_fields
+    expected_scope = identity.scope_fields if identity.hierarchy_spec is not None else ()
+    if tuple(key_fields) != expected_key or tuple(scope_fields) != expected_scope:
+        return "The mandatory transfer identity changed. Check the destination and approve the current matching rule again."
+    return None
+
+
+def _company_category_surface(fields: dict[str, SchemaField]) -> bool:
+    """Recognize company-aware or incomplete native Category metadata."""
+    complete_name = fields.get("complete_name")
+    return (
+        "company_id" in fields
+        or "company_ids" in fields
+        or (complete_name is not None and complete_name.stored is False)
+    )
+
+
+def _company_category_fields_available(fields: dict[str, SchemaField]) -> bool:
+    """Require positive native evidence for the nullable hierarchy scope."""
+    if "company_ids" in fields or not _fields_are_available(_COMPANY_CATEGORY_RULE, fields):
+        return False
+    return hierarchy_identity_schema_problem(_CATEGORY_HIERARCHY_SPEC, fields) is None
+
+
 def recommend_business_key(model: SchemaModel) -> BusinessKeyRecommendation | None:
     """Return one safe recommendation or ``None`` when evidence is ambiguous."""
 
@@ -245,6 +417,13 @@ def assess_business_key_recommendation(
     fields = {field.name: field for field in model.fields}
     candidates = _constraint_candidates(model, fields)
     curated = _CURATED_RULES.get(model.name)
+    if model.name == _CATEGORY_MODEL and _company_category_surface(fields):
+        if not _company_category_fields_available(fields):
+            return BusinessKeyRecommendationAssessment(
+                outcome=BusinessKeyRecommendationOutcome.NO_SAFE_CANDIDATE,
+                preferred=None,
+            )
+        curated = _COMPANY_CATEGORY_RULE
     if curated is not None and _fields_are_available(curated, fields):
         enforced = any(
             candidate == (curated.key_fields, curated.scope_fields)

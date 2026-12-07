@@ -20,7 +20,11 @@ from impodo.adapters.odoo.connectors import (
     target_record_read_context,
 )
 from impodo.adapters.odoo.external_identity import external_lookup_values
-from impodo.adapters.odoo.lookup_values import bounded_lookup_query, lookup_values_equal
+from impodo.adapters.odoo.lookup_values import (
+    CategoryPathLookupLimitError,
+    bounded_lookup_query,
+    lookup_values_equal,
+)
 from impodo.domain.execution.odoo_scope import OdooApiScope
 from impodo.domain.mapping.source_record_identity import SOURCE_EXTERNAL_IDS_FIELD
 from impodo.domain.odoo.contracts import ConnectorError
@@ -172,6 +176,11 @@ class Json2ReadbackReader:
                     raise OdooReadbackError(
                         "Odoo read-back key is outside the reviewed load preview"
                     )
+                if (
+                    model == "product.category" and field == "complete_name"
+                    and (not isinstance(value, str) or not value)
+                ):
+                    raise OdooReadbackError("An exact Odoo category path is required")
                 normalized.append((field, operator, value))
                 query_fields.add(field)
             clean_fields = self._fields(model, lookup.fields)
@@ -186,7 +195,10 @@ class Json2ReadbackReader:
             raise OdooReadbackError(
                 "Odoo read-back fields are outside the reviewed load preview"
             )
-        query_domain, candidate_limit = bounded_lookup_query(model, normalized_domains)
+        try:
+            query_domain, candidate_limit = bounded_lookup_query(model, normalized_domains, maximum_bytes=MAX_READBACK_BODY_BYTES)
+        except CategoryPathLookupLimitError as error:
+            raise OdooReadbackError(str(error)) from error
         records = self._search(
             model,
             query_domain,
@@ -198,6 +210,12 @@ class Json2ReadbackReader:
             raise OdooReadbackError(
                 "Odoo read-back keys matched too many records safely"
             )
+        if model == "product.category" and "complete_name" in query_fields and any(
+            not isinstance(record.values["complete_name"], str)
+            or not record.values["complete_name"]
+            for record in records
+        ):
+            raise OdooReadbackError("Odoo returned incomplete category path evidence")
 
         grouped = []
         for domain, fields in zip(

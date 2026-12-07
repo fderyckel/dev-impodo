@@ -338,6 +338,11 @@
           <p>{{ guided_issue.reason }}</p>
           <p>Impodo prepared the other safe capture plans automatically. Review only this exception.</p>
         </div>
+      {% elif selected_model and current_plan_error %}
+        <div class="notice warning" role="alert">
+          <strong>Review the saved capture plan for {{ selected_model.label }}.</strong>
+          <p>{{ current_plan_error }}</p>
+        </div>
       {% elif guided_capture_issues %}
         <div class="notice warning" role="alert">
           <strong>{{ guided_capture_issues|length }} capture-plan exception{% if guided_capture_issues|length != 1 %}s{% endif %} remain{% if guided_capture_issues|length == 1 %}s{% endif %}.</strong>
@@ -391,13 +396,13 @@
                 <small>A stable technical name used by later mapping evidence.</small>
               </label>
               <label>
-                Records per Odoo request
+                Maximum records per Odoo request
                 <select name="page_size">
                   {% for limit in capture_page_sizes %}
                     <option value="{{ limit }}" {% if current and current.model == selected_model.name and current.page_size == limit %}selected{% elif not current and limit == 100 %}selected{% endif %}>{{ limit }}</option>
                   {% endfor %}
                 </select>
-                <small>Choose 10 for a constrained demo server, 100 for a cautious default, or 500 for a stronger server. This changes batch size, not the records included.</small>
+                <small>Choose 10 for a constrained demo server, 100 for a cautious default, or 500 for a stronger server. Impodo uses smaller batches if a response is too large, without changing the records or fields included.</small>
               </label>
             </div>
             <p class="muted">Odoo record identifiers and modification timestamps are kept separately as protected source evidence.</p>
@@ -672,11 +677,11 @@
             <form method="dialog"><button class="button navigation" type="submit">Close</button></form>
           </div>
         {% else %}
-          <p>Impodo will make {{ assessment.batch_count }} data request{% if assessment.batch_count != 1 %}s{% endif %}, each containing up to {{ assessment.page_size }} records.</p>
+          <p>Impodo expects at least {{ assessment.batch_count }} data request{% if assessment.batch_count != 1 %}s{% endif %}, each containing up to {{ assessment.page_size }} records. Wide records may require smaller batches.</p>
           {% if assessment.items|length > 1 %}
             <dl class="definition-list capture-summary">
               {% for plan, item in assessment.items %}
-                <div><dt>{{ plan.dataset_name }} ({{ plan.model }})</dt><dd>{{ "{:,}".format(item.matching_rows) }} records · {{ item.batch_count }} request{% if item.batch_count != 1 %}s{% endif %}</dd></div>
+                <div><dt>{{ plan.dataset_name }} ({{ plan.model }})</dt><dd>{{ "{:,}".format(item.matching_rows) }} records · at least {{ item.batch_count }} request{% if item.batch_count != 1 %}s{% endif %}</dd></div>
               {% endfor %}
             </dl>
           {% endif %}

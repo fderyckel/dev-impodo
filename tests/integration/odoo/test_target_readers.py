@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from impodo.application.run.odoo_requirements import (
     OdooCheckSupportingRequirement,
 )
 from impodo.application.supporting_lookup_service import SupportingLookupService
+from impodo.application.workspace.mapping.categorical_coverage import SourceKeyProjection
 from impodo.domain.execution.planner import (
     PreflightRequirementPlan,
     ReferenceReadRequirement,
@@ -1252,7 +1254,10 @@ class RecipeSupportingValueBatchTests(unittest.TestCase):
                 list(source_values),
             )
             return {
-                identity: source_values[(identity[0], columns)]
+                identity: SourceKeyProjection(
+                    Counter(source_values[(identity[0], columns)]),
+                    {column: column for column in columns},
+                )
                 for identity, columns in projections.items()
             }
 
@@ -1261,7 +1266,7 @@ class RecipeSupportingValueBatchTests(unittest.TestCase):
             actor=SimpleNamespace(),
             readiness_reader=reader,
             categorical_coverage=SimpleNamespace(
-                source_distinct_key_projections=included_source_keys
+                source_key_projection_counts=included_source_keys
             ),
             supporting_lookups=SimpleNamespace(
                 capture=lambda _workspace, **values: (

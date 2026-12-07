@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from tests.support.paths import REPOSITORY_ROOT
-
 from collections import namedtuple
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+import json
 import shutil
+import tempfile
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -23,6 +23,8 @@ from impodo.adapters.duckdb.preparation_session_repository import (
 )
 from impodo.adapters.duckdb.schema_repository import SchemaRepository
 from impodo.adapters.duckdb.source_repository import SourceRepository
+from impodo.adapters.odoo.connectors import Json2Config
+from impodo.adapters.odoo_source_capture import Json2OdooSourceCapture
 from impodo.application.odoo_capture_publication_service import (
     OdooCapturePublicationService,
 )
@@ -50,7 +52,10 @@ from impodo.domain.odoo_source_capture import (
     OdooSourceCaptureCancelled,
     OdooCaptureValueColumn,
 )
-from impodo.domain.odoo_source_policy import ODOO_SOURCE_POLICY_HASH
+from impodo.domain.odoo_source_policy import (
+    ODOO_SOURCE_POLICY_HASH,
+    odoo_source_policy_hash,
+)
 from impodo.domain.errors import ReadinessError
 from impodo.domain.mapping.contracts import (
     DatasetMapping,
@@ -89,7 +94,6 @@ from impodo.application.workspace.access import WorkspaceAccessContext
 
 HASHES = tuple("sha256:" + digit * 64 for digit in "123456789")
 DiskUsage = namedtuple("DiskUsage", "total used free")
-ROOT = REPOSITORY_ROOT
 COLUMNAR_TRANSFORMATIONS = PolarsTransformationAdapter()
 
 
@@ -113,9 +117,7 @@ class _WorkspaceAccess:
 
 class OdooCapturePublicationTests(unittest.TestCase):
     def setUp(self) -> None:
-        (ROOT / ".tmp").mkdir(exist_ok=True)
-        self.root = ROOT / ".tmp" / f"ocp-{uuid4()}"
-        self.root.mkdir()
+        self.root = Path(tempfile.mkdtemp(prefix="impodo-ocp-"))
         self.database = DuckDbWorkspaceDatabase(self.root)
         self.artifacts = LocalArtifactStore(self.root)
         self.workspace_states = WorkspaceStateRepository(self.database)
@@ -308,6 +310,103 @@ class OdooCapturePublicationTests(unittest.TestCase):
             tuple(row.values["x_score"] for row in table.rows),
             (1.25, 2.5),
         )
+
+    def test_wide_capture_publication_keeps_all_fields_odoo19(self) -> None:
+        self._verify_wide_capture_publication(19)
+
+    def test_wide_capture_publication_keeps_all_fields_odoo20(self) -> None:
+        self._verify_wide_capture_publication(20)
+
+    def _verify_wide_capture_publication(self, major: int) -> None:
+        model = self.schema.models[0]
+        names = tuple(f"x_field_{index:03d}" for index in range(182))
+        schema = replace(
+            self.schema, odoo_version=f"{major}.0",
+            policy_hash=odoo_source_policy_hash(major),
+            models=(replace(model, fields=(
+                *model.fields,
+                *(replace(model.fields[0], name=name, label=name) for name in names),
+            )),),
+            content_hash=HASHES[6],
+        )
+        workspace_id = self.workspace_state.workspace_id
+        self.schemas.save_odoo_schema_catalog(workspace_id, schema, actor=LOCAL_ACTOR)
+        selection = replace(
+            _selection(workspace_id, schema, self.now),
+            field_names=("name", *names), policy_hash=schema.policy_hash,
+            page_size=100, content_hash="", _calculate_content_hash=True,
+        )
+        self.sources.save_odoo_capture_selection(workspace_id, selection, actor=LOCAL_ACTOR)
+
+        # More than 8 MiB at the requested 100-record page size, but every
+        # individual value and record fits the existing safety limits.
+        ids = tuple(range(1, 104))
+        stamp = self.now.strftime("%Y-%m-%d %H:%M:%S")
+        repeated = "x" * 600
+        calls = []
+
+        def transport(url, headers, body, timeout, method, maximum_bytes):
+            payload = json.loads(body)
+            if url.endswith("/search_count"):
+                return 200, str(len(ids)).encode()
+            if payload["order"] == "id desc":
+                return 200, json.dumps([{"id": ids[-1]}]).encode()
+            after = next((operand for field, operator, operand in payload["domain"]
+                          if field == "id" and operator == ">"), 0)
+            page_ids = [identifier for identifier in ids if identifier > after][:payload["limit"]]
+            calls.append((payload["limit"], tuple(payload["fields"])))
+            rows = [
+                {
+                    field: (
+                        identifier if field == "id" else stamp if field == "write_date"
+                        else f"{identifier}:{field}:{repeated}"
+                    )
+                    for field in payload["fields"]
+                }
+                for identifier in page_ids
+            ]
+            return 200, json.dumps(rows, separators=(",", ":")).encode()
+
+        adapter = Json2OdooSourceCapture(
+            Json2Config(
+                base_url="https://odoo.example.test", database="production",
+                api_key="test-secret", retries=0,
+            ),
+            transport=transport,
+        )
+
+        class WideGateway(_Gateway):
+            def open_capture(self, request, context, *, cancellation=None):
+                return adapter.open_capture(request, context, cancellation=cancellation)
+
+        publication = self.service.publish(
+            workspace_id, WideGateway(schema, self.now), actor=LOCAL_ACTOR,
+        )
+        self.assertEqual([limit for limit, _ in calls], [100, 50, 50, 50])
+        self.assertTrue(all(
+            fields == ("id", "write_date", *selection.field_names) for _, fields in calls
+        ))
+        snapshot = publication.source_snapshot
+        self.assertEqual(self.sources.get_current_source_snapshots(workspace_id), (snapshot,))
+        self.assertEqual(self.repository.get_current(workspace_id), publication.manifest)
+        with self.artifacts.materialize_source_snapshot(
+            _data_version_id(workspace_id), snapshot.parquet_storage_key,
+            expected_sha256=snapshot.parquet_sha256,
+        ) as path:
+            table = load_source_snapshot_table(path, snapshot)
+        self.assertEqual(len(table.rows), len(ids))
+        for identifier, row in zip(ids, table.rows, strict=True):
+            self.assertEqual(
+                row.values,
+                {field: f"{identifier}:{field}:{repeated}" for field in selection.field_names},
+            )
+        origins = self.provenance.read_current_origins(
+            workspace_id, actor=LOCAL_ACTOR, now=self.now + timedelta(hours=1),
+        )
+        self.assertIsNotNone(origins)
+        self.assertEqual(tuple(
+            identifier for batch in origins[1] for identifier in batch.odoo_ids
+        ), ids)
 
     def test_two_model_capture_promotes_one_atomic_source_set(self) -> None:
         base_model = self.schema.models[0]
@@ -811,7 +910,7 @@ class _Gateway:
                 target_hash=self.schema.connection_target_hash,
                 connection_mode="REMOTE",
                 database="production",
-                odoo_version="19.0",
+                odoo_version=self.schema.odoo_version,
                 snapshot_timestamp=self.now.isoformat(),
             ),
             models={

@@ -258,13 +258,12 @@ only the bounded identity and required values needed for matching and Final
 review. That minimum relationship evidence does not turn the whole supporting
 record type into full migration data.
 
-Odoo 20 changed several unit fields. Bills of Materials and their lines use
-`uom_id` instead of `product_uom_id`; Product no longer has `uom_po_id`; and a
-Unit of Measure uses a reference-unit relationship instead of the Odoo 19
-category, rounding, and unit-type fields. Impodo shows the native fields from
-the connected database. It does not treat an Odoo 19 field as an automatic
-alias, and it does not treat a unit category and a reference unit as the same
-business concept.
+Bills of Materials and their lines use `product_uom_id` in Odoo 19 and
+`uom_id` in Odoo 20. The examined standard builds of both versions also use
+reference units to define conversion ratios. Impodo shows the fields from
+your connected database. If your units use a reference unit instead of a
+category, choose and review a matching rule that identifies those units
+uniquely in your destination.
 
 ## How Recipes reuse this work
 

@@ -67,7 +67,7 @@ class LoadControlUpgradeTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     connection.execute("SELECT * FROM schema_migration").fetchall(),
-                    [(4, 5, "execution-load-control-events-v5"), (5, 6, "transformation-field-counts-v6"), (6, 7, "saved-odoo-source-company-v7"), (7, 8, "private-operator-errors-v8"), (8, 9, "current-mapping-validation-v9"), (9, 10, "transfer-navigation-v10")],
+                    [(4, 5, "execution-load-control-events-v5"), (5, 6, "transformation-field-counts-v6"), (6, 7, "saved-odoo-source-company-v7"), (7, 8, "private-operator-errors-v8"), (8, 9, "current-mapping-validation-v9"), (9, 10, "transfer-navigation-v10"), (10, 11, "transfer-navigation-versions-v11")],
                 )
 
     def test_failed_v4_upgrade_rolls_back_the_new_table_and_version(self):

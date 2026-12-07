@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -12,7 +13,6 @@ from impodo.adapters.duckdb.request_timing import collect_duckdb_request_timings
 from impodo.application.destination_matching_service import DestinationMatchKeyChoice
 from impodo.domain.odoo.contracts import ConnectorTransportError
 from impodo.domain.odoo_database_binding import OdooDatabaseBindingRole
-from impodo.domain.odoo_source_policy import odoo_source_policy_hash
 from impodo.domain.workspace.destination_matching import DestinationMatchPlan
 from impodo.domain.workspace.workbench import (
     OdooConnectionMode,
@@ -63,41 +63,26 @@ class DestinationMatchingRecoveryTests(unittest.TestCase):
                     self.assertIsNone(rows[0]["result"])
 
     def test_failed_check_keeps_choices_and_retry_saves_the_same_rule(self):
-        original_schema = browser_scenarios._browser_schema
         for major in (19, 20):
-            with self.subTest(major=major):
-
-                def schema_for_major(workspace, *, selected_major=major):
-                    schema = original_schema(workspace)
-                    return replace(
-                        schema,
-                        fingerprint=replace(
-                            schema.fingerprint,
-                            odoo_version=f"{selected_major}.0",
-                            module_versions={"base": f"{selected_major}.0.1.0"},
-                        ),
-                    )
-
-                with (
-                    patch.object(
-                        browser_scenarios, "_browser_schema", schema_for_major
-                    ),
-                    patch.object(
-                        browser_scenarios,
-                        "ODOO_SOURCE_POLICY_HASH",
-                        odoo_source_policy_hash(major),
-                    ),
-                ):
-                    fixture = fixtures.TransferPageReadTests("runTest")
-                    fixture.setUp()
-                    try:
-                        self._exercise_recovery(fixture, major)
-                    finally:
-                        fixture.tearDown()
+            # The readiness reader uses the fixture's default version for the
+            # destination. Explicit source requests keep their major.
+            with (
+                self.subTest(major=major),
+                patch.object(
+                    browser_scenarios, "_browser_schema",
+                    partial(browser_scenarios._browser_schema, odoo_major=major),
+                ),
+            ):
+                fixture = fixtures.TransferPageReadTests("runTest")
+                fixture.setUp()
+                try:
+                    self._exercise_recovery(fixture, major)
+                finally:
+                    fixture.tearDown()
 
     def _exercise_recovery(self, fixture, major):
         context = fixture.app.state.context
-        frozen, _schema = fixture._frozen_odoo_source_workspace()
+        frozen, _schema = fixture._frozen_odoo_source_workspace(odoo_major=major)
         actor = resolve_local_actor(context)
         configured = context.workspace_states.configure_transfer_destination(
             frozen.workspace_id,

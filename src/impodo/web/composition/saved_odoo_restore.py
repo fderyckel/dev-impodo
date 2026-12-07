@@ -25,8 +25,8 @@ from impodo.application.transfer_review_service import TransferReviewService
 from impodo.domain.execution.models import ExecutionRunStatus
 from impodo.domain.execution.odoo_scope import execution_api_scope
 from impodo.domain.odoo_database_binding import (
-    OdooDatabaseBinding,
     OdooDatabaseBindingRole,
+    OdooDatabaseGeneration,
     database_scope_hash,
 )
 from impodo.domain.odoo_relationship_scope import OdooRelationshipCaptureAction
@@ -222,7 +222,7 @@ def _configure_destination(
 
 def _pending_restore(
     context: WebContext, profile: SavedOdooRestoreProfile, *, actor: Actor,
-    current_binding: OdooDatabaseBinding,
+    generation: OdooDatabaseGeneration,
 ) -> str | None:
     """Keep a changed operation or profile from bypassing an unresolved journal."""
 
@@ -243,18 +243,15 @@ def _pending_restore(
             if (
                 not previous.destination_configured
                 or database_scope_hash(previous.destination_odoo_base_url, previous.destination_odoo_database)
-                != current_binding.scope_hash
+                != generation.scope_hash
             ):
                 continue
             run = context.execution.current_transfer_run(binding.workspace_id)
             if run is None:
                 continue
             previous_binding = previous.destination_database_binding
-            generation = context.odoo_database_bindings.repository.current(
-                current_binding.organization_id, current_binding.scope_hash,
-            )
             if generation.generation > 0 and (
-                (previous_binding is not None and previous_binding.generation_hash != current_binding.generation_hash)
+                (previous_binding is not None and previous_binding.generation_hash != generation.generation_hash)
                 or (previous_binding is None and generation.declared_at is not None and run.started_at < generation.declared_at)
             ):
                 # These receipts belong to a declared predecessor. Keep them as
@@ -309,18 +306,42 @@ def restore_saved_odoo_data(
             lambda: saved_identity_alias_rules(context, profile, definition, actor=actor, manage=True)
         )
     alias_rules_by_model = {item.model: item for item in alias_rules}
-    state = run_local_operation_sync(
-        lambda: service.prepare_restore(
+    def admit_restore():
+        existing_binding = None
+        existing_run = None
+        if not check_only:
+            existing_binding = service.restore_binding_for_operation(
+                project_id, saved_data_id, version_number, actor=actor, operation_id=operation_id,
+            )
+            if existing_binding is not None:
+                existing_run = context.execution.current_transfer_run(existing_binding.workspace_id)
+            if existing_run is None:
+                version = service.repository.get_version(project_id, saved_data_id, version_number)
+                generation = context.odoo_database_bindings.current(
+                    version.workspace_id, base_url=profile.base_url, database=profile.database,
+                    actor=actor, capability=Capability.EXPORT_PLAN_EXECUTE,
+                    scope=scope, authorization_receipt=authorization_receipt,
+                )
+                pending = _pending_restore(context, profile, actor=actor, generation=generation)
+                if pending:
+                    raise SavedOdooActionError(
+                        "An earlier restore to this database needs verification. Review that run before starting another restore.",
+                        redirect_url=pending,
+                    )
+        state = service.prepare_restore(
             project_id,
             saved_data_id,
             version_number,
             actor=actor,
             operation_id=operation_id,
         )
-    )
-    existing_run = run_local_operation_sync(
-        lambda: context.execution.current_transfer_run(state.workspace_id)
-    )
+        if existing_binding is not None and existing_binding.workspace_id != state.workspace_id:
+            raise WorkspaceError("The saved restore operation belongs to another workspace")
+        if existing_run is None:
+            existing_run = context.execution.current_transfer_run(state.workspace_id)
+        return state, existing_run
+
+    state, existing_run = run_local_operation_sync(admit_restore)
     if existing_run is not None:
         run_local_operation_sync(
             lambda: context.odoo_database_bindings.require_current(
@@ -359,7 +380,12 @@ def restore_saved_odoo_data(
                 base_url=profile.base_url, database=profile.database,
                 actor=actor, capability=Capability.EXPORT_PLAN_EXECUTE,
             )
-            return _pending_restore(context, profile, actor=actor, current_binding=current_binding)
+            generation = context.odoo_database_bindings.repository.current(
+                current_binding.organization_id, current_binding.scope_hash,
+            )
+            if generation.generation_hash != current_binding.generation_hash:
+                raise WorkspaceError("The database was declared recreated; start a fresh review workspace")
+            return _pending_restore(context, profile, actor=actor, generation=generation)
         pending = run_local_operation_sync(unresolved)
         if pending:
             raise SavedOdooActionError(

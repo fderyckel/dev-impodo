@@ -19,6 +19,7 @@ from .odoo_source_policy import (
     CURRENT_ODOO_SOURCE_POLICY,
     ODOO_SOURCE_POLICY_HASH,
     READABLE_ODOO_SOURCE_POLICY_HASHES,
+    capture_field_names_fit_request,
 )
 from .serialization import canonical_json, content_hash
 from .source_binding import OdooSourceBinding, SourceOriginKind
@@ -26,15 +27,13 @@ from .source_binding import OdooSourceBinding, SourceOriginKind
 ODOO_CAPTURE_CONTRACT_VERSION = 4
 PROTECTED_FILTER_CONTRACT_VERSION = 5
 RELATED_CAPTURE_CONTRACT_VERSION = 6
-MAX_ODOO_CAPTURE_FIELDS = CURRENT_ODOO_SOURCE_POLICY.max_fields
 MAX_ODOO_CAPTURE_ROWS = CURRENT_ODOO_SOURCE_POLICY.max_rows
 # Main record types remain deliberately small for a reviewable migration.
 # Relationship preservation may add internal linked-only support plans without
 # widening those roots, so the complete immutable set has its own larger bound.
 MAX_ODOO_CAPTURE_ROOT_DATASETS = 10
 MAX_ODOO_CAPTURE_DATASETS = 50
-# The policy value remains the maximum request size for saved-policy
-# compatibility. Each selection binds its exact approved size in its own hash.
+# Each selection binds its approved maximum page size in its own hash.
 ODOO_CAPTURE_PAGE_SIZE = CURRENT_ODOO_SOURCE_POLICY.page_size
 ODOO_CAPTURE_PAGE_SIZES = (10, 100, ODOO_CAPTURE_PAGE_SIZE)
 ODOO_CAPTURE_FIELD_TYPES = frozenset(
@@ -216,15 +215,19 @@ class OdooCaptureSelection:
             raise OdooCaptureContractError("Odoo capture model is invalid")
         if (
             not self.field_names
-            or len(self.field_names) > MAX_ODOO_CAPTURE_FIELDS
             or self.field_names != tuple(sorted(set(self.field_names)))
             or any(_FIELD_NAME.fullmatch(item) is None for item in self.field_names)
             or "id" in self.field_names
             or "write_date" in self.field_names
         ):
             raise OdooCaptureContractError(
-                "Odoo capture fields must be sorted, unique, bounded technical "
+                "Odoo capture fields must be sorted, unique technical "
                 "names without protected identity fields"
+            )
+        if not capture_field_names_fit_request(self.field_names):
+            raise OdooCaptureContractError(
+                f"The {self.model} field names exceed the Odoo request size limit. "
+                "Choose fewer fields before saving this capture plan."
             )
         clauses = tuple(self.filter_clauses)
         if (

@@ -34,7 +34,11 @@ from impodo.adapters.odoo.external_identity import (
     external_id_domain,
     external_lookup_values,
 )
-from impodo.adapters.odoo.lookup_values import bounded_lookup_query, lookup_values_equal
+from impodo.adapters.odoo.lookup_values import (
+    CategoryPathLookupLimitError,
+    bounded_lookup_query,
+    lookup_values_equal,
+)
 from impodo.domain.execution.models import MAX_CREATE_BATCH_ROWS
 from impodo.domain.execution.odoo_scope import OdooApiScope
 from impodo.domain.execution.odoo_write import (
@@ -146,8 +150,12 @@ class Json2WriteExecutor:
     ) -> tuple[int, ...]:
         """Return at most two IDs for one exact service-generated key."""
 
-        if any(field == SOURCE_EXTERNAL_IDS_FIELD for field, _, _ in domain):
-            return self.find_ids_many(model, (domain,))[0]
+        if any(
+            field == SOURCE_EXTERNAL_IDS_FIELD
+            or (model == "product.category" and field == "complete_name")
+            for field, _, _ in domain
+        ):
+            return self.find_ids_many(model, (domain,))[0][:2]
 
         permitted = self.scope.lookup_fields(model)
         if not permitted:
@@ -237,11 +245,19 @@ class Json2WriteExecutor:
                     raise OdooWriteRejected(
                         "Odoo business-key lookup is outside the reviewed preview"
                     )
+                if (
+                    model == "product.category" and field == "complete_name"
+                    and (not isinstance(value, str) or not value)
+                ):
+                    raise OdooWriteRejected("An exact Odoo category path is required")
                 requested_fields.add(field)
                 conditions.append((field, "=", value))
             normalized.append(tuple(conditions))
 
-        query_domain, candidate_limit = bounded_lookup_query(model, normalized)
+        try:
+            query_domain, candidate_limit = bounded_lookup_query(model, normalized, maximum_bytes=MAX_WRITE_BODY_BYTES)
+        except CategoryPathLookupLimitError as error:
+            raise OdooWriteRejected(str(error)) from error
         fields = tuple(sorted(requested_fields))
         response = self._post(
             model,
@@ -258,15 +274,25 @@ class Json2WriteExecutor:
         if not isinstance(response, list) or len(response) > candidate_limit:
             raise OdooWriteRejected("Odoo returned an invalid bulk lookup result")
         results: list[list[int]] = [[] for _domain in normalized]
+        category_path_lookup = model == "product.category" and "complete_name" in requested_fields
+        seen_ids: set[int] = set()
         for item in response:
             if not isinstance(item, Mapping):
                 raise OdooWriteRejected("Odoo returned an invalid bulk lookup result")
             identifier = item.get("id")
             if type(identifier) is not int or identifier <= 0:
                 raise OdooWriteRejected("Odoo returned an invalid bulk lookup result")
+            if any(field not in item for field in fields) or identifier in seen_ids:
+                raise OdooWriteRejected("Odoo returned incomplete bulk lookup evidence")
+            seen_ids.add(identifier)
+            if category_path_lookup and (
+                not isinstance(item["complete_name"], str)
+                or not item["complete_name"]
+            ):
+                raise OdooWriteRejected("Odoo returned incomplete category path evidence")
             for index, domain in enumerate(normalized):
                 if all(
-                    lookup_values_equal(item.get(field), value)
+                    lookup_values_equal(item[field], value)
                     for field, _operator, value in domain
                 ):
                     results[index].append(identifier)

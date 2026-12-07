@@ -76,7 +76,7 @@ class TargetWorkflowBrowserTests(ProjectSetupBrowserTestCase):
         self.assertTrue(target_navigation.odoo_access_active)
         self.assertEqual(
             tuple(page.page_id for page in target_navigation.stages[1].pages),
-            ("schema",),
+            ("schema-records", "schema-related", "schema-matching"),
         )
         self.assertIn("You will return to that Source data choice", target.text)
         self.assertIn('title="Odoo access"', target.text)
@@ -666,7 +666,8 @@ class TargetWorkflowBrowserTests(ProjectSetupBrowserTestCase):
         self.assertIsNotNone(schema)
         self.assertEqual(schema.origin, SchemaOrigin.LOCAL_MANUAL)
         schema_page = self.client.get(drafted.headers["location"])
-        self.assertIn("Needs Odoo check", schema_page.text)
+        self.assertIn("Created an unchecked local draft", schema_page.text)
+        self.assertIn("unverified local draft", schema_page.text)
         self.assertIn("name | Name | char", schema_page.text)
 
     def test_registered_local_schema_uses_selected_config_without_api_key(
@@ -772,11 +773,7 @@ class TargetWorkflowBrowserTests(ProjectSetupBrowserTestCase):
         self.local_odoo_reader.get_model_catalog.assert_called_once()
         self.assertEqual(self.model_catalog_calls, [])
         verified_page = self.client.get(refreshed.headers["location"])
-        self.assertIn("The Odoo list is ready", verified_page.text)
-        self.assertIn(
-            "The connection to local Odoo was checked during this session",
-            verified_page.text,
-        )
+        self.assertIn("Loaded 3 available record type(s) from Odoo", verified_page.text)
         self.assertIn("Update available choices", verified_page.text)
         self.assertIn("Has Odoo changed?", verified_page.text)
         self.assertIn("Save record types", verified_page.text)
@@ -788,9 +785,8 @@ class TargetWorkflowBrowserTests(ProjectSetupBrowserTestCase):
         cached_page = self.client.get(
             f"/workspaces/{registered.workspace_id}/schema"
         )
-        self.assertIn("The Odoo list is ready", cached_page.text)
         self.assertIn(
-            "Support details",
+            "Find local Odoo to refresh",
             cached_page.text,
         )
         self.assertIn("The saved Odoo list is still available", cached_page.text)

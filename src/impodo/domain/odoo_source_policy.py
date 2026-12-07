@@ -8,12 +8,27 @@ silently widening it.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 
-from .serialization import content_hash
+from .serialization import canonical_json, content_hash
 
-ODOO_SOURCE_POLICY_CONTRACT_VERSION = 5
+ODOO_SOURCE_POLICY_CONTRACT_VERSION = 6
+ODOO_CAPTURE_REQUEST_MAX_BYTES = 64 * 1024
+
+
+def capture_field_names_fit_request(
+    field_names: Iterable[str], *, maximum_bytes: int = ODOO_CAPTURE_REQUEST_MAX_BYTES
+) -> bool:
+    """Bound projected names by request size, including protected origins.
+
+    The transport also checks the full context, filter and pagination payload.
+    """
+    return (
+        len(canonical_json(("id", "write_date", *field_names)).encode("utf-8"))
+        < maximum_bytes
+    )
 
 
 class TargetInstanceAssurance(StrEnum):
@@ -46,7 +61,6 @@ class OdooSourcePolicy:
     capture_field_types: tuple[str, ...]
     capture_relationship_types: tuple[str, ...]
     writable_field_types: tuple[str, ...]
-    max_fields: int
     max_relationship_fields: int
     max_relationship_members_per_row: int
     max_rows: int
@@ -100,7 +114,6 @@ ODOO_19_SOURCE_POLICY = OdooSourcePolicy(
         "selection",
         "text",
     ),
-    max_fields=50,
     max_relationship_fields=50,
     max_relationship_members_per_row=10_000,
     max_rows=10_000,
@@ -109,7 +122,7 @@ ODOO_19_SOURCE_POLICY = OdooSourcePolicy(
     max_filter_set_members=100,
     max_filter_bytes=16 * 1024,
     max_sample_rows=50,
-    max_request_bytes=64 * 1024,
+    max_request_bytes=ODOO_CAPTURE_REQUEST_MAX_BYTES,
     max_response_bytes=8 * 1024 * 1024,
     max_value_bytes=256 * 1024,
     max_row_bytes=1024 * 1024,
@@ -190,7 +203,7 @@ def odoo_source_policy_from_hash(policy_hash: str) -> OdooSourcePolicy | None:
     )
 
 # Earlier selections remain readable as historical evidence. Planning a new
-# capture still requires ODOO_SOURCE_POLICY_HASH and an updated selection.
+# capture requires the verified major's current policy and an updated selection.
 PREVIOUS_ODOO_SOURCE_POLICY_HASH = (
     "sha256:403be4a671a9e2a25ddee994ff0c337e0b271438a7ae47a60d68f5be3572ac01"
 )
@@ -198,9 +211,11 @@ READABLE_ODOO_SOURCE_POLICY_HASHES = frozenset(
     {
         *ODOO_SOURCE_POLICY_HASHES.values(),
         PREVIOUS_ODOO_SOURCE_POLICY_HASH,
-        # Earlier stored-only captures remain readable, but cannot be reused
-        # as current evidence for the expanded editable scalar surface.
-        *(content_hash(replace(policy, contract_version=4).to_dict())
-          for policy in ODOO_SOURCE_POLICIES.values()),
+        # Exact version 4 and 5 identities for Odoo 19 and 20. They identify
+        # saved evidence only; live requests require the version 6 policy.
+        "sha256:8b1110263ce79af7e8bb82cf191a8bae740522ae3425c73ff5e8daecccbb9e87",
+        "sha256:ee190373e24ca31d1e5bed314f2fe00e6ff6f5fee035bd4569df78ccae831c67",
+        "sha256:0d9b5c80888cc22f40f6089a28e9da446735e75960d9f4d4879e5cc54dda94b0",
+        "sha256:5ced3bda9d45d3afe8d359b763f9156273788a85289a2d59a5c56b8ef7bc9ad9",
     }
 )

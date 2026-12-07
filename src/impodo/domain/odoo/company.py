@@ -7,9 +7,26 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 
 from impodo.domain.serialization import content_hash
+
+MAX_ODOO_COMPANY_CONTEXTS = 1_000
+
+
+def odoo_company_context_hash(
+    primary_company_id: int, allowed_company_ids: Sequence[int],
+) -> str:
+    """Bind the ordered company context used by the read identity probe."""
+    return content_hash(
+        {
+            "contract_version": 4,
+            "kind": "ODOO_AVAILABLE_COMPANY_SCOPE",
+            "primary_company_id": primary_company_id,
+            "allowed_company_ids": list(allowed_company_ids),
+        }
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,14 +61,7 @@ class OdooCompanySelection:
     @property
     def context_hash(self) -> str:
         """Match the connector's observed company-context identity contract."""
-        return content_hash(
-            {
-                "contract_version": 4,
-                "kind": "ODOO_AVAILABLE_COMPANY_SCOPE",
-                "primary_company_id": self.company_id,
-                "allowed_company_ids": [self.company_id],
-            }
-        )
+        return odoo_company_context_hash(self.company_id, (self.company_id,))
 
     def to_json(self) -> str:
         """Serialize only into protected target-specific storage."""

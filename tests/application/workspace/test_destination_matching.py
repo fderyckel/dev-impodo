@@ -583,7 +583,7 @@ class DestinationMatchingTests(unittest.TestCase):
             category.dataset_id
         ]
 
-        self.assertEqual(governed.title, "Category name within parent category")
+        self.assertEqual(governed.title, "Category name within its full parent path")
         self.assertEqual(governed.source_column_keys, ("category-path",))
         self.assertEqual(governed.key_fields, ("complete_name",))
         self.assertEqual(
@@ -737,7 +737,7 @@ class DestinationMatchingTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(
             WorkspaceError,
-            "requires captured Name, Complete Name, and Parent Category evidence",
+            "Capture Name, Complete Name and the protected identity relationships",
         ):
             DestinationMatchingService(source_values).check(
                 self.workspace,
@@ -770,7 +770,7 @@ class DestinationMatchingTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(
             WorkspaceError,
-            "requires captured Name, Complete Name, and Parent Category evidence",
+            "Capture Name, Complete Name and the protected identity relationships",
         ):
             DestinationMatchingService(source_values).check(
                 self.workspace,

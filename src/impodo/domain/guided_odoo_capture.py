@@ -17,13 +17,13 @@ from enum import StrEnum
 from impodo.domain.mapping.create_field_policy import required_create_hook_inputs
 from impodo.domain.odoo_capture import (
     MAX_ODOO_CAPTURE_DATASETS,
-    MAX_ODOO_CAPTURE_FIELDS,
     MAX_ODOO_CAPTURE_ROOT_DATASETS,
     OdooCaptureRole,
     OdooCaptureSelection,
 )
 from impodo.domain.odoo_relationship_scope import OdooRelationshipScope
 from impodo.domain.odoo_source_capture import is_odoo_capture_value_field
+from impodo.domain.odoo_source_policy import capture_field_names_fit_request
 from impodo.domain.workspace.business_keys import (
     assess_business_key_recommendation,
 )
@@ -82,7 +82,7 @@ class GuidedOdooCapturePlanDraft:
             or _DATASET_NAME.fullmatch(self.dataset_name) is None
             or not self.field_names
             or self.field_names != tuple(sorted(set(self.field_names)))
-            or len(self.field_names) > MAX_ODOO_CAPTURE_FIELDS
+            or not capture_field_names_fit_request(self.field_names)
         ):
             raise ValueError("Guided Odoo capture-plan draft is invalid")
         if (
@@ -323,16 +323,15 @@ def propose_guided_odoo_capture_plans(
         if field_issue is not None:
             issues.append(field_issue)
             continue
-        if len(fields) > MAX_ODOO_CAPTURE_FIELDS:
+        if not capture_field_names_fit_request(fields):
             issues.append(
                 GuidedOdooCapturePlanIssue(
                     code=GuidedOdooCaptureIssueCode.FIELD_LIMIT,
                     model=model.name,
                     model_label=model.label,
                     reason=(
-                        f"{model.label} needs {len(fields)} source fields, but one "
-                        f"capture plan can include at most "
-                        f"{MAX_ODOO_CAPTURE_FIELDS}. Choose the business fields "
+                        f"The {len(fields)} field names for {model.label} exceed "
+                        "the Odoo request size limit. Choose the business fields "
                         "that belong in this migration."
                     ),
                 )

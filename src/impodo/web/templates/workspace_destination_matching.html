@@ -58,6 +58,7 @@
       <div class="matching-model-list" id="destination-value-mappings">
         {% for row in matching_rows %}
           {% set row_index = loop.index %}
+          {% set hierarchical_identity = row.hierarchical_identity %}
           {% set row_ready = row.result and row.result.ready and not row.result.write_blocking_reasons %}
           <article class="matching-model-card{% if row_ready %} is-ready{% elif row.result %} needs-review{% endif %}" data-matching-model>
             <header class="matching-model-header">
@@ -65,9 +66,11 @@
               <span class="status {% if row_ready %}ready{% elif row.result %}blocked{% else %}current{% endif %}">{% if row_ready %}Checked{% elif row.result %}Needs review{% else %}Ready to check{% endif %}</span>
             </header>
 
-            {% with view=row.row_inclusion_view, dataset_index=loop.index0 %}
-              {% include "mapping/_row_inclusion.html" %}
-            {% endwith %}
+            {% if hierarchical_identity %}<p>Every captured record and its ancestors are included.</p>{% else %}
+              {% with view=row.row_inclusion_view, dataset_index=loop.index0 %}
+                {% include "mapping/_row_inclusion.html" %}
+              {% endwith %}
+            {% endif %}
 
             <div class="identity-field destination-handling-field">
               {% if row.destination_handling_locked %}
@@ -79,12 +82,16 @@
                 <select id="destination-handling-{{ row_index }}" name="destination_handling" required>
                   <option value="{{ row.dataset.dataset_id }}::reference_only" {% if row.destination_handling == 'reference_only' %}selected{% endif %}>Use only to match linked destination records</option>
                   <option value="{{ row.dataset.dataset_id }}::reuse_only" {% if row.destination_handling == 'reuse_only' %}selected{% endif %}>Reuse existing destination records only</option>
-                  <option value="{{ row.dataset.dataset_id }}::reuse_or_create" {% if row.destination_handling == 'reuse_or_create' %}selected{% endif %}>Reuse existing; create identity and required values only</option>
-                  <option value="{{ row.dataset.dataset_id }}::transfer" {% if row.destination_handling == 'transfer' %}selected{% endif %}>Transfer missing records using selected fields</option>
+                  {% if hierarchical_identity %}
+                    {% if row.destination_handling == 'reuse_or_create' %}<option value="{{ row.dataset.dataset_id }}::reuse_or_create" selected>Keep existing hierarchy records</option>{% endif %}
+                  {% else %}
+                    <option value="{{ row.dataset.dataset_id }}::reuse_or_create" {% if row.destination_handling == 'reuse_or_create' %}selected{% endif %}>Reuse existing; create identity and required values only</option>
+                    <option value="{{ row.dataset.dataset_id }}::transfer" {% if row.destination_handling == 'transfer' %}selected{% endif %}>Transfer missing records using selected fields</option>
+                  {% endif %}
                 </select>
               {% endif %}
               {% if row.destination_handling_locked_reason == 'match_existing' %}<small>Fixed by the Stage 2 “Use existing destination records only” decision.</small>{% elif row.destination_handling_locked_reason == 'preserve_linked' %}<small>Fixed by the Stage 2 “Keep linked value” decision.</small>{% endif %}
-              <small>{% if row.destination_handling == 'reference_only' %}Impodo checks only records referenced by the data being transferred. It will not create or update this record type.{% elif row.destination_handling == 'reuse_only' %}Every captured source identity must already exist exactly once in the destination. Impodo will not prepare creates for this record type.{% elif row.destination_handling == 'reuse_or_create' %}A matching destination record is reused unchanged. Otherwise, Impodo prepares only the identity and required values; unsafe or incomplete required values remain a named decision.{% else %}Existing identities are reused; missing records may be created from the selected fields after transfer review.{% endif %}</small>
+              <small>{% if hierarchical_identity %}Each captured record must already exist in the same hierarchy in the destination. Impodo will reuse each record unchanged.{% elif row.destination_handling == 'reference_only' %}Impodo checks only records referenced by the data being transferred. It will not create or update this record type.{% elif row.destination_handling == 'reuse_only' %}Every captured source identity must already exist exactly once in the destination. Impodo will not prepare creates for this record type.{% elif row.destination_handling == 'reuse_or_create' %}A matching destination record is reused unchanged. Otherwise, Impodo prepares only the identity and required values; unsafe or incomplete required values remain a named decision.{% else %}Existing identities are reused; missing records may be created from the selected fields after transfer review.{% endif %}</small>
             </div>
 
             {% if row.governed_identity %}
@@ -98,7 +105,7 @@
               </div>
               <div class="governed-identity-components" aria-label="Required identity fields">
                 {% for component in governed.components %}
-                  <label class="governed-identity-component"><input type="checkbox" checked disabled><span><strong>{{ component.label }}</strong><small>{% if component.scope %}Required parent scope{% else %}Required business field{% endif %} &middot; <code>{{ component.field_name }}</code></small></span></label>
+                  <label class="governed-identity-component"><input type="checkbox" checked disabled><span><strong>{{ component.label }}</strong><small>{% if hierarchical_identity and component.scope and governed.hierarchy_spec and component.field_name != governed.hierarchy_spec.scope_fields[0] %}Additional blank scope{% elif component.scope %}Required parent scope{% else %}Required business field{% endif %} &middot; <code>{{ component.field_name }}</code></small></span></label>
                 {% endfor %}
               </div>
               {% if row.optional_identifiers and row.additional_candidates %}
@@ -118,10 +125,14 @@
               <details class="matching-technical-details">
                 <summary>Why is this required?</summary>
                 <p>{{ governed.warning }}</p>
-                {% if governed.relationship_scoped %}<p>Impodo compares the frozen {{ governed.comparison_label }} exactly so equal names under different parents stay separate. The parent link remains protected relationship evidence.</p>{% else %}<p>Impodo compares the captured {{ governed.comparison_label }} exactly. Values are not normalised or matched approximately.</p>{% endif %}
+                {% if hierarchical_identity %}<p>Impodo checks the exact identifiers and every ancestor. Any additional hierarchy scope must be explicitly blank on each record.</p>{% elif governed.relationship_scoped %}<p>Impodo compares the frozen {{ governed.comparison_label }} exactly so equal names under different parents stay separate. The parent link remains protected relationship evidence.</p>{% else %}<p>Impodo compares the captured {{ governed.comparison_label }} exactly. Values are not normalised or matched approximately.</p>{% endif %}
               </details>
             {% elif row.governed_identity_required %}
-              <div class="matching-card-error">{{ app_icon("exclamation-triangle") }}<div><strong>Required category identity evidence is missing.</strong><span>Return to the source data and capture Complete Name with the protected Parent Category relationship before matching.</span></div></div>
+              {% if row.governed_identity_problem %}
+                <div class="matching-card-error">{{ app_icon("exclamation-triangle") }}<div><strong>Record identity needs review.</strong><span>{{ row.governed_identity_problem }}</span></div></div>
+              {% else %}
+                <div class="matching-card-error">{{ app_icon("exclamation-triangle") }}<div><strong>Required identity evidence is missing.</strong><span>Return to the source data and capture the required identity fields and their protected relationships before matching.</span></div></div>
+              {% endif %}
             {% elif row.primary_candidates %}
               <div class="identity-question"><span>Match {{ row.model_label }} using</span><div class="identity-expression" data-identity-summary aria-live="polite"></div></div>
               <div class="identity-fields">
@@ -155,12 +166,22 @@
                 <label for="match-scope-{{ row_index }}"><span>Match within</span><small>Use a parent or company when the same identifier occurs in separate groups</small></label>
                 <select id="match-scope-{{ row_index }}" name="match_scope">
                   <option value="">All records</option>
-                  {% for candidate in row.scope_candidates %}<option value="{{ candidate.value }}" {% if candidate.field_name in row.selected_scopes %}selected{% endif %}>{{ candidate.label }}</option>{% endfor %}
+                  {% for candidate in row.scope_candidates %}<option value="{{ candidate.value }}" {% if row.selected_scopes and candidate.field_name == row.selected_scopes[0] %}selected{% endif %}>{{ candidate.label }}{% if candidate.recursive %} (full hierarchy){% endif %}</option>{% endfor %}
                 </select>
-                <small>Each linked parent or company must already have one matching destination record.</small>
+                <small>Each linked parent or company must already have one matching destination record.{% if row.scope_candidates|selectattr('recursive')|list %} A parent in this record type checks the complete hierarchy, including its roots.{% endif %}</small>
               </div>
+              {% if row.hierarchy_external_candidates %}
+                <div class="identity-field">
+                  <label for="match-scope-extra-{{ row_index }}"><span>Additional hierarchy scope</span><small>Optional when matching through a parent in this record type</small></label>
+                  <select id="match-scope-extra-{{ row_index }}" name="match_scope_extra">
+                    <option value="">No additional scope</option>
+                    {% for candidate in row.hierarchy_external_candidates %}<option value="{{ candidate.value }}" {% if row.selected_scopes|length > 1 and candidate.field_name == row.selected_scopes[1] %}selected{% endif %}>{{ candidate.label }}</option>{% endfor %}
+                  </select>
+                  <small>The additional relationship must be blank on every captured hierarchy record.</small>
+                </div>
+              {% endif %}
             {% endif %}
-            {% if (row.destination_handling in ['reference_only', 'reuse_only'] and row.selected_keys|length == 1 and not row.selected_scopes) or row.identity_alias_present %}
+            {% if (row.destination_handling in ['reference_only', 'reuse_only'] and row.selected_keys|length == 1 and not row.selected_scopes and not hierarchical_identity) or row.identity_alias_present %}
               <details class="matching-technical-details" {% if row.identity_alias_present or identity_alias_evidence_error %}open{% endif %}>
                 <summary>Use different destination values</summary>
                 <p>Use an exact destination value when a linked record has a different name or code. This record type must use one identifier and existing destination records only. Impodo checks each destination value before accepting the mapping.</p>

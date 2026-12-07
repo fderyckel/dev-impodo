@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
 import unittest
+from dataclasses import replace
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from impodo.domain.mapping.contracts import MappingTargetMode, ResolverOrigin
@@ -28,6 +29,37 @@ from impodo.domain.workspace.odoo_relationship_compilation import (
 
 
 class OdooRelationshipCompilationTests(unittest.TestCase):
+    def test_hierarchy_preserve_linked_is_existing_scoped_reference(self) -> None:
+        owner = _model("x.record", ("record-name",), ("name",))
+        scope = replace(
+            _model("x.region", ("region-code",), ("x_code",), destination_handling="reference_only"),
+            source_row_count=0, source_distinct_key_count=0, destination_create_key_count=0,
+        )
+        for has_external in (False, True):
+            with self.subTest(has_external=has_external):
+                group = _model("x.group", ("group-code",), ("x_code",), destination_handling="reuse_or_create")
+                fields = ("x_parent_group_id", "x_region_id") if has_external else ("x_parent_group_id",)
+                scope_ids = (group.dataset_id, scope.dataset_id) if has_external else (group.dataset_id,)
+                group = replace(
+                    group, destination_existing_key_count=1, destination_create_key_count=0,
+                    scope_fields=fields, scope_dataset_ids=scope_ids,
+                )
+                relationship = _relationship(owner, group, "x_group_id", required=True)
+                decision = replace(
+                    _decision(owner.model, "x_group_id", group.model),
+                    action=OdooRelationshipCaptureAction.PRESERVE_LINKED,
+                )
+                models = (owner, group, scope) if has_external else (owner, group)
+                datasets = compile_odoo_relationship_datasets(
+                    _plan(models, (relationship,)), relationship_scope=_scope(decision),
+                )
+                compiled_owner = next(item for item in datasets if item.dataset_id == owner.dataset_id)
+                related = next(item for item in datasets if item.dataset_id == group.dataset_id)
+                self.assertEqual(related.mode, MappingTargetMode.REFERENCE)
+                self.assertEqual(compiled_owner.relationships[0].resolver.origin, ResolverOrigin.TARGET_CATALOG)
+                self.assertEqual(tuple(item.target_field for item in compiled_owner.relationships[0].resolver.scope_mappings), fields)
+                self.assertFalse(extract_dataset_dependency_edges(datasets))
+
     def test_compiles_transfer_edge_to_target_then_dataset(self) -> None:
         line = _model("mrp.bom.line", ("code-column",), ("x_code",))
         product = _model(

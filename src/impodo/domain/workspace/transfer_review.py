@@ -22,6 +22,9 @@ from impodo.domain.cutover.approvals import (
 )
 from impodo.domain.serialization import canonical_json, content_hash
 from impodo.domain.shared.access import Actor, ActorIdentity
+from impodo.domain.workspace.hierarchical_transfer_identity import (
+    is_hierarchical_identity_scope,
+)
 
 TRANSFER_REVIEW_CONTRACT_VERSION = 9
 TRANSFER_REVIEW_APPROVAL_CONTRACT_VERSION = 1
@@ -105,11 +108,12 @@ class TransferReviewDataset:
         ):
             raise ValueError("Transfer-review identity alias binding is invalid")
         if (
-            len(self.scope_fields) > 1
+            (len(self.scope_fields) > 1 and not self.hierarchical_identity)
             or len(self.scope_fields) != len(self.scope_dataset_ids)
+            or len(set(self.scope_fields)) != len(self.scope_fields)
             or any(_TECHNICAL_NAME.fullmatch(name) is None for name in self.scope_fields)
             or any(not value for value in self.scope_dataset_ids)
-            or set(self.scope_fields).intersection(self.key_fields)
+            or set(self.scope_fields).intersection(self.key_fields or (self.key_field,))
         ):
             raise ValueError("Transfer-review relational scope is invalid")
         if any(
@@ -166,6 +170,11 @@ class TransferReviewDataset:
             raise ValueError("Transfer-review model policy is invalid")
         if self.model_policy == "reuse_only" and self.destination_create_record_count:
             raise ValueError("Reuse-only models cannot have missing destination records")
+        if self.hierarchical_identity and (
+            self.model_policy == "upsert" or self.destination_create_record_count
+            or self.scalar_write_fields or self.relationship_write_fields or self.excluded_source_record_count
+        ):
+            raise ValueError("Hierarchical review permits only existing unchanged records")
         if self.create_field_providers != tuple(
             sorted(set(self.create_field_providers), key=lambda item: item[0])
         ) or any(
@@ -187,6 +196,15 @@ class TransferReviewDataset:
             self.scalar_write_fields + self.relationship_write_fields
         ):
             raise ValueError("Excluded source fields cannot be in the write scope")
+
+    @property
+    def hierarchical_identity(self) -> bool:
+        """Recognize the same recursive identity used by destination matching."""
+
+        return is_hierarchical_identity_scope(
+            key_fields=self.key_fields or (self.key_field,), scope_fields=self.scope_fields,
+            scope_dataset_ids=self.scope_dataset_ids, dataset_id=self.dataset_id,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,12 +367,21 @@ class TransferReviewPackage:
         ) != len(self.datasets):
             raise ValueError("Transfer-review datasets must be unique")
         datasets_by_id = {item.dataset_id: item for item in self.datasets}
-        if any(
-            parent_id not in datasets_by_id or parent_id == item.dataset_id
-            or datasets_by_id[parent_id].scope_fields
-            for item in self.datasets for parent_id in item.scope_dataset_ids
-        ):
-            raise ValueError("Transfer review scope requires a selected unscoped parent")
+        for item in self.datasets:
+            if item.hierarchical_identity:
+                for scope_id in item.scope_dataset_ids[1:]:
+                    scope = datasets_by_id.get(scope_id)
+                    if (
+                        scope is None or scope.scope_fields
+                        or scope.model_policy != "reuse_only"
+                    ):
+                        raise ValueError("Hierarchical review requires any additional scope to use a selected existing-only identity")
+            elif any(
+                parent_id not in datasets_by_id or parent_id == item.dataset_id
+                or datasets_by_id[parent_id].scope_fields
+                for parent_id in item.scope_dataset_ids
+            ):
+                raise ValueError("Transfer review scope requires a selected unscoped parent")
         expected_relationships = tuple(
             sorted(
                 self.relationships,

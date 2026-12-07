@@ -8,6 +8,7 @@ import re
 import tempfile
 import time
 import unittest
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta, timezone
@@ -56,6 +57,7 @@ from impodo.application.odoo_read_failures import (
     OdooReadWorkflowError,
 )
 from impodo.application.preflight_service import MANIFEST_NAME
+from impodo.application.shared.artifacts import WorkspaceArtifactStore
 from impodo.application.shared.secrets import SecretStoreError
 from impodo.application.workspace.execution.load_jobs import LoadJobResult
 from impodo.application.workspace.preparation.job_models import (
@@ -1052,9 +1054,20 @@ class ProjectSetupBrowserTestCase(unittest.TestCase):
         )
 
     def _registered_remote_schema_workspace(self, *, odoo_major: int = 19):
+        return self._registered_odoo_schema_workspace(
+            odoo_major=odoo_major, connection_mode=OdooConnectionMode.REMOTE,
+        )
+
+    def _registered_odoo_schema_workspace(
+        self, *, odoo_major: int, connection_mode: OdooConnectionMode,
+    ):
         context = self.app.state.context
         created = self.workspaces.create(
-            name="Remote summary recovery",
+            name=(
+                "Remote summary recovery"
+                if connection_mode is OdooConnectionMode.REMOTE
+                else "Local schema recovery"
+            ),
             source_system="Odoo",
             source_mode="ODOO",
         )
@@ -1062,8 +1075,12 @@ class ProjectSetupBrowserTestCase(unittest.TestCase):
         workspace_state = _register_workspace_through_services(
             context,
             created,
-            connection_mode=OdooConnectionMode.REMOTE,
-            base_url="https://remote.example.test",
+            connection_mode=connection_mode,
+            base_url=(
+                "https://remote.example.test"
+                if connection_mode is OdooConnectionMode.REMOTE
+                else "http://127.0.0.1:18069"
+            ),
             database="production",
             intended_models=("res.partner",),
         )
@@ -1232,6 +1249,7 @@ class ProjectSetupBrowserTestCase(unittest.TestCase):
         connection_mode: OdooConnectionMode = OdooConnectionMode.LOCAL,
         odoo_major: int = 19,
         additional_fields: tuple[SchemaField, ...] = (),
+        source_snapshot_builder: Callable[[WorkspaceArtifactStore, SourceSnapshot], SourceSnapshot] | None = None,
     ):
         context = self.app.state.context
         created = self.workspaces.create(
@@ -1354,6 +1372,8 @@ class ProjectSetupBrowserTestCase(unittest.TestCase):
             parquet_sha256="sha256:" + "6" * 64,
             created_at=now,
         )
+        if source_snapshot_builder is not None:
+            source_snapshot = source_snapshot_builder(context.artifacts, source_snapshot)
         package_dataset = SourcePackageDataset(
             dataset_id=dataset.dataset_id,
             display_name=dataset.name,
@@ -1368,8 +1388,8 @@ class ProjectSetupBrowserTestCase(unittest.TestCase):
                 "logical_name": "large_contacts",
                 "physical_selection_hash": "sha256:" + "3" * 64,
                 "reader_contract_version": 2,
-                "data_logical_hash": "sha256:" + "5" * 64,
-                "parquet_sha256": "sha256:" + "6" * 64,
+                "data_logical_hash": source_snapshot.data_logical_hash,
+                "parquet_sha256": source_snapshot.parquet_sha256,
             },
         )
         dataset = package_dataset.to_mapping_dataset()

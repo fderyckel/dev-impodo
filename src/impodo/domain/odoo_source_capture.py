@@ -33,6 +33,7 @@ from .odoo_provenance import OdooOriginBatch, OdooRelationshipOriginColumn
 from .odoo_source_policy import (
     CURRENT_ODOO_SOURCE_POLICY,
     TargetInstanceAssurance,
+    capture_field_names_fit_request,
     odoo_source_policy_from_hash,
 )
 from .odoo_source_scope import is_writable_related_many2one
@@ -56,6 +57,10 @@ class OdooSourceCaptureConfigurationError(OdooSourceCaptureError):
 
 class OdooSourceCaptureLimitError(OdooSourceCaptureError):
     """A fixed request, value, row, page, or snapshot limit was exceeded."""
+
+
+class OdooSourceCaptureResponseLimitError(OdooSourceCaptureLimitError):
+    """The response cap was reached before a record page could be decoded."""
 
 
 class OdooSourceCaptureRowLimitExceeded(OdooSourceCaptureLimitError):
@@ -113,6 +118,7 @@ class OdooCaptureAssessment:
 
     @property
     def batch_count(self) -> int | None:
+        """Minimum value-page count; response limits may require smaller pages."""
         if self.exceeds_maximum:
             return None
         return (self.matching_rows + self.page_size - 1) // self.page_size
@@ -272,7 +278,6 @@ class OdooSourceCaptureRequest:
         projection = tuple(self.projection)
         if (
             not projection
-            or len(projection) > policy.max_fields
             or any(
                 not isinstance(item, OdooCaptureFieldProjection)
                 for item in projection
@@ -315,6 +320,15 @@ class OdooSourceCaptureRequest:
         ):
             raise OdooSourceCaptureConfigurationError(
                 "Odoo dependency projection is invalid"
+            )
+        if not capture_field_names_fit_request(
+            (*(item.name for item in projection),
+             *(item.name for item in relationships)),
+            maximum_bytes=self.max_request_bytes,
+        ):
+            raise OdooSourceCaptureConfigurationError(
+                f"The {self.model} field names exceed the Odoo request size limit. "
+                "Choose fewer fields before freezing records."
             )
         clauses = tuple(self.filter_clauses)
         if (
@@ -512,7 +526,11 @@ class OdooCapturePage:
 
 @dataclass(frozen=True, slots=True)
 class OdooCaptureAccounting:
-    """Honest interval/high-water accounting after a complete page stream."""
+    """Interval accounting after a complete capture.
+
+    Record requests include logical response-limit retries, not internal
+    transport retries. Response bytes cover completed bounded responses.
+    """
 
     high_water_id: int
     row_count: int
@@ -526,6 +544,7 @@ class OdooCaptureAccounting:
     target_instance_assurance: TargetInstanceAssurance
     consistency_limitation: str
     read_segment_count: int = 1
+    response_limit_retry_count: int = 0
 
     def __post_init__(self) -> None:
         if (
@@ -534,6 +553,11 @@ class OdooCaptureAccounting:
             or self.row_count > CURRENT_ODOO_SOURCE_POLICY.max_rows
             or self.page_count < 0
             or self.page_count > self.row_count
+            or not 0 <= self.response_limit_retry_count <= self.record_request_count
+            or self.response_limit_retry_count > (
+                (max(ODOO_CAPTURE_PAGE_SIZES).bit_length() - 1)
+                * self.read_segment_count
+            )
             # Older saved accounting has high-water + page calls. Current
             # accounting also includes the one bounded pre-value count call.
             or self.read_segment_count < 0
@@ -549,7 +573,7 @@ class OdooCaptureAccounting:
                 self.read_segment_count > 0
                 and not (
                     self.page_count + self.read_segment_count
-                    <= self.record_request_count
+                    <= self.record_request_count - self.response_limit_retry_count
                     <= self.page_count + 2 * self.read_segment_count
                 )
             )
@@ -601,11 +625,13 @@ def plan_odoo_source_capture(
         or selection.context_hash != schema.read_context_hash
     ):
         raise OdooSourceCaptureConfigurationError(
-            "Odoo capture selection no longer matches the current schema evidence"
+            "Odoo capture selection no longer matches the current schema evidence. "
+            "Refresh Odoo details and review the capture plan."
         )
     if policy is None:
         raise OdooSourceCaptureConfigurationError(
-            "Odoo capture selection no longer matches the current schema evidence"
+            "Odoo capture selection no longer matches the current schema evidence. "
+            "Refresh Odoo details and review the capture plan."
         )
     schema_model = next(
         (item for item in schema.models if item.name == selection.model),

@@ -366,6 +366,15 @@ class SavedOdooDataRegistryTests(unittest.TestCase):
         self.assertEqual(
             self.repository.get_restore_binding(workspace.workspace_id), binding
         )
+        self.assertEqual(
+            self.repository.get_restore_binding_for_generation(
+                binding.project_id, binding.saved_data_id, binding.generation_id,
+            ),
+            binding,
+        )
+        self.assertIsNone(self.repository.get_restore_binding_for_generation(
+            binding.project_id, binding.saved_data_id, str(uuid4()),
+        ))
         self.assertEqual(self.repository.list_restore_bindings(binding.project_id, binding.saved_data_id), (binding,))
         self.assertEqual(self.repository.list_restore_bindings(binding.project_id, binding.saved_data_id, offset=1), ())
         self.assertEqual(self.repository.list_project_restore_bindings(binding.project_id), (binding,))

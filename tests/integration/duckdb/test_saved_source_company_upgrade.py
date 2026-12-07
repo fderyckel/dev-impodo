@@ -71,7 +71,7 @@ class SavedSourceCompanyUpgradeTests(unittest.TestCase):
             )
             self.assertEqual(
                 connection.execute("SELECT * FROM schema_migration").fetchall(),
-                [(6, 7, "saved-odoo-source-company-v7"), (7, 8, "private-operator-errors-v8"), (8, 9, "current-mapping-validation-v9"), (9, 10, "transfer-navigation-v10")],
+                [(6, 7, "saved-odoo-source-company-v7"), (7, 8, "private-operator-errors-v8"), (8, 9, "current-mapping-validation-v9"), (9, 10, "transfer-navigation-v10"), (10, 11, "transfer-navigation-versions-v11")],
             )
             self.assertIsNone(read_saved_source_company(connection))
 

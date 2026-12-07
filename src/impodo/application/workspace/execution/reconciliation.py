@@ -65,6 +65,7 @@ from impodo.domain.shared.models import (
     BusinessReference,
     LogicalReference,
     OdooWriteIdentity,
+    target_record_binding_hash,
 )
 from impodo.domain.workspace.contracts import OdooSchemaCatalog
 from impodo.domain.workspace.errors import WorkspaceError
@@ -1214,29 +1215,32 @@ class ReconciliationService:
         if intent.kind == "scalar":
             return intent.value
         value = intent.value
-        if isinstance(value, tuple):
-            identifiers = tuple(
-                self._expected_reference_id(
-                    item,
-                    intent,
-                    metadata,
-                    by_source,
-                    resolved_ids,
-                    identity_cache,
-                )
-                for item in value
+        values = value if isinstance(value, tuple) else (value,)
+        identifiers = tuple(
+            self._expected_reference_id(
+                item,
+                intent,
+                metadata,
+                by_source,
+                resolved_ids,
+                identity_cache,
             )
+            for item in values
+        )
+        bindings = intent.target_binding_hashes
+        if bindings and (
+            len(bindings) != len(identifiers)
+            or any(
+                binding and target_record_binding_hash(intent.related_model, identifier) != binding
+                for binding, identifier in zip(bindings, identifiers, strict=True)
+            )
+        ):
+            raise WorkspaceError("A related Odoo business key now targets a different record; compare again")
+        if isinstance(value, tuple):
             return () if intent.relation_operation == "remove" else tuple(
                 sorted(set(identifiers))
             )
-        return self._expected_reference_id(
-            value,
-            intent,
-            metadata,
-            by_source,
-            resolved_ids,
-            identity_cache,
-        )
+        return identifiers[0]
 
     def _expected_reference_id(
         self,

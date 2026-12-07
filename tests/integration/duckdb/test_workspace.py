@@ -425,8 +425,10 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         rebound = self.schemas.rebind_current_access(
             self.workspace_state.workspace_id,
             _metadata_snapshot(),
+            expected_catalog=schema,
             read_credential_binding_hash="sha256:" + "7" * 64,
             read_identity=_read_identity(("res.partner",)),
+            review_changes=False,
             actor=LOCAL_ACTOR,
         )
 
@@ -465,6 +467,7 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         with patch.object(self.schemas.workspaces, "get", return_value=inherited), \
                 patch.object(self.schemas.sources, "get_source_selection", side_effect=AssertionError("Reconnection must use saved schema")):
             rebound = self.schemas.rebind_current_access(inherited.workspace_id, _metadata_snapshot(),
+                expected_catalog=schema, review_changes=False,
                 read_credential_binding_hash="sha256:" + "7" * 64,
                 read_identity=_read_identity(("res.partner",)), actor=LOCAL_ACTOR)
         self.assertEqual(rebound.content_hash, schema.content_hash)
@@ -493,8 +496,10 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         rebound = self.schemas.rebind_current_access(
             self.workspace_state.workspace_id,
             relabeled,
+            expected_catalog=schema,
             read_credential_binding_hash="sha256:" + "7" * 64,
             read_identity=_read_identity(("res.partner",)),
+            review_changes=False,
             actor=LOCAL_ACTOR,
         )
 
@@ -664,8 +669,10 @@ class WorkspaceLifecycleTests(unittest.TestCase):
             self.schemas.rebind_current_access(
                 self.workspace_state.workspace_id,
                 changed,
+                expected_catalog=schema,
                 read_credential_binding_hash="sha256:" + "7" * 64,
                 read_identity=_read_identity(("res.partner",)),
+                review_changes=False,
                 actor=LOCAL_ACTOR,
             )
 

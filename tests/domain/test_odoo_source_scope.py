@@ -223,6 +223,76 @@ class OdooSourceScopeTests(unittest.TestCase):
         self.assertEqual(suggestions[0].recommendation_profile_version, 5)
         self.assertTrue(suggestions[0].identity_scope)
 
+    def test_native_bom_units_are_supporting_relationships_on_both_majors(self) -> None:
+        for major, unit_field in ((19, "product_uom_id"), (20, "uom_id")):
+            with self.subTest(major=major):
+                models = tuple(
+                    SchemaModel(
+                        name=model,
+                        label=model,
+                        fields=(
+                            _relationship(
+                                unit_field,
+                                "Unit",
+                                "uom.uom",
+                                required=True,
+                                stored=True,
+                            ),
+                        ),
+                    )
+                    for model in ("mrp.bom", "mrp.bom.line")
+                )
+                suggestions = propose_related_odoo_data(models)
+                self.assertEqual(len(suggestions), 2)
+                for suggestion in suggestions:
+                    self.assertEqual(suggestion.field_name, unit_field)
+                    self.assertIs(suggestion.handling, RelatedDataHandling.INCLUDE_SUPPORTING)
+                    self.assertIs(
+                        recommended_related_data_action(suggestion),
+                        RelatedDataDefaultAction.PRESERVE_LINKED,
+                    )
+                    self.assertEqual(
+                        suggestion.recommendation_profile_id,
+                        "impodo.standard.odoo.unit.relationships",
+                    )
+
+    def test_native_product_packaging_is_optional_without_broad_unit_rules(self) -> None:
+        model = SchemaModel(
+            name="product.template",
+            label="Product",
+            fields=(
+                _relationship("uom_id", "Unit", "uom.uom", required=True),
+                _relationship(
+                    "uom_ids", "Packagings", "uom.uom", field_type="many2many",
+                ),
+                _relationship(
+                    "x_unit_ids", "Additional units", "uom.uom", field_type="many2many",
+                ),
+            ),
+        )
+        by_field = {
+            item.field_name: item for item in propose_related_odoo_data((model,))
+        }
+        self.assertIs(by_field["uom_id"].handling, RelatedDataHandling.INCLUDE_SUPPORTING)
+        self.assertEqual(by_field["uom_id"].recommendation_profile_version, 5)
+        self.assertIs(by_field["uom_ids"].handling, RelatedDataHandling.OPTIONAL_BUSINESS_DATA)
+        self.assertIs(
+            recommended_related_data_action(by_field["uom_ids"]),
+            RelatedDataDefaultAction.DO_NOT_CAPTURE,
+        )
+        self.assertIs(by_field["x_unit_ids"].handling, RelatedDataHandling.NEEDS_DECISION)
+        self.assertIsNone(by_field["x_unit_ids"].recommendation_profile_id)
+
+        for field in (
+            _relationship("uom_ids", "Packagings", "x.package", field_type="many2many"),
+            _relationship("uom_ids", "Packagings", "uom.uom", field_type="many2one"),
+        ):
+            with self.subTest(field=field):
+                suggestion = propose_related_odoo_data((SchemaModel(
+                    name="product.template", label="Product", fields=(field,),
+                ),))[0]
+                self.assertIs(suggestion.handling, RelatedDataHandling.NEEDS_DECISION)
+
     def test_generated_alias_stops_before_odoo_registry_metadata(self) -> None:
         alias_field = _relationship(
             "alias_id",

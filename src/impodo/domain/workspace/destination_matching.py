@@ -23,6 +23,9 @@ from impodo.domain.mapping.contracts import (
     row_inclusion_policy_from_dict,
 )
 from impodo.domain.serialization import canonical_json, content_hash
+from impodo.domain.workspace.hierarchical_transfer_identity import (
+    is_hierarchical_identity_scope,
+)
 from impodo.domain.workspace.transfer_identity_aliases import (
     DestinationIdentityAliasBinding,
     DestinationIdentityAliasEvidence,
@@ -580,11 +583,12 @@ class DestinationModelMatch:
 
     def __post_init__(self) -> None:
         if (
-            len(self.scope_fields) > 1
+            (len(self.scope_fields) > 1 and not self.hierarchical_identity)
             or len(self.scope_fields) != len(self.scope_dataset_ids)
+            or len(set(self.scope_fields)) != len(self.scope_fields)
             or any(_TECHNICAL_NAME.fullmatch(name) is None for name in self.scope_fields)
             or any(not value for value in self.scope_dataset_ids)
-            or set(self.scope_fields).intersection(self.key_fields)
+            or set(self.scope_fields).intersection(self.key_fields or (self.key_field,))
         ):
             raise ValueError("Destination matching scope is invalid")
         text_values = (
@@ -640,6 +644,15 @@ class DestinationModelMatch:
             raise TypeError("Destination workflow requirement is invalid")
         if self.destination_handling not in DESTINATION_HANDLINGS:
             raise ValueError("Destination handling is invalid")
+        if self.hierarchical_identity and (
+            self.destination_handling == "transfer"
+            or self.row_inclusion.mode is not RowInclusionMode.ALL_ROWS
+            or self.excluded_source_row_numbers
+            or self.unreferenced_source_row_numbers
+            or self.rule_excluded_source_row_numbers
+            or self.rule_blocked_source_row_numbers
+        ):
+            raise ValueError("Hierarchical matching requires all captured rows and unchanged destination records")
         if any(
             rows != tuple(sorted(set(rows))) or any(type(number) is not int or number < 1 for number in rows)
             for rows in (
@@ -723,6 +736,15 @@ class DestinationModelMatch:
             )
 
     @property
+    def hierarchical_identity(self) -> bool:
+        """Recognize a reviewed recursive existing-only hierarchical identity."""
+
+        return is_hierarchical_identity_scope(
+            key_fields=self.key_fields or (self.key_field,), scope_fields=self.scope_fields,
+            scope_dataset_ids=self.scope_dataset_ids, dataset_id=self.dataset_id,
+        )
+
+    @property
     def excluded_fields(self) -> tuple[str, ...]:
         """Source fields explicitly kept outside this transfer."""
 
@@ -767,7 +789,7 @@ class DestinationModelMatch:
         if self.destination_limit_reached:
             reasons.append("DESTINATION_MATCH_LIMIT_REACHED")
         if (
-            self.destination_handling in DESTINATION_NO_WRITE_HANDLINGS
+            (self.destination_handling in DESTINATION_NO_WRITE_HANDLINGS or self.hierarchical_identity)
             and self.destination_create_key_count
         ):
             reasons.append("DESTINATION_REUSE_RECORD_MISSING")
@@ -1038,12 +1060,21 @@ class DestinationMatchPlan:
         ):
             raise ValueError("Destination model matches must be unique")
         models_by_id = {item.dataset_id: item for item in self.model_matches}
-        if any(
-            parent_id not in models_by_id or parent_id == item.dataset_id
-            or models_by_id[parent_id].scope_fields
-            for item in self.model_matches for parent_id in item.scope_dataset_ids
-        ):
-            raise ValueError("Destination matching scope requires a selected unscoped parent")
+        for item in self.model_matches:
+            if item.hierarchical_identity:
+                for scope_id in item.scope_dataset_ids[1:]:
+                    scope = models_by_id.get(scope_id)
+                    if (
+                        scope is None or scope.scope_fields
+                        or scope.destination_handling not in DESTINATION_NO_WRITE_HANDLINGS
+                    ):
+                        raise ValueError("Hierarchical matching requires any additional scope to use a selected existing-only identity")
+            elif any(
+                parent_id not in models_by_id or parent_id == item.dataset_id
+                or models_by_id[parent_id].scope_fields
+                for parent_id in item.scope_dataset_ids
+            ):
+                raise ValueError("Destination matching scope requires a selected unscoped parent")
         if self.relationship_matches != tuple(
             sorted(
                 self.relationship_matches,

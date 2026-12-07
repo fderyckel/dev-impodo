@@ -37,30 +37,14 @@ from impodo.domain.workspace.workbench import (
 )
 
 
-def _retired_transfer_envelope(
-    value: object,
+def _checked_transfer_version(
+    version: object,
     *,
     current_version: int,
     label: str,
-) -> bool:
-    """Recognize retired derived evidence without decoding its business body.
+) -> int:
+    """Validate a saved transfer evidence contract version."""
 
-    Old checks are not source data or an execution journal. Their version
-    envelope only decides which current operation must be repeated. Current
-    bodies still pass their strict domain decoder; malformed or newer
-    envelopes are never treated as safely retired checks.
-    """
-
-    if value is None or value == "":
-        return False
-    try:
-        payload = json.loads(str(value))
-    except (TypeError, ValueError) as error:
-        raise WorkspaceStateCompatibilityError(
-            f"Saved {label} evidence is invalid. Its captured source data was "
-            "left unchanged; review the stored evidence before checking again."
-        ) from error
-    version = payload.get("contract_version") if isinstance(payload, dict) else None
     if type(version) is not int or version < 1:
         raise WorkspaceStateCompatibilityError(
             f"Saved {label} evidence has an invalid version envelope. Its "
@@ -71,7 +55,65 @@ def _retired_transfer_envelope(
             f"Saved {label} evidence needs a newer Impodo release. Update Impodo "
             "before reopening it; its captured source data was left unchanged."
         )
-    return version < current_version
+    return version
+
+
+def _transfer_envelope_version(
+    value: object,
+    *,
+    current_version: int,
+    label: str,
+) -> int | None:
+    """Read the version of derived evidence without decoding its business body.
+
+    Old checks are not source data or an execution journal. Their version
+    envelope only decides which current operation must be repeated. Current
+    bodies still pass their strict domain decoder; malformed or newer
+    envelopes are never treated as safely retired checks.
+    """
+
+    if value is None or value == "":
+        return None
+    try:
+        payload = json.loads(str(value))
+    except (TypeError, ValueError) as error:
+        raise WorkspaceStateCompatibilityError(
+            f"Saved {label} evidence is invalid. Its captured source data was "
+            "left unchanged; review the stored evidence before checking again."
+        ) from error
+    version = payload.get("contract_version") if isinstance(payload, dict) else None
+    return _checked_transfer_version(version, current_version=current_version, label=label)
+
+
+def transfer_evidence_versions(match: object, review: object) -> tuple[int | None, int | None]:
+    """Read the two saved version envelopes for workspace and migration reads."""
+
+    return (
+        _transfer_envelope_version(
+            match, current_version=DESTINATION_MATCH_CONTRACT_VERSION, label="destination matching",
+        ),
+        _transfer_envelope_version(
+            review, current_version=TRANSFER_REVIEW_CONTRACT_VERSION, label="transfer review",
+        ),
+    )
+
+
+def transfer_evidence_recovery_step(
+    match_version: object, review_version: object,
+) -> Literal["destination-matching", "transfer-review"] | None:
+    """Apply the same retirement policy to full and compact evidence reads."""
+
+    match_retired = match_version is not None and _checked_transfer_version(
+        match_version, current_version=DESTINATION_MATCH_CONTRACT_VERSION, label="destination matching",
+    ) < DESTINATION_MATCH_CONTRACT_VERSION
+    review_retired = review_version is not None and _checked_transfer_version(
+        review_version, current_version=TRANSFER_REVIEW_CONTRACT_VERSION, label="transfer review",
+    ) < TRANSFER_REVIEW_CONTRACT_VERSION
+    if match_retired:
+        return "destination-matching"
+    if review_retired:
+        return "transfer-review"
+    return None
 
 
 def _stored_int(value: object, label: str) -> int:
@@ -164,23 +206,12 @@ def decode_workspace_state(
 ) -> WorkspaceState:
     """Rebuild one workbench projection and its immutable source-file children."""
 
-    retired_match = _retired_transfer_envelope(
+    match_version, review_version = transfer_evidence_versions(
         data.get("destination_match_plan_json"),
-        current_version=DESTINATION_MATCH_CONTRACT_VERSION,
-        label="destination matching",
-    )
-    retired_review = _retired_transfer_envelope(
         data.get("transfer_review_package_json"),
-        current_version=TRANSFER_REVIEW_CONTRACT_VERSION,
-        label="transfer review",
     )
-    recovery_step: Literal["destination-matching", "transfer-review"] | None = (
-        "destination-matching"
-        if retired_match
-        else "transfer-review"
-        if retired_review
-        else None
-    )
+    recovery_step = transfer_evidence_recovery_step(match_version, review_version)
+    retired_match = recovery_step == "destination-matching"
 
     registered_at = str(data["registered_at"]) if data["registered_at"] else None
     connection_mode = (

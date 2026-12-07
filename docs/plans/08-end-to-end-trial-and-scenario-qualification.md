@@ -312,10 +312,11 @@ plan with these bounds:
   model stops the capture. Impodo does not silently omit the affected branch.
 
 The current Odoo capture policy permits at most ten root record types and 50
-record types in the complete bounded graph, 50 closed scalar fields per model,
-and 10,000 rows per model. The first relationship plan should remain within
-those limits. Raising a limit requires separate performance, privacy, and
-evidence qualification.
+record types in the complete bounded graph, eligible scalar fields within the
+request-byte limit, 50 relationship fields, and 10,000 rows per model. The
+scenario should exercise wide scalar projections and smaller value pages while
+preserving all approved values. Raising a resource limit requires separate
+performance, privacy, and evidence qualification.
 
 Impodo now derives safe relationship defaults from schema direction and the
 versioned relationship profile. A generic many-to-one preserves the linked

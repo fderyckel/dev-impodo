@@ -1,0 +1,509 @@
+"""Capture and verify a bounded model population across an exact company choice."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from hashlib import sha256
+from typing import Protocol
+
+from impodo.application.data_version.odoo_company_scope import (
+    DataVersionOdooCompanyScopeService,
+)
+from impodo.application.odoo_source_capture_service import OdooSourceCaptureSession
+from impodo.domain.odoo.company_scoped_capture import (
+    CompanyRelationshipValues,
+    CompanyScalarValues,
+    OdooCapturedCompanyRecord,
+    OdooCompanyCaptureProbe,
+    OdooCompanyCaptureSelection,
+    OdooCompanyModelSpec,
+    OdooCompanyObservation,
+    OdooCompanyScopedCapture,
+    OdooCompanyScopedCapturePlan,
+    company_capture_contexts,
+)
+from impodo.domain.odoo.company_transfer import OdooCompanyValueScope
+from impodo.domain.odoo.source_company_scope import OdooSourceCompanyScope
+from impodo.domain.odoo_database_binding import OdooDatabaseBinding
+from impodo.domain.odoo_source_capture import (
+    CancellationProbe,
+    CaptureScalar,
+    OdooCapturePage,
+    OdooSourceCaptureConsistencyError,
+    OdooSourceCaptureLimitError,
+    OdooSourceCaptureRequest,
+    require_not_cancelled,
+)
+from impodo.domain.odoo_source_policy import odoo_source_policy
+from impodo.domain.serialization import canonical_json
+from impodo.domain.shared.access import Actor
+from impodo.domain.shared.models import ProtectedOdooReadContext
+
+
+class CompanyScopedCaptureGateway(Protocol):
+    """Closed model-specific verification and shared bounded page reads."""
+
+    def recheck_scope(
+        self,
+        scope: OdooSourceCompanyScope,
+        *,
+        cancellation: CancellationProbe | None = None,
+    ) -> None: ...
+
+    def probe_context(
+        self,
+        scope: OdooSourceCompanyScope,
+        selection: OdooCompanyCaptureSelection,
+        context: ProtectedOdooReadContext,
+        *,
+        cancellation: CancellationProbe | None = None,
+    ) -> OdooCompanyCaptureProbe: ...
+
+    def count_matching(
+        self,
+        request: OdooSourceCaptureRequest,
+        context: ProtectedOdooReadContext,
+        *,
+        limit: int,
+        cancellation: CancellationProbe | None = None,
+    ) -> int: ...
+
+    def open_capture(
+        self,
+        request: OdooSourceCaptureRequest,
+        context: ProtectedOdooReadContext,
+        *,
+        cancellation: CancellationProbe | None = None,
+    ) -> OdooSourceCaptureSession: ...
+
+
+class CompanyScopedCaptureService:
+    """Return a protected candidate only after all scoped values and facts agree."""
+
+    def __init__(self, scopes: DataVersionOdooCompanyScopeService) -> None:
+        self._scopes = scopes
+
+    def prepare(
+        self,
+        binding: OdooDatabaseBinding,
+        gateway: CompanyScopedCaptureGateway,
+        *,
+        selection: OdooCompanyCaptureSelection,
+        expected_package_revision: int,
+        actor: Actor,
+        cancellation: CancellationProbe | None = None,
+    ) -> OdooCompanyScopedCapturePlan:
+        """Qualify every exact context against the saved draft, without reading values."""
+        require_not_cancelled(cancellation)
+        admission = self._scopes.admit_capture(
+            binding,
+            expected_package_revision=expected_package_revision,
+            actor=actor,
+        )
+        scope = admission.scope
+        gateway.recheck_scope(scope, cancellation=cancellation)
+        probes = _probe_contexts(gateway, scope, selection, cancellation)
+        spec = probes[0].spec
+        if any(probe.spec != spec for probe in probes):
+            raise OdooSourceCaptureConsistencyError(
+                "The model field metadata differs across companies."
+            )
+        plan = OdooCompanyScopedCapturePlan(
+            scope.data_version_id,
+            scope.content_hash,
+            admission.package_revision,
+            scope.choice.selected.odoo_major,
+            selection,
+            spec,
+            tuple(probe.proof for probe in probes),
+        )
+        plan.require_scope(scope)
+        gateway.recheck_scope(scope, cancellation=cancellation)
+        self._scopes.assert_capture_current(binding, admission, actor=actor)
+        require_not_cancelled(cancellation)
+        return plan
+
+    def capture(
+        self,
+        binding: OdooDatabaseBinding,
+        gateway: CompanyScopedCaptureGateway,
+        plan: OdooCompanyScopedCapturePlan,
+        *,
+        actor: Actor,
+        cancellation: CancellationProbe | None = None,
+    ) -> OdooCompanyScopedCapture:
+        """Count first, capture once per context, and independently re-read all facts."""
+        require_not_cancelled(cancellation)
+        admission = self._scopes.admit_capture(
+            binding,
+            expected_package_revision=plan.package_revision,
+            actor=actor,
+        )
+        scope = admission.scope
+        plan.require_scope(scope)
+        gateway.recheck_scope(scope, cancellation=cancellation)
+        _require_proofs(gateway, scope, plan, cancellation)
+        contexts = company_capture_contexts(scope)
+        requests = plan.requests(scope)
+        policy = odoo_source_policy(plan.odoo_major)
+        if policy is None:
+            raise OdooSourceCaptureConsistencyError(
+                "The Company source policy changed."
+            )
+        counts = _count_contexts(
+            gateway, requests, contexts, policy.max_rows, cancellation
+        )
+        budget = _CaptureBudget(policy.max_snapshot_bytes)
+        collector = _RecordCollector(scope, plan.spec)
+        receipts = tuple(
+            _read_context(
+                gateway,
+                request,
+                context,
+                count,
+                budget,
+                consume=collector.consumer(index, context),
+                cancellation=cancellation,
+            )
+            for index, (request, context, count) in enumerate(
+                zip(requests, contexts, counts, strict=True)
+            )
+        )
+        records = collector.finish()
+        # Re-read values as well as origins: company-dependent code may change
+        # even while the physical record remains visible and has the same ID.
+        for request, context, count, expected in zip(
+            requests, contexts, counts, receipts, strict=True
+        ):
+            actual = _read_context(
+                gateway,
+                request,
+                context,
+                count,
+                budget,
+                consume=None,
+                cancellation=cancellation,
+            )
+            if actual != expected:
+                raise OdooSourceCaptureConsistencyError(
+                    "Company changed during capture. Check the source again."
+                )
+        _require_proofs(gateway, scope, plan, cancellation)
+        gateway.recheck_scope(scope, cancellation=cancellation)
+        self._scopes.assert_capture_current(binding, admission, actor=actor)
+        require_not_cancelled(cancellation)
+        return OdooCompanyScopedCapture(
+            plan.spec.model,
+            plan.content_hash,
+            scope.content_hash,
+            plan.spec.membership_field,
+            records,
+            counts,
+            tuple(receipt.digest for receipt in receipts),
+            tuple(receipt.high_water_id for receipt in receipts),
+            budget.response_bytes,
+            budget.normalized_bytes,
+        )
+
+
+def _probe_contexts(
+    gateway: CompanyScopedCaptureGateway,
+    scope: OdooSourceCompanyScope,
+    selection: OdooCompanyCaptureSelection,
+    cancellation: CancellationProbe | None,
+) -> tuple[OdooCompanyCaptureProbe, ...]:
+    proofs: list[OdooCompanyCaptureProbe] = []
+    for context in company_capture_contexts(scope):
+        require_not_cancelled(cancellation)
+        proofs.append(
+            gateway.probe_context(scope, selection, context, cancellation=cancellation)
+        )
+    return tuple(proofs)
+
+
+def _require_proofs(
+    gateway: CompanyScopedCaptureGateway,
+    scope: OdooSourceCompanyScope,
+    plan: OdooCompanyScopedCapturePlan,
+    cancellation: CancellationProbe | None,
+) -> None:
+    if _probe_contexts(gateway, scope, plan.selection, cancellation) != tuple(
+        OdooCompanyCaptureProbe(plan.spec, proof) for proof in plan.contexts
+    ):
+        raise OdooSourceCaptureConsistencyError(
+            "Company field metadata or read access changed."
+        )
+
+
+def _count_contexts(
+    gateway: CompanyScopedCaptureGateway,
+    requests: tuple[OdooSourceCaptureRequest, ...],
+    contexts: tuple[ProtectedOdooReadContext, ...],
+    cap: int,
+    cancellation: CancellationProbe | None,
+) -> tuple[int, ...]:
+    remaining = cap
+    counts: list[int] = []
+    for request, context in zip(requests, contexts, strict=True):
+        require_not_cancelled(cancellation)
+        count = gateway.count_matching(
+            request,
+            context,
+            limit=remaining + 1,
+            cancellation=cancellation,
+        )
+        if type(count) is not int or not 0 <= count <= remaining:
+            raise OdooSourceCaptureLimitError(
+                "Company across the chosen companies exceed the capture limit. Choose fewer companies."
+            )
+        remaining -= count
+        counts.append(count)
+    return tuple(counts)
+
+
+@dataclass(slots=True)
+class _CaptureBudget:
+    maximum: int
+    response_bytes: int = 0
+    normalized_bytes: int = 0
+
+    def add(self, response: int, normalized: int) -> None:
+        self.response_bytes += response
+        self.normalized_bytes += normalized
+        if max(self.response_bytes, self.normalized_bytes) > self.maximum:
+            raise OdooSourceCaptureLimitError(
+                "Company capture exceeds the shared company byte limit."
+            )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _RecordRow:
+    identifier: int
+    write_date: datetime | None
+    values: CompanyScalarValues
+    relationships: CompanyRelationshipValues
+
+
+def _rows(
+    page: OdooCapturePage, request: OdooSourceCaptureRequest
+) -> Iterator[_RecordRow]:
+    if tuple((item.field_name, item.field_type) for item in page.columns) != tuple(
+        (item.name, item.field_type) for item in request.projection
+    ) or tuple(
+        (item.field_name, item.kind, item.relation_model) for item in page.relationships
+    ) != tuple(
+        (item.name, item.kind, item.relation_model)
+        for item in request.relationship_projection
+    ):
+        raise OdooSourceCaptureConsistencyError("The model capture projection changed.")
+    for index, identifier in enumerate(page.odoo_ids):
+        yield _RecordRow(
+            identifier,
+            page.write_dates[index],
+            tuple((column.field_name, column.values[index]) for column in page.columns),
+            tuple(
+                (column.field_name, column.values[index])
+                for column in page.relationships
+            ),
+        )
+
+
+def _portable_scalar(value: CaptureScalar) -> bool | int | float | str | None:
+    # Date is not included in the generic JSON codec. The plan binds the
+    # field type, so the canonical ISO projection is unambiguous.
+    return value.isoformat() if isinstance(value, date) else value
+
+
+@dataclass(frozen=True, slots=True)
+class _ContextReceipt:
+    digest: str
+    high_water_id: int
+
+
+def _read_context(
+    gateway: CompanyScopedCaptureGateway,
+    request: OdooSourceCaptureRequest,
+    context: ProtectedOdooReadContext,
+    count: int,
+    budget: _CaptureBudget,
+    *,
+    consume: Callable[[_RecordRow], None] | None,
+    cancellation: CancellationProbe | None,
+) -> _ContextReceipt:
+    require_not_cancelled(cancellation)
+    session = gateway.open_capture(request, context, cancellation=cancellation)
+    if session.matching_rows != count:
+        raise OdooSourceCaptureConsistencyError("Company count changed during capture.")
+    digest = sha256()
+    seen = last = page_bytes = normalized = 0
+    for page in session.pages():
+        require_not_cancelled(cancellation)
+        if page.first_row_ordinal != seen + 1 or seen + page.row_count > count:
+            raise OdooSourceCaptureConsistencyError(
+                "Company capture rows are incomplete."
+            )
+        budget.add(page.response_bytes, page.normalized_bytes)
+        page_bytes += page.response_bytes
+        normalized += page.normalized_bytes
+        for row in _rows(page, request):
+            if row.identifier <= last:
+                raise OdooSourceCaptureConsistencyError(
+                    "Company capture identities are duplicated or reordered."
+                )
+            last = row.identifier
+            seen += 1
+            digest.update(
+                canonical_json(
+                    (
+                        row.identifier,
+                        row.write_date,
+                        tuple(
+                            (name, _portable_scalar(value))
+                            for name, value in row.values
+                        ),
+                        row.relationships,
+                    )
+                ).encode("utf-8")
+                + b"\n"
+            )
+            if consume is not None:
+                consume(row)
+    accounting = session.accounting
+    if (
+        seen != count
+        or accounting.row_count != count
+        or accounting.high_water_id != last
+        or accounting.normalized_bytes != normalized
+        or accounting.response_bytes < page_bytes
+    ):
+        raise OdooSourceCaptureConsistencyError("Company capture accounting changed.")
+    budget.add(accounting.response_bytes - page_bytes, 0)
+    return _ContextReceipt("sha256:" + digest.hexdigest(), last)
+
+
+@dataclass(slots=True)
+class _Record:
+    row: _RecordRow
+    observations: dict[int, OdooCompanyObservation] = field(default_factory=dict)
+    root_values: dict[tuple[str, int], CaptureScalar] = field(default_factory=dict)
+
+
+class _RecordCollector:
+    """Deduplicate within one selected model while preserving scoped observations."""
+
+    def __init__(
+        self, scope: OdooSourceCompanyScope, spec: OdooCompanyModelSpec
+    ) -> None:
+        selected = scope.choice.selected
+        self._selected = selected.context.allowed_company_ids
+        self._roots = {
+            entry.company.company_id: entry.root_company_id
+            for entry in selected.companies
+        }
+        self._shared = frozenset(spec.shared_fields)
+        self._scoped = tuple(rule.projection.name for rule in spec.scoped_fields)
+        self._root_fields = frozenset(
+            rule.projection.name
+            for rule in spec.scoped_fields
+            if rule.scope is OdooCompanyValueScope.ROOT_COMPANY
+        )
+        self._membership = spec.membership_field
+        self._records: dict[int, _Record] = {}
+
+    def consumer(
+        self, index: int, context: ProtectedOdooReadContext
+    ) -> Callable[[_RecordRow], None]:
+        def consume(row: _RecordRow) -> None:
+            if index == 0:
+                if row.identifier in self._records:
+                    raise OdooSourceCaptureConsistencyError(
+                        "The model capture has duplicate origins."
+                    )
+                self._records[row.identifier] = _Record(row)
+            if len(context.allowed_company_ids) == 1:
+                self._observe(row, context.primary_company_id)
+
+        return consume
+
+    def _shared_values(self, row: _RecordRow) -> CompanyScalarValues:
+        return tuple(
+            (name, value) for name, value in row.values if name in self._shared
+        )
+
+    def _members(self, row: _RecordRow) -> tuple[int, ...] | None:
+        if self._membership is None:
+            return None
+        return dict(row.relationships)[self._membership]
+
+    def _observe(self, row: _RecordRow, company: int) -> None:
+        record = self._records.get(row.identifier)
+        if record is None:
+            raise OdooSourceCaptureConsistencyError(
+                "A record is missing from the broad company read."
+            )
+        base = record.row
+        if (
+            base.write_date != row.write_date
+            or self._shared_values(base) != self._shared_values(row)
+            or company in record.observations
+        ):
+            raise OdooSourceCaptureConsistencyError(
+                "Shared values changed between company contexts."
+            )
+        broad_members, current_members = self._members(base), self._members(row)
+        if (
+            broad_members is not None
+            and current_members is not None
+            and (
+                not set(current_members).issubset(broad_members)
+                or (company in broad_members) != (company in current_members)
+            )
+        ):
+            raise OdooSourceCaptureConsistencyError(
+                "Company membership changed between contexts."
+            )
+        values = dict(row.values)
+        for name in self._root_fields:
+            key = (name, self._roots[company])
+            value = values[name]
+            if key in record.root_values and record.root_values[key] != value:
+                raise OdooSourceCaptureConsistencyError(
+                    "A scoped value differs within the same root company."
+                )
+            record.root_values[key] = value
+        record.observations[company] = OdooCompanyObservation(
+            company,
+            tuple((name, values[name]) for name in self._scoped),
+            row.relationships,
+        )
+
+    def finish(self) -> tuple[OdooCapturedCompanyRecord, ...]:
+        records: list[OdooCapturedCompanyRecord] = []
+        for identifier, record in sorted(self._records.items()):
+            row = record.row
+            members = self._members(row)
+            if not record.observations or (
+                members is not None
+                and not set(members)
+                .intersection(self._selected)
+                .issubset(record.observations)
+            ):
+                raise OdooSourceCaptureConsistencyError(
+                    "Company visibility is incomplete."
+                )
+            records.append(
+                OdooCapturedCompanyRecord(
+                    identifier,
+                    row.write_date,
+                    self._shared_values(row),
+                    row.relationships,
+                    tuple(
+                        record.observations[company]
+                        for company in self._selected
+                        if company in record.observations
+                    ),
+                )
+            )
+        return tuple(records)

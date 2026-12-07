@@ -157,7 +157,8 @@ def execute_test_application(
             context_hash=schema.read_context_hash, readable_models=tuple(model.name for model in schema.models),
             observed_at=datetime.now(UTC).isoformat())
         context.schema_workspace.rebind_current_access(workspace_id, metadata_for_schema(schema),
-            read_credential_binding_hash=read.binding_hash, read_identity=identity, actor=actor)
+            expected_catalog=schema, read_credential_binding_hash=read.binding_hash,
+            read_identity=identity, review_changes=False, actor=actor)
     write = store_target_credential(context.secret_store, owner, TargetCredentialRole.WRITE,
         "fictional-current-write-key", persistent=False)
     write_generation = write.binding_hash

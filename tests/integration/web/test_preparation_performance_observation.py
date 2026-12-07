@@ -187,6 +187,7 @@ class PreparationPerformanceObservationTests(unittest.TestCase):
         with (
             patch(f"{MODULE}.execution_environment", return_value={"build_id": BUILD}),
             patch(f"{MODULE}.psutil.Process", side_effect=psutil.AccessDenied(1234)),
+            patch(f"{MODULE}.perf_counter", return_value=1.0),
         ):
             observer = PreparationPerformanceObservation(
                 str(uuid4()), 12, 0.0, records.append

@@ -197,6 +197,17 @@ removes matching/order/review/approval from the in-memory projection; a retired
 review keeps current matching and ordering. Malformed, future or corrupt
 current evidence still raises instead of being silently retired.
 
+Workspace engine schema version 11 stores the destination matching and
+transfer review contract versions with the compact navigation progress.
+The version 10 upgrade reads the saved version envelopes once in the schema
+transaction and preserves the source and journal rows. The navigation reader
+uses those two version fields to apply the same recovery policy. A retired
+match clears matching and later progress, while a retired review keeps
+matching and ordering progress. Subsequent navigation reads remain bounded
+and use the compact summary. The
+[navigation projection tests](../../../tests/integration/duckdb/test_transfer_navigation.py)
+also cover the populated upgrade and both Odoo majors.
+
 The shared page notice **Refresh the destination review before loading** keeps
 source access available and points to the fresh check or review action. A
 current preflight report may remain as a non-authorizing journal receipt.
@@ -212,8 +223,8 @@ cover these boundaries. The notice tests perform no database opens.
 A null scope, incomplete source origins, missing or ambiguous parent identity,
 missing destination parent, recursively scoped parent, or inbound relationship
 to a scoped model is blocked in this increment. Duplicate child keys within the
-same parent remain identity issues. Product Category keeps its separate
-governed complete-path behavior. Choosing the operation company or a company
+same parent remain identity issues. Qualified Product Categories use their
+separate governed complete-path behavior. Choosing the operation company or a company
 as a matching scope does not introduce a source-to-destination company alias.
 Scoped identity issues do not use the scalar-only manual row-exclusion path;
 that action is blocked and its scalar duplicate listing is suppressed. Guided
@@ -359,7 +370,8 @@ to Stage 5 approval. `compile_transfer_execution_snapshot` verifies the full
 physical frozen row count and then omits the approved row numbers from its
 execution rows. The source snapshot and protected provenance remain unchanged.
 
-Product Category has a model-aware exception. Its governed semantic identity
+The qualified standard Odoo 19 Product Category has a versioned compatibility
+profile. Its governed semantic identity
 is `name` within `parent_id`, shown as checked read-only components in the
 browser. The operational comparison uses the frozen `complete_name` path, while
 the protected `parent_id` provenance remains the writable self-relationship.
@@ -368,7 +380,51 @@ projection. For another recommended identity whose scalar value is unique only
 inside a related record, Stage 4 requires an admitted **Match within** choice
 or a deliberately selected standalone scalar identity, such as an approved
 external code. The direct existing-parent slice above defines the admitted
-scope; broader relational identity shapes remain blocked.
+scope; the recursive existing-reference contract is a distinct admitted shape.
+
+The [generic hierarchy identity contract](../../../src/impodo/domain/workspace/hierarchical_transfer_identity.py)
+accepts one to three reviewed scalar fields, a nullable stored searchable
+self-referential Many2one, and optionally one other nullable Many2one whose
+value must be explicitly blank on every record. It uses the selected dataset
+crosswalk and actual field metadata, not model or field names. Protected source
+origins must cover the entire ancestor chain. The optional additional scope
+requires a selected existing-only dataset even when its captured row count is
+zero. Matching reconstructs exact literal identities and nested
+`BusinessReference` values and reads bounded candidate groups; incomplete,
+ambiguous, missing or nonblank additional scope evidence blocks matching.
+The hierarchy is reference-only: no creates, updates, or row omissions.
+
+Odoo 20 Product Categories qualify through this same contract, with the native
+metadata-specific key recommendation and an explicitly blank Company link.
+Version-specific standard-model compatibility profiles live in
+[`business_keys.py`](../../../src/impodo/domain/workspace/business_keys.py),
+not in matching, ordering, review or execution.
+
+The compiler independently reconstructs the same hierarchy and exact
+destination binding before building the execution snapshot. A dependent record
+uses its nested reference and reviewed target binding. Preflight compares
+hierarchy-owned relationship evidence without granting write authority; the
+shared writer and reconciliation services resolve ancestors and verify that
+binding again. A previously staged snapshot with an unqualified mandatory
+identity cannot start a new journal. The original journal remains the recovery
+authority for an already-started operation.
+The [assembled transfer tests](../../../tests/application/workspace/test_category_transfer_execution.py)
+exercise both the native Category example and unrelated custom records with
+arbitrary field names through matching, order, review, preflight, compilation,
+execution, interruption recovery and independent read-back in controlled local
+and remote cases on both supported majors. The
+[model-independence test](../../../tests/architecture/test_odoo_transfer_model_independence.py)
+guards the shared transfer modules against literal business-model dispatch.
+
+For an approved `complete_name` identity, the writer and read-back adapter
+search the possible literal category names from the reviewed path, then compare
+each returned complete path exactly. They reject incomplete candidate evidence
+and responses beyond the 500-candidate bound. The
+[nested Category lookup tests](../../../tests/integration/odoo/test_nested_category_lookup.py)
+exercise both Odoo majors and connection modes, including missing and
+ambiguous paths, company scope and truncated responses. The
+[transfer identity tests](../../../tests/application/workspace/test_category_transfer_identity.py)
+cover the new-admission and existing-journal boundaries.
 The capture publisher rejects selected links that point outside the captured
 related rows. `TransferOrderService` derives dependency waves, while
 `TransferReviewService` freezes a reviewed policy per model (`reuse_only`,

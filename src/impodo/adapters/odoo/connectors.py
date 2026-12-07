@@ -56,15 +56,25 @@ from impodo.domain.mapping.source_record_identity import (
     source_record_external_ids,
 )
 from impodo.domain.odoo.company import (
+    MAX_ODOO_COMPANY_CONTEXTS,
     CompanyReferenceCheck,
     OdooCompanyAccess,
     OdooCompanySelection,
+    odoo_company_context_hash,
 )
 from impodo.domain.odoo.company_domains import (
     hierarchy_parent_domain,
     linked_value_domain,
 )
+from impodo.domain.odoo.company_transfer import (
+    OdooCompanyHierarchyEntry,
+    OdooCompanyTransferAccess,
+    OdooCompanyTransferScopeError,
+    OdooVerifiedCompanyChoice,
+    qualified_company_transfer_major,
+)
 from impodo.domain.odoo.compatibility import OdooVersionProblem, recognize_odoo_version
+from impodo.domain.odoo_database_binding import database_scope_hash
 from impodo.domain.shared.models import (
     FieldMetadata,
     ModelMetadata,
@@ -91,7 +101,6 @@ from .request_pacing import (
 
 _TECHNICAL_MODEL = re.compile(r"^[a-z_][a-z0-9_.]{0,127}$")
 _MAX_IDENTITY_MODELS = 100
-_MAX_IDENTITY_COMPANIES = 1_000
 STABLE_ODOO_LANGUAGE = "en_US"
 STABLE_ODOO_TIMEZONE = "UTC"
 _JSON2_READ_METHODS = frozenset(
@@ -682,12 +691,12 @@ class Json2ReadConnector:
         })
         rows = self._post_read_method("res.company", "search_read", {
             "domain": [["user_ids", "in", [raw["uid"]]], ["active", "=", True]],
-            "fields": ["id", "name"], "limit": _MAX_IDENTITY_COMPANIES + 1,
+            "fields": ["id", "name"], "limit": MAX_ODOO_COMPANY_CONTEXTS + 1,
             "order": "name asc, id asc", "context": {},
         })
         if not isinstance(users, list) or len(users) != 1 or not isinstance(users[0], Mapping) or users[0].get("id") != raw["uid"]:
             raise ConnectorIncompleteResultError("Odoo did not return the exact API user")
-        if not isinstance(rows, list) or not rows or len(rows) > _MAX_IDENTITY_COMPANIES:
+        if not isinstance(rows, list) or not rows or len(rows) > MAX_ODOO_COMPANY_CONTEXTS:
             raise ConnectorIncompleteResultError("Odoo company choices are incomplete")
         target = self.get_target_fingerprint().target_hash
         try:
@@ -703,6 +712,96 @@ class Json2ReadConnector:
         if len({item.company_id for item in choices}) != len(choices):
             raise ConnectorIncompleteResultError("Odoo company choices are ambiguous")
         return OdooCompanyAccess(login, str(default_company[1]), choices)
+
+    def get_company_transfer_access(self) -> OdooCompanyTransferAccess:
+        """Discover the bounded active-company hierarchy without widening a scope.
+
+        The caller uses an unselected source connection. Both identity checks
+        surround one exact company read; the result remains transient and
+        cannot authorize a later selected-company capture or any write.
+        """
+        if self._config.context.get("allowed_company_ids") is not None:
+            raise ConnectorConfigurationError(
+                "Discover source companies before specifying an operation company context."
+            )
+        return self._read_company_transfer_access()
+
+    def verify_company_transfer_choice(
+        self, discovery: OdooCompanyTransferAccess, selected_ids: Sequence[int],
+    ) -> OdooVerifiedCompanyChoice:
+        """Recheck the presented choices, then independently read the selection."""
+        fresh = self.get_company_transfer_access()
+        if replace(fresh, identity=replace(
+            fresh.identity, observed_at=discovery.identity.observed_at,
+        )) != discovery:
+            raise ConnectorIncompleteResultError(
+                "Odoo company access changed. Check the source companies again."
+            )
+        ordered = fresh.choose_company_context(selected_ids)
+        selected_connector = Json2ReadConnector(
+            replace(self._config, context={
+                **self._config.context, "allowed_company_ids": list(ordered),
+            }),
+            transport=self._transport_override,
+            now=self._now,
+            request_pacer=self._request_pacer,
+        )
+        selected = selected_connector._read_company_transfer_access()
+        try:
+            return OdooVerifiedCompanyChoice(
+                database_scope_hash(self._config.base_url, self._config.database),
+                fresh,
+                selected,
+            )
+        except OdooCompanyTransferScopeError as error:
+            raise ConnectorIncompleteResultError(str(error)) from error
+
+    def _read_company_transfer_access(self) -> OdooCompanyTransferAccess:
+        fingerprint = self.get_target_fingerprint()
+        try:
+            major = qualified_company_transfer_major(fingerprint.odoo_version)
+        except OdooCompanyTransferScopeError as error:
+            raise ConnectorConfigurationError(str(error)) from error
+        identity, context = self._probe_capture_identity(("res.company",))
+        ids = context.allowed_company_ids
+        rows = self._post_read_method(
+            "res.company",
+            "search_read",
+            {
+                "domain": [["id", "in", list(ids)], ["active", "=", True]],
+                "fields": ["id", "name", "active", "parent_id", "root_id"],
+                "limit": len(ids) + 1,
+                "order": "id asc",
+                "context": {
+                    **self._config.context,
+                    "allowed_company_ids": list(ids),
+                    "active_test": True,
+                },
+            },
+        )
+        if not isinstance(rows, list) or len(rows) != len(ids):
+            raise ConnectorIncompleteResultError("Odoo active-company hierarchy is incomplete.")
+        try:
+            access = OdooCompanyTransferAccess(
+                major, identity, context,
+                tuple(
+                    sorted(
+                        (_company_hierarchy_entry(row, identity.target_hash) for row in rows),
+                        key=lambda entry: entry.company.company_id,
+                    )
+                ),
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise ConnectorIncompleteResultError("Odoo active-company hierarchy is invalid.") from error
+        checked_identity, checked_context = self._probe_capture_identity(("res.company",))
+        if (
+            replace(checked_identity, observed_at=identity.observed_at) != identity
+            or checked_context != context
+        ):
+            raise ConnectorIncompleteResultError(
+                "Odoo company access changed during discovery. Check the source again."
+            )
+        return access
 
     def probe_read_identity(
         self,
@@ -811,7 +910,7 @@ class Json2ReadConnector:
                     ["active", "=", True],
                 ],
                 "fields": ["id"],
-                "limit": _MAX_IDENTITY_COMPANIES + 1,
+                "limit": MAX_ODOO_COMPANY_CONTEXTS + 1,
                 "order": "id asc",
                 "context": dict(self._config.context),
             },
@@ -820,7 +919,7 @@ class Json2ReadConnector:
             raise ConnectorIncompleteResultError(
                 "Odoo read identity company scope is invalid"
             )
-        if len(company_rows) > _MAX_IDENTITY_COMPANIES:
+        if len(company_rows) > MAX_ODOO_COMPANY_CONTEXTS:
             raise ConnectorIncompleteResultError(
                 "Odoo read identity company scope exceeds the safe limit"
             )
@@ -835,7 +934,7 @@ class Json2ReadConnector:
             if (
                 not isinstance(configured_companies, (list, tuple))
                 or not configured_companies
-                or len(configured_companies) > _MAX_IDENTITY_COMPANIES
+                or len(configured_companies) > MAX_ODOO_COMPANY_CONTEXTS
                 or any(type(item) is not int or item <= 0 for item in configured_companies)
                 or len(set(configured_companies)) != len(configured_companies)
             ):
@@ -894,13 +993,8 @@ class Json2ReadConnector:
                 "share": share,
             }
         )
-        context_hash = _content_hash(
-            {
-                "contract_version": 4,
-                "kind": "ODOO_AVAILABLE_COMPANY_SCOPE",
-                "primary_company_id": primary_company_id,
-                "allowed_company_ids": effective_company_ids,
-            }
+        context_hash = odoo_company_context_hash(
+            primary_company_id, effective_company_ids,
         )
         return (
             OdooReadIdentity(
@@ -1980,6 +2074,31 @@ def _many2one_id(value: Any) -> int:
     if identifier <= 0:
         raise ValueError("Odoo identifier must be positive")
     return identifier
+
+
+def _company_hierarchy_relation_id(value: object) -> int:
+    """Parse an exact many2one ID from the company hierarchy response."""
+    if (
+        not isinstance(value, (list, tuple))
+        or len(value) != 2
+        or type(value[0]) is not int
+        or value[0] <= 0
+    ):
+        raise ValueError("Odoo company hierarchy relation is invalid")
+    return value[0]
+
+
+def _company_hierarchy_entry(row: object, target_hash: str) -> OdooCompanyHierarchyEntry:
+    """Require active evidence and exact parent/root identities for one company."""
+    if not isinstance(row, Mapping) or row.get("active") is not True:
+        raise ValueError("Odoo company hierarchy row is invalid")
+    company = OdooCompanySelection(target_hash, row["id"], row["name"])
+    parent = row["parent_id"]
+    return OdooCompanyHierarchyEntry(
+        company,
+        None if parent is False else _company_hierarchy_relation_id(parent),
+        _company_hierarchy_relation_id(row["root_id"]),
+    )
 
 
 def _positive_ids(value: Any) -> tuple[int, ...]:

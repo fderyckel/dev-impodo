@@ -872,6 +872,25 @@ class SavedOdooDataService:
             progress(100, "Saved data updated")
         return version
 
+    @staticmethod
+    def _restore_generation_id(operation_id: str) -> str:
+        return str(uuid5(UUID(require_uuid(operation_id, "operation_id")), "restore-generation"))
+
+    def restore_binding_for_operation(
+        self, project_id: str, saved_data_id: str, version_number: int,
+        *, actor: Actor, operation_id: str,
+    ) -> SavedOdooRestoreBinding | None:
+        """Authorize and read the existing operation before creating a restore."""
+
+        self.get(project_id, saved_data_id, actor=actor)
+        self.authorization.require(actor, Capability.EXPORT_PLAN_EXECUTE, project_id=project_id)
+        binding = self.repository.get_restore_binding_for_generation(
+            project_id, saved_data_id, self._restore_generation_id(operation_id),
+        )
+        if binding is not None and binding.version_number != version_number:
+            raise WorkspaceError("Restore operation belongs to another saved version")
+        return binding
+
     def prepare_restore(
         self,
         project_id: str,
@@ -903,7 +922,7 @@ class SavedOdooDataService:
                 version_number=version_number,
                 source_workspace_id=version.workspace_id,
                 data_version_id=version.data_version_id,
-                generation_id=str(uuid5(UUID(operation_id), "restore-generation")),
+                generation_id=self._restore_generation_id(operation_id),
                 created_at=state.created_at,
             )
         )

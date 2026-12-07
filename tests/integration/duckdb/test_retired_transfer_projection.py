@@ -9,6 +9,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from impodo.adapters.duckdb.database import DuckDbWorkspaceDatabase
+from impodo.adapters.duckdb.constants import SCHEMA_VERSION
 from impodo.adapters.duckdb.execution_repository import ExecutionRepository
 from impodo.adapters.duckdb.navigation_repository import WorkspaceNavigationRepository
 from impodo.adapters.duckdb.request_timing import collect_duckdb_request_timings
@@ -30,6 +31,7 @@ from impodo.domain.workspace.workbench import (
 )
 from tests.application.workspace.test_scoped_odoo_transfer import ScopedTransferFixture
 from tests.integration.web import test_saved_odoo_workspace_projection as saved_fixtures
+from tests.integration.duckdb.test_forward_upgrades import _schema_fingerprint
 from tests.support.database_probe import count_duckdb_statements
 from tests.support.identity import resolve_local_actor
 
@@ -111,6 +113,18 @@ class RetiredTransferProjectionTests(unittest.TestCase):
             transfer_review_approval_json="not an approval body",
         )
 
+    def _simulate_version_ten(self):
+        """Reopen the exact older schema with its original compact progress."""
+
+        with self.database.connection_factory.connect(self.path) as connection:
+            connection.execute("ALTER TABLE transfer_navigation DROP COLUMN match_contract_version")
+            connection.execute("ALTER TABLE transfer_navigation DROP COLUMN review_contract_version")
+            connection.execute("UPDATE schema_version SET version = 10")
+            self.assertEqual(
+                _schema_fingerprint(connection),
+                "8ca65bec37a9555ef8f44d06d8619f69d973a14774558697b821d97fd5f90aec",
+            )
+
     def test_retired_matching_is_only_projected_away_with_source_and_raw_rows_unchanged(
         self,
     ):
@@ -151,13 +165,36 @@ class RetiredTransferProjectionTests(unittest.TestCase):
             retired_timings.schema_check_count, current_timings.schema_check_count
         )
         self.assertEqual(len(retired_sql), len(current_sql))
-        navigated = WorkspaceNavigationRepository(self.database).get_snapshot(
-            self.state.workspace_id
-        )
-        self.assertEqual(
-            navigated.workspace_state.transfer_evidence_recovery_step,
-            "destination-matching",
-        )
+        self._simulate_version_ten()
+        navigation = WorkspaceNavigationRepository(self.database)
+        navigation.get_snapshot(self.state.workspace_id)
+        with (
+            collect_duckdb_request_timings() as navigation_timings,
+            count_duckdb_statements() as navigation_sql,
+        ):
+            navigated = navigation.get_snapshot(self.state.workspace_id)
+        self.assertEqual(navigation_timings.connection_count, 1)
+        self.assertEqual(navigation_timings.schema_check_count, 1)
+        self.assertNotIn("destination_match_plan_json", " ".join(navigation_sql))
+        self.assertNotIn("transfer_review_package_json", " ".join(navigation_sql))
+        for snapshot in (navigated, navigation.get_snapshot(self.state.workspace_id)):
+            self.assertEqual(
+                snapshot.workspace_state.transfer_evidence_recovery_step,
+                "destination-matching",
+            )
+            progress = snapshot.facts.transfer_progress
+            self.assertIsNotNone(progress)
+            self.assertFalse(progress.match_ready)
+            self.assertFalse(progress.order_ready)
+            self.assertFalse(progress.review_current)
+            self.assertFalse(progress.preflight_ready)
+        self.assertEqual(self._raw(), before)
+        with self.database.connection_factory.connect(self.path) as connection:
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (SCHEMA_VERSION,))
+            self.assertEqual(
+                connection.execute("SELECT * FROM schema_migration").fetchall(),
+                [(10, 11, "transfer-navigation-versions-v11")],
+            )
 
     def test_retired_review_keeps_current_matching_and_order_but_cannot_authorize_load(
         self,
@@ -187,6 +224,17 @@ class RetiredTransferProjectionTests(unittest.TestCase):
                 source_schema_hash=self.fixture.schema.content_hash,
             )
         )
+        self.assertEqual(self._raw(), before)
+        self._simulate_version_ten()
+        navigated = WorkspaceNavigationRepository(self.database).get_snapshot(self.state.workspace_id)
+        self.assertEqual(navigated.workspace_state.transfer_evidence_recovery_step, "transfer-review")
+        progress = navigated.facts.transfer_progress
+        self.assertIsNotNone(progress)
+        self.assertTrue(progress.match_present)
+        self.assertTrue(progress.order_present)
+        self.assertFalse(progress.review_present)
+        self.assertFalse(progress.review_approved)
+        self.assertFalse(progress.preflight_ready)
         self.assertEqual(self._raw(), before)
 
     def test_new_authorized_matching_save_replaces_the_retired_projection(self):
@@ -308,6 +356,24 @@ class RetiredTransferProjectionTests(unittest.TestCase):
                 )
                 with self.assertRaises(ValueError):
                     self.repository.get(self.state.workspace_id)
+
+    def test_version_ten_invalid_version_rolls_back_navigation_upgrade(self):
+        self._replace_evidence(
+            destination_match_plan_json=json.dumps(
+                {"contract_version": DESTINATION_MATCH_CONTRACT_VERSION + 1}
+            )
+        )
+        self._simulate_version_ten()
+        before = self._raw()
+        with self.assertRaises(WorkspaceStateCompatibilityError):
+            WorkspaceNavigationRepository(self.database).get_snapshot(self.state.workspace_id)
+        with self.database.connection_factory.connect(self.path) as connection:
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (10,))
+            self.assertEqual(connection.execute("SELECT * FROM schema_migration").fetchall(), [])
+            self.assertNotIn("match_contract_version", tuple(
+                row[1] for row in connection.execute("PRAGMA table_info('transfer_navigation')").fetchall()
+            ))
+        self.assertEqual(self._raw(), before)
 
 
 class Odoo20RetiredTransferProjectionTests(RetiredTransferProjectionTests):

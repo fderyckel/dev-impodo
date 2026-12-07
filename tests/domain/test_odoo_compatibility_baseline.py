@@ -13,6 +13,7 @@ from impodo.domain.odoo_source_policy import (
     ODOO_SOURCE_POLICY_HASH,
     ODOO_SOURCE_POLICY_HASHES,
     READABLE_ODOO_SOURCE_POLICY_HASHES,
+    odoo_source_policy_from_hash,
 )
 from impodo.domain.shared.models import target_identity_hash
 from impodo.domain.workspace.reference_keys import (
@@ -49,6 +50,16 @@ class Odoo19CompatibilityBaselineTests(unittest.TestCase):
             {ODOO_SOURCE_POLICY_HASHES[19], ODOO_SOURCE_POLICY_HASHES[20]}
             <= READABLE_ODOO_SOURCE_POLICY_HASHES
         )
+
+    def test_field_count_policy_hashes_are_historical_only(self):
+        version_five_hashes = (
+            "sha256:0d9b5c80888cc22f40f6089a28e9da446735e75960d9f4d4879e5cc54dda94b0",
+            "sha256:5ced3bda9d45d3afe8d359b763f9156273788a85289a2d59a5c56b8ef7bc9ad9",
+        )
+        for policy_hash in version_five_hashes:
+            with self.subTest(policy_hash=policy_hash):
+                self.assertIn(policy_hash, READABLE_ODOO_SOURCE_POLICY_HASHES)
+                self.assertIsNone(odoo_source_policy_from_hash(policy_hash))
 
     def test_connection_identity_keeps_existing_canonical_hash(self):
         self.assertEqual(

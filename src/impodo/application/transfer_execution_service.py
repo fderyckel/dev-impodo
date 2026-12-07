@@ -20,6 +20,9 @@ from impodo.application.data_version.source_snapshots import (
     load_source_snapshot_table,
     validate_snapshot_for_dataset,
 )
+from impodo.application.destination_matching_service import (
+    selected_governed_transfer_problem,
+)
 from impodo.application.odoo_provenance_service import OdooProvenanceService
 from impodo.application.shared.artifacts import GovernedArtifactStores
 from impodo.application.workspace.execution.progress import ExecutionProgress
@@ -55,17 +58,33 @@ from impodo.domain.shared.models import (
     LogicalReference,
     OdooReadIdentity,
     OdooWriteIdentity,
+    ScalarValue,
     canonical_json_bytes,
     portable_value,
     target_record_binding_hash,
 )
 from impodo.domain.source_snapshot import SourceSnapshot
-from impodo.domain.workspace.contracts import OdooSchemaCatalog, SourceSelection
+from impodo.domain.workspace.business_keys import (
+    governed_transfer_identity_shape_problem,
+)
+from impodo.domain.workspace.contracts import (
+    OdooSchemaCatalog,
+    SchemaModel,
+    SourceSelection,
+)
 from impodo.domain.workspace.destination_matching import (
     DestinationCreateFieldEvidence,
     DestinationMatchPlan,
 )
 from impodo.domain.workspace.errors import WorkspaceError
+from impodo.domain.workspace.hierarchical_transfer_identity import (
+    HierarchyIdentitySpec,
+    HierarchyTransferIdentityError,
+    captured_hierarchy_references,
+    hierarchy_identity_schema_problem,
+    hierarchy_identity_token,
+    hierarchy_record_references,
+)
 from impodo.domain.workspace.portable_identity import (
     captured_scope_references,
     portable_components,
@@ -78,7 +97,10 @@ from impodo.domain.workspace.transfer_identity_aliases import (
     resolve_transfer_identity_aliases,
 )
 from impodo.domain.workspace.transfer_preflight import TransferPreflightReport
-from impodo.domain.workspace.transfer_review import TransferReviewPackage
+from impodo.domain.workspace.transfer_review import (
+    TransferReviewDataset,
+    TransferReviewPackage,
+)
 from impodo.domain.workspace.workbench import SourceMode, WorkspaceState
 
 from .preflight_service import EXECUTION_SNAPSHOT_NAME
@@ -265,6 +287,7 @@ class TransferExecutionService:
                 "This approved transfer already has a load journal. Verify its outcome."
             )
         snapshot = ExecutionSnapshot.from_json(snapshot.to_json())
+        _require_supported_snapshot(snapshot, package)
         self.artifacts.write_report(
             workspace.workspace_id,
             snapshot.preflight_run_id,
@@ -297,6 +320,12 @@ class TransferExecutionService:
             )
         ):
             return None
+        identity_problem = selected_governed_transfer_problem(selection, schema)
+        if identity_problem is not None and self.execution.current_transfer_run(workspace.workspace_id) is None:
+            # A preview produced by an earlier build cannot start an
+            # unqualified transfer. An existing journal retains its
+            # original recovery authority and uses exact read-back lookups.
+            return None
         try:
             snapshot = self.execution.preflight.execution_snapshot(
                 workspace.workspace_id,
@@ -310,6 +339,12 @@ class TransferExecutionService:
             or snapshot.compiled_plan_hash != package.transfer_order_plan_hash
             or snapshot.staging_content_hash != selection.content_hash
             or snapshot.target_hash != report.destination_target_hash
+        ):
+            return None
+        if (
+            identity_problem is None
+            and _snapshot_identity_problem(snapshot, package) is not None
+            and self.execution.current_transfer_run(workspace.workspace_id) is None
         ):
             return None
         return snapshot
@@ -336,6 +371,7 @@ class TransferExecutionService:
         removes the staged artifact so it cannot appear as an active preview.
         """
 
+        _require_supported_snapshot(snapshot, workspace.transfer_review_package)
         snapshot = ExecutionSnapshot.from_json(snapshot.to_json())
         try:
             return self.execution.execute_transfer(
@@ -402,6 +438,97 @@ class TransferExecutionService:
             protected_values=protected_values,
             progress=progress,
         )
+
+
+def _reviewed_hierarchy_spec(
+    reviewed: TransferReviewDataset,
+    reviews: Mapping[str, TransferReviewDataset],
+) -> HierarchyIdentitySpec:
+    """Connect the reviewed scope fields to their exact selected model roles."""
+    try:
+        return HierarchyIdentitySpec(
+            model=reviewed.model,
+            key_fields=reviewed.key_fields,
+            scope_fields=reviewed.scope_fields,
+            scope_models=tuple(reviews[identifier].model for identifier in reviewed.scope_dataset_ids),
+        )
+    except (KeyError, ValueError) as error:
+        raise WorkspaceError("The reviewed hierarchical identity scope is invalid") from error
+
+
+def _require_hierarchy_schema(spec: HierarchyIdentitySpec, models: Mapping[str, SchemaModel]) -> None:
+    model = models.get(spec.model)
+    if model is None:
+        raise WorkspaceError("The reviewed hierarchy model is missing from the source schema")
+    if (problem := hierarchy_identity_schema_problem(spec, model.fields)) is not None:
+        raise WorkspaceError(problem)
+
+
+def _snapshot_identity_problem(
+    snapshot: ExecutionSnapshot, package: TransferReviewPackage | None,
+) -> str | None:
+    """Admit new previews only under current governed and reviewed identities."""
+    hierarchy_by_name: dict[str, HierarchyIdentitySpec] = {}
+    for dataset in snapshot.datasets:
+        problem = governed_transfer_identity_shape_problem(
+            model=dataset.target_model, odoo_version=snapshot.target_odoo_version,
+            key_fields=dataset.identity_fields, scope_fields=dataset.scope_fields,
+        )
+        if problem is not None:
+            return problem
+    if package is None:
+        return "The approved transfer review is unavailable"
+    reviews = {item.dataset_id: item for item in package.datasets}
+    reviewed_by_name = {item.dataset_name: item for item in package.datasets}
+    if set(reviewed_by_name) != {item.dataset for item in snapshot.datasets}:
+        return "The reviewed transfer datasets changed"
+    for dataset in snapshot.datasets:
+        reviewed = reviewed_by_name[dataset.dataset]
+        if (
+            dataset.target_model != reviewed.model
+            or dataset.identity_fields != reviewed.key_fields
+            or dataset.scope_fields != reviewed.scope_fields
+        ):
+            return "The reviewed transfer identity changed"
+        if not reviewed.hierarchical_identity:
+            continue
+        if dataset.existing_policy != "reference":
+            return "Hierarchical identities require existing unchanged records"
+        try:
+            hierarchy_by_name[dataset.dataset] = _reviewed_hierarchy_spec(reviewed, reviews)
+        except WorkspaceError:
+            return "The reviewed hierarchical identity evidence is invalid"
+    if not hierarchy_by_name:
+        return None
+    hierarchy_row_counts: Counter[str] = Counter()
+    for row in snapshot.rows:
+        spec = hierarchy_by_name.get(row.dataset)
+        if spec is None:
+            continue
+        hierarchy_row_counts[row.dataset] += 1
+        if (
+            row.target_model != spec.model or row.disposition != "UNCHANGED"
+            or row.fields or not row.target_binding_hash or row.target_match_count != 1
+            or row.proposed_external_id
+        ):
+            return "Hierarchical identities require existing unchanged records"
+        try:
+            hierarchy_identity_token(spec, BusinessReference(
+                model=spec.model, key=row.business_identity, scope=row.business_scope,
+                target_fields=spec.key_fields, target_scope_fields=spec.scope_fields,
+            ))
+        except HierarchyTransferIdentityError:
+            return "The reviewed hierarchical identity evidence is invalid"
+    if any(hierarchy_row_counts[name] != reviewed_by_name[name].source_row_count for name in hierarchy_by_name):
+        return "The reviewed hierarchy population changed"
+    return None
+
+
+def _require_supported_snapshot(
+    snapshot: ExecutionSnapshot, package: TransferReviewPackage | None,
+) -> None:
+    if (problem := _snapshot_identity_problem(snapshot, package)) is not None:
+        raise WorkspaceError(f"{problem.rstrip('.')}. Check the destination again and approve a fresh transfer review.")
 
 
 def compile_transfer_execution_snapshot(
@@ -498,12 +625,12 @@ def compile_transfer_execution_snapshot(
 
     target_ids_by_dataset: dict[str, dict[str, int]] = {}
     keys_by_dataset: dict[str, tuple[str, ...]] = {}
-    components_by_dataset: dict[str, tuple[tuple[str, ...], ...]] = {}
+    components_by_dataset: dict[str, tuple[tuple[ScalarValue, ...], ...]] = {}
     bindings_by_dataset: dict[str, dict[str, str]] = {}
     source_id_to_row: dict[str, dict[int, int]] = {}
     included_rows_by_dataset: dict[str, tuple[SourceRow, ...]] = {}
     relationships_by_owner: dict[str, list] = {}
-    business_components_by_dataset: dict[str, tuple[tuple[str, ...], ...]] = {}
+    business_components_by_dataset: dict[str, tuple[tuple[ScalarValue, ...], ...]] = {}
     alias_destination_by_source: dict[str, dict[str, tuple[str, ...]]] = {}
     alias_source_by_destination: dict[str, dict[str, str]] = {}
     alias_evidence = fresh_match.identity_alias_evidence
@@ -544,10 +671,58 @@ def compile_transfer_execution_snapshot(
             for original, destination in zip(resolved.source_identities, resolved.destination_identities, strict=True)
         }
     scopes_by_dataset: dict[str, tuple[tuple[BusinessReference, ...], ...]] = {}
-    business_scopes_by_dataset: dict[str, tuple[tuple[BusinessReference, ...], ...]] = {}
+    business_scopes_by_dataset: dict[str, tuple[tuple[ScalarValue | BusinessReference, ...], ...]] = {}
     scope_targets_by_dataset: dict[str, dict[int, BusinessReference]] = {}
+    hierarchy_specs: dict[str, HierarchyIdentitySpec] = {}
+    hierarchy_references_by_dataset: dict[str, tuple[BusinessReference, ...]] = {}
+    hierarchy_target_references_by_dataset: dict[str, dict[int, BusinessReference]] = {}
     for reviewed in package.datasets:
+        for version in (schema.odoo_version, destination_records.fingerprint.odoo_version):
+            problem = governed_transfer_identity_shape_problem(
+                model=reviewed.model, odoo_version=version,
+                key_fields=reviewed.key_fields, scope_fields=reviewed.scope_fields,
+            )
+            if problem is not None:
+                raise WorkspaceError(problem)
         if not reviewed.scope_fields:
+            continue
+        if reviewed.hierarchical_identity:
+            spec = _reviewed_hierarchy_spec(reviewed, reviewed_by_id)
+            external_scopes = tuple(reviewed_by_id[identifier] for identifier in reviewed.scope_dataset_ids[1:])
+            if (
+                any(item.scope_fields or item.model_policy != "reuse_only" or item.destination_create_record_count for item in external_scopes)
+                or reviewed.model_policy == "upsert"
+                or reviewed.scalar_write_fields
+                or reviewed.relationship_write_fields
+                or reviewed.excluded_source_record_count
+                or reviewed.identity_alias_count
+                or reviewed.destination_create_record_count
+                or match_by_id[reviewed.dataset_id].destination_create_key_count
+                or match_by_id[reviewed.dataset_id].omitted_source_row_numbers
+                or restore_plans is not None
+            ):
+                raise WorkspaceError("Hierarchical identities require existing unchanged records in an ordinary transfer")
+            _require_hierarchy_schema(spec, schema_by_model)
+            try:
+                references = captured_hierarchy_references(
+                    spec,
+                    key_rows=tuple(
+                        tuple(row.values.get(field) for field in spec.key_fields)
+                        for row in source_rows[reviewed.dataset_id]
+                    ),
+                    origins=source_origins[reviewed.dataset_id],
+                )
+                target_references = hierarchy_record_references(
+                    spec, destination_records.records.get(reviewed.model, ())
+                )
+            except HierarchyTransferIdentityError as error:
+                raise WorkspaceError(str(error)) from error
+            hierarchy_specs[reviewed.dataset_id] = spec
+            hierarchy_references_by_dataset[reviewed.dataset_id] = references
+            hierarchy_target_references_by_dataset[reviewed.dataset_id] = target_references
+            business_scopes_by_dataset[reviewed.dataset_id] = tuple(
+                reference.scope for reference in references
+            )
             continue
         parent = reviewed_by_id[reviewed.scope_dataset_ids[0]]
         if parent.scope_fields:
@@ -621,16 +796,24 @@ def compile_transfer_execution_snapshot(
             or selected_key_fields != reviewed.key_fields
         ):
             raise WorkspaceError(f"Matching field changed for {reviewed.model_label}")
-        components = tuple(
-            portable_components(
-                tuple(row.values.get(field) for field in reviewed.key_fields)
-            )
-            for row in rows
-        )
         scopes = scopes_by_dataset.get(dataset_id)
-        keys = tuple(
-            scoped_identity(tuple(row.values.get(field) for field in reviewed.key_fields), scopes[row.number - 1] if scopes else ())
-            for row in rows
+        hierarchy_references = hierarchy_references_by_dataset.get(dataset_id)
+        hierarchy_spec = hierarchy_specs.get(dataset_id)
+        components = (
+            tuple(cast(tuple[ScalarValue, ...], hierarchy_references[row.number - 1].key) for row in rows)
+            if hierarchy_references is not None else tuple(
+                portable_components(
+                    tuple(row.values.get(field) for field in reviewed.key_fields)
+                )
+                for row in rows
+            )
+        )
+        keys = (
+            tuple(hierarchy_identity_token(hierarchy_spec, hierarchy_references[row.number - 1]) for row in rows)
+            if hierarchy_references is not None and hierarchy_spec is not None else tuple(
+                scoped_identity(tuple(row.values.get(field) for field in reviewed.key_fields), scopes[row.number - 1] if scopes else ())
+                for row in rows
+            )
         )
         if any(not value for value in keys) or len(set(keys)) != len(keys):
             raise WorkspaceError(
@@ -641,8 +824,13 @@ def compile_transfer_execution_snapshot(
         business_components_by_dataset.setdefault(dataset_id, components)
 
         matches: dict[str, list[int]] = {value: [] for value in keys}
+        hierarchy_target_references = hierarchy_target_references_by_dataset.get(dataset_id)
         for record in destination_records.records.get(reviewed.model, ()):
-            value = scoped_record_identity(record.values, reviewed.key_fields, reviewed.scope_fields, scope_targets_by_dataset.get(dataset_id, {}))
+            value = (
+                hierarchy_identity_token(hierarchy_spec, hierarchy_target_references[record.odoo_id])
+                if hierarchy_target_references is not None and hierarchy_spec is not None
+                else scoped_record_identity(record.values, reviewed.key_fields, reviewed.scope_fields, scope_targets_by_dataset.get(dataset_id, {}))
+            )
             if dataset_id in alias_source_by_destination:
                 value = alias_source_by_destination[dataset_id].get(value, "")
             if value in matches:
@@ -661,6 +849,8 @@ def compile_transfer_execution_snapshot(
         )
         expected = preflight_by_id[dataset_id]
         existing = sum(bool(items) for items in matches.values())
+        if hierarchy_references is not None and existing != len(keys):
+            raise WorkspaceError("An existing record is missing from the destination hierarchy")
         if (
             binding_hash != expected.observed_key_binding_hash
             or existing != expected.observed_existing_record_count
@@ -724,6 +914,8 @@ def compile_transfer_execution_snapshot(
                 f"The reviewed source record changed for "
                 f"{decision.model}.{decision.field_name}"
             )
+        if related_review.scope_fields:
+            raise WorkspaceError("Choose the captured relationship for a scoped destination record")
         candidate_rows = tuple(
             index
             for index, identity in enumerate(components_by_dataset[related_dataset_id])
@@ -885,6 +1077,12 @@ def compile_transfer_execution_snapshot(
                 reference_bindings = []
                 related_keys = keys_by_dataset[relationship.related_dataset_id]
                 related_rows = source_id_to_row[relationship.related_dataset_id]
+                related_review = reviewed_by_id[relationship.related_dataset_id]
+                related_hierarchy_references = hierarchy_references_by_dataset.get(
+                    relationship.related_dataset_id
+                )
+                if related_review.scope_fields and related_hierarchy_references is None:
+                    raise WorkspaceError("The related destination identity scope is unsupported")
                 for source_id in members:
                     related_ordinal = related_rows.get(source_id)
                     if related_ordinal is None:
@@ -898,14 +1096,22 @@ def compile_transfer_execution_snapshot(
                         relationship.related_dataset_id
                     ].get(related_key)
                     if related_binding:
-                        references.append(
-                            BusinessReference(
-                                model=relationship.related_model,
-                                key=related_identity,
+                        if related_hierarchy_references is not None:
+                            related_row = included_rows_by_dataset[
+                                relationship.related_dataset_id
+                            ][related_ordinal - 1]
+                            references.append(related_hierarchy_references[related_row.number - 1])
+                        else:
+                            references.append(
+                                BusinessReference(
+                                    model=relationship.related_model,
+                                    key=related_identity,
+                                )
                             )
-                        )
                         reference_bindings.append(related_binding)
                     else:
+                        if related_hierarchy_references is not None:
+                            raise WorkspaceError("Hierarchical reference records must already exist in the destination")
                         references.append(
                             LogicalReference(
                                 origin="incoming",
@@ -921,6 +1127,7 @@ def compile_transfer_execution_snapshot(
                         relationship,
                         tuple(references),
                         tuple(reference_bindings),
+                        related_scope_fields=related_review.scope_fields,
                     )
                 )
             restore_plan = (restore_plans or {}).get(reviewed.model)
@@ -1059,9 +1266,11 @@ def compile_transfer_execution_snapshot(
         readable_models=tuple(sorted(item.model for item in package.datasets)),
     )
     try:
-        return ExecutionSnapshot.from_json(snapshot.to_json())
+        result = ExecutionSnapshot.from_json(snapshot.to_json())
     except ValueError as error:
         raise WorkspaceError("The transfer execution snapshot is invalid") from error
+    _require_supported_snapshot(result, package)
+    return result
 
 
 def _restore_source_field(plan: OdooRestorePlan | None, name: str) -> str:
@@ -1132,6 +1341,8 @@ def _restore_field_intents(
         if policy.link_policy is not RestoreLinkPolicy.ADD_MISSING:
             effective.append(intent)
             continue
+        if intent.related_scope_fields:
+            raise WorkspaceError("Review a replacement relationship for the scoped destination identity")
         current_refs, bindings = _restore_current_members(
             policy.destination.relation or "", current, reference_catalog,
         )
@@ -1287,7 +1498,9 @@ def _create_field_intent(
     )
 
 
-def _relationship_intent(relationship, references, bindings) -> FieldIntent:
+def _relationship_intent(
+    relationship, references, bindings, *, related_scope_fields: tuple[str, ...] = (),
+) -> FieldIntent:
     if not references:
         if relationship.required:
             raise WorkspaceError(
@@ -1301,6 +1514,7 @@ def _relationship_intent(relationship, references, bindings) -> FieldIntent:
             relation_operation="replace",
             related_model=relationship.related_model,
             related_identity_fields=relationship.related_key_fields,
+            related_scope_fields=related_scope_fields,
             dependency_strength=("hard" if relationship.required else "deferrable"),
         )
     value = references[0] if relationship.kind == "many2one" else references
@@ -1312,6 +1526,7 @@ def _relationship_intent(relationship, references, bindings) -> FieldIntent:
         relation_operation="replace",
         related_model=relationship.related_model,
         related_identity_fields=relationship.related_key_fields,
+        related_scope_fields=related_scope_fields,
         dependency_strength="hard" if relationship.required else "deferrable",
         target_binding_hashes=bindings,
     )

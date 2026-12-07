@@ -4,7 +4,7 @@ import unittest
 
 from pydantic import ValidationError
 
-from impodo.domain.scenarios import ScenarioDefinition, TargetProjection
+from impodo.domain.scenarios import OdooCaptureModel, ScenarioDefinition, TargetProjection
 
 
 def _definition() -> dict[str, object]:
@@ -59,6 +59,19 @@ def _definition() -> dict[str, object]:
 
 
 class ScenarioDefinitionTests(unittest.TestCase):
+    def test_odoo_scenario_accepts_wide_capture_fields_within_request_bound(self) -> None:
+        fields = tuple(f"x_field_{index:03d}" for index in range(182))
+        model = OdooCaptureModel(
+            model="res.partner", fields=fields, maximum_rows=100,
+        )
+        self.assertEqual(model.fields, fields)
+        with self.assertRaisesRegex(ValidationError, "request size limit"):
+            OdooCaptureModel(
+                model="res.partner",
+                fields=tuple(f"x_{index:03d}_" + "a" * 122 for index in range(600)),
+                maximum_rows=100,
+            )
+
     def test_valid_write_scenario_is_immutable_and_hashable(self) -> None:
         definition = ScenarioDefinition.model_validate(_definition())
 

@@ -670,6 +670,8 @@ class ReviewWorkbookEvidenceTests(unittest.TestCase):
                 workbook_selection=None,
                 workbook_physical_selection_hash="",
                 workbook_mappings=(),
+                workbook_lineage=None,
+                workbook_derived_plan=None,
                 normalization=SimpleNamespace(
                     run_id="normalization-run",
                     content_hash=normalization_hash,

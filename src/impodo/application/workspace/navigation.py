@@ -44,6 +44,8 @@ class TransferNavigationProgress:
     preflight_current: bool
     preflight_ready: bool
     expires_at: datetime | None
+    match_contract_version: int | None = None
+    review_contract_version: int | None = None
 
     @classmethod
     def from_workspace(cls, workspace: WorkspaceState) -> TransferNavigationProgress:
@@ -70,6 +72,11 @@ class TransferNavigationProgress:
             preflight_current=checks.transfer_preflight_current,
             preflight_ready=checks.transfer_preflight_ready,
             expires_at=approval.export_approval.expires_at if approval else None,
+            match_contract_version=match.contract_version if match else None,
+            review_contract_version=(
+                workspace.transfer_review_package.contract_version
+                if workspace.transfer_review_package else None
+            ),
         )
 
 

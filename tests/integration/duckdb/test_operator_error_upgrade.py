@@ -60,7 +60,7 @@ class OperatorErrorUpgradeTests(unittest.TestCase):
             )
             self.assertEqual(
                 connection.execute("SELECT * FROM schema_migration").fetchall(),
-                [(7, 8, "private-operator-errors-v8"), (8, 9, "current-mapping-validation-v9"), (9, 10, "transfer-navigation-v10")],
+                [(7, 8, "private-operator-errors-v8"), (8, 9, "current-mapping-validation-v9"), (9, 10, "transfer-navigation-v10"), (10, 11, "transfer-navigation-versions-v11")],
             )
 
     def test_incompatible_private_table_is_preserved_and_upgrade_rejected(self):

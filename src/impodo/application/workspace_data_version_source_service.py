@@ -290,6 +290,7 @@ class WorkspaceDataVersionSourceService:
         )
         if current is None:
             raise MigrationFoundationError("DataVersion source package is missing")
+        current.require_single_context_source()
         if current.state is SourcePackageState.DRAFT:
             if data_version.state is not DataVersionState.DRAFT:
                 raise MigrationFoundationError(

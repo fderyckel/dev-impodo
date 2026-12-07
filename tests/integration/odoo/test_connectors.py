@@ -789,6 +789,8 @@ class Json2ConnectorTests(unittest.TestCase):
             {
                 "get_target_fingerprint",
                 "get_company_access",
+                "get_company_transfer_access",
+                "verify_company_transfer_choice",
                 "check_company_references",
                 "get_model_metadata",
                 "linked_lookup_domain",

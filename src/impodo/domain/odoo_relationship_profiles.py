@@ -40,6 +40,8 @@ class OdooRelationshipProfile:
     optional_relationships: frozenset[tuple[str, str]] = frozenset()
     generated_relationships: frozenset[tuple[str, str]] = frozenset()
     separate_process_models: frozenset[str] = frozenset()
+    supporting_field_contracts: frozenset[tuple[str, str, str, str]] = frozenset()
+    optional_field_contracts: frozenset[tuple[str, str, str, str]] = frozenset()
 
     def __post_init__(self) -> None:
         if not self.profile_id.strip() or self.version < 1:
@@ -55,6 +57,7 @@ class OdooRelationshipProfile:
         relation = field.relation
         if relation is None:
             return None
+        field_contract = (source_model, field.name, field.type, relation)
         if relation in self.history_models:
             return OdooRelationshipRecommendation.EXCLUDE_HISTORY
         if (source_model, field.name) in self.generated_relationships:
@@ -63,11 +66,17 @@ class OdooRelationshipProfile:
             return OdooRelationshipRecommendation.REUSE_DESTINATION
         if (source_model, field.name) in self.transfer_relationships:
             return OdooRelationshipRecommendation.TRANSFER_RELATED
-        if (source_model, field.name) in self.supporting_relationships:
+        if (
+            (source_model, field.name) in self.supporting_relationships
+            or field_contract in self.supporting_field_contracts
+        ):
             return OdooRelationshipRecommendation.INCLUDE_SUPPORTING
         if relation in self.separate_process_models:
             return OdooRelationshipRecommendation.SEPARATE_PROCESS
-        if (source_model, relation) in self.optional_relationships:
+        if (
+            (source_model, relation) in self.optional_relationships
+            or field_contract in self.optional_field_contracts
+        ):
             return OdooRelationshipRecommendation.OPTIONAL_BUSINESS_DATA
         return None
 
@@ -148,7 +157,31 @@ STANDARD_ODOO_RELATIONSHIP_PROFILE = OdooRelationshipProfile(
     ),
 )
 
-DEFAULT_ODOO_RELATIONSHIP_PROFILES = (STANDARD_ODOO_RELATIONSHIP_PROFILE,)
+# Both supported majors expose Product packaging as a Unit collection. The
+# BoM Unit field name changes from product_uom_id on Odoo 19 to uom_id on
+# Odoo 20. Use the captured field shape, including its relation and type.
+# Keep these additions independently versioned so unrelated reviewed edges
+# retain their recommendation provenance.
+STANDARD_ODOO_UNIT_RELATIONSHIP_PROFILE = OdooRelationshipProfile(
+    profile_id="impodo.standard.odoo.unit.relationships",
+    version=1,
+    supporting_field_contracts=frozenset(
+        {
+            ("mrp.bom", "product_uom_id", "many2one", "uom.uom"),
+            ("mrp.bom.line", "product_uom_id", "many2one", "uom.uom"),
+            ("mrp.bom", "uom_id", "many2one", "uom.uom"),
+            ("mrp.bom.line", "uom_id", "many2one", "uom.uom"),
+        }
+    ),
+    optional_field_contracts=frozenset(
+        {("product.template", "uom_ids", "many2many", "uom.uom")}
+    ),
+)
+
+DEFAULT_ODOO_RELATIONSHIP_PROFILES = (
+    STANDARD_ODOO_UNIT_RELATIONSHIP_PROFILE,
+    STANDARD_ODOO_RELATIONSHIP_PROFILE,
+)
 
 
 __all__ = [

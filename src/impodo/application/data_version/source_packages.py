@@ -23,6 +23,7 @@ from impodo.application.shared.artifacts import (
     ArtifactStoreError,
     DataVersionSourceArtifactStore,
 )
+from impodo.domain.odoo.source_company_scope import OdooSourceCompanyScopeReference
 from impodo.domain.preparation.source import SourceLoadError
 from impodo.domain.project.foundation import (
     FaultInjector,
@@ -274,6 +275,7 @@ class DataVersionSourcePackage:
     datasets: tuple[SourcePackageDataset, ...]
     updated_at: datetime
     frozen_at: datetime | None = None
+    odoo_company_scope: OdooSourceCompanyScopeReference | None = None
 
     def __post_init__(self) -> None:
         require_uuid(self.data_version_id, "data_version_id")
@@ -308,17 +310,19 @@ class DataVersionSourcePackage:
 
     @property
     def content_hash(self) -> str:
-        return content_hash(
-            {
-                "catalogs": [item.to_dict() for item in self.catalogs],
-                "configurations": [item.to_dict() for item in self.configurations],
-                "data_version_id": self.data_version_id,
-                "datasets": [item.to_dict() for item in self.datasets],
-                "files": [item.to_dict() for item in self.files],
-                "origin": self.origin.value,
-                "project_id": self.project_id,
-            }
-        )
+        payload: dict[str, object] = {
+            "catalogs": [item.to_dict() for item in self.catalogs],
+            "configurations": [item.to_dict() for item in self.configurations],
+            "data_version_id": self.data_version_id,
+            "datasets": [item.to_dict() for item in self.datasets],
+            "files": [item.to_dict() for item in self.files],
+            "origin": self.origin.value,
+            "project_id": self.project_id,
+        }
+        # Keep all existing single-context and file package hashes unchanged.
+        if self.odoo_company_scope is not None:
+            payload["odoo_company_scope"] = self.odoo_company_scope.to_dict()
+        return content_hash(payload)
 
     def dataset(self, dataset_id: str) -> SourcePackageDataset:
         for dataset in self.datasets:
@@ -326,7 +330,22 @@ class DataVersionSourcePackage:
                 return dataset
         raise MigrationFoundationError("Source package dataset not found")
 
+    def require_single_context_source(self) -> None:
+        """Do not allow ordinary capture paths to publish a selected-company draft."""
+        if self.odoo_company_scope is not None:
+            raise MigrationFoundationError(
+                "The chosen source companies require a fresh multi-company capture."
+            )
+
     def _validate_membership(self) -> None:
+        if self.odoo_company_scope is not None:
+            if self.origin is not SourcePackageOrigin.ODOO:
+                raise MigrationFoundationError(
+                    "Company choices require an Odoo source package"
+                )
+            # No multi-context dataset contract has yet been qualified.
+            if self.datasets:
+                self.require_single_context_source()
         files = _unique(self.files, lambda item: item.file_id, "Source files")
         catalogs = _unique(
             self.catalogs,
@@ -427,6 +446,7 @@ class DataVersionSourcePackage:
     def require_acceptance_ready(self) -> None:
         """Reject an incomplete draft before DataVersion acceptance."""
 
+        self.require_single_context_source()
         if not self.datasets:
             raise MigrationFoundationError(
                 "A source package requires at least one frozen dataset"

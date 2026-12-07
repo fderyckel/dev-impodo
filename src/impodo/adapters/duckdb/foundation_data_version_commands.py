@@ -17,6 +17,7 @@ from impodo.domain.project.foundation import (
     require_revision,
     utc_now,
 )
+from impodo.domain.serialization import canonical_json
 from impodo.domain.shared.access import Actor
 
 from ...domain.data_version.models import (
@@ -124,7 +125,7 @@ class FoundationDataVersionCommands(FoundationRepositoryMixin):
             connection.begin()
             try:
                 current = connection.execute(
-                    "SELECT revision, state FROM source_package_state "
+                    "SELECT revision, state, odoo_company_scope_json FROM source_package_state "
                     "WHERE singleton_id = 1"
                 ).fetchone()
                 if current is None:
@@ -142,6 +143,10 @@ class FoundationDataVersionCommands(FoundationRepositoryMixin):
                     raise MigrationConflictError(
                         "Source package changed; reload and retry"
                     )
+                if current[2] is not None and package.odoo_company_scope is None:
+                    raise MigrationConflictError(
+                        "The chosen source companies require a fresh multi-company capture."
+                    )
                 connection.execute("DELETE FROM source_package_configuration")
                 connection.execute("DELETE FROM source_package_catalog")
                 connection.execute("DELETE FROM source_package_file")
@@ -151,7 +156,8 @@ class FoundationDataVersionCommands(FoundationRepositoryMixin):
                     """
                     UPDATE source_package_state
                        SET revision = ?, state = 'DRAFT', origin = ?,
-                           package_hash = ?, updated_at = ?, frozen_at = NULL
+                           package_hash = ?, updated_at = ?, frozen_at = NULL,
+                           odoo_company_scope_json = ?
                      WHERE singleton_id = 1
                     """,
                     [
@@ -159,6 +165,8 @@ class FoundationDataVersionCommands(FoundationRepositoryMixin):
                         package.origin.value,
                         package.content_hash,
                         package.updated_at.isoformat(),
+                        canonical_json(package.odoo_company_scope.to_dict())
+                        if package.odoo_company_scope is not None else None,
                     ],
                 )
                 self._insert_source_package_event(

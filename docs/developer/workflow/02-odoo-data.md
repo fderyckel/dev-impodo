@@ -636,7 +636,7 @@ checks. Capture start and finish evidence remains retained.
 
 ### Fresh restore ownership and field decisions
 
-Every restoration uses a fresh run and workspace over the selected frozen
+Each new restoration uses a fresh run and workspace over the selected frozen
 DataVersion. `OdooSavedDataProjectionRepository` checks matching project and
 DataVersion ownership, source selection and manifest hashes, and artifact
 integrity before attaching immutable caches. It reuses the DataVersion-owned
@@ -649,6 +649,14 @@ server address and database name. Connection identity alone does not prove
 database generation. Ordinary Odoo-source transfer protections still apply
 outside this retained-data entry point, and an old interrupted journal cannot
 authorize recovery against the replacement database.
+
+Before provisioning a write-capable restoration, `restore_saved_odoo_data`
+checks the selected destination database generation for unfinished restore
+journals in the project. An unresolved journal directs the operator to its
+saved outcome before a new restore binding is created. A retry of an existing
+operation finds its saved generation and retains the original run and journal.
+The destination admission check repeats after configuration to detect changes
+that occurred during provisioning.
 
 `restore_saved_odoo_data` resolves the destination company with fresh access,
 captures destination metadata, and calls `compile_odoo_restore` for all selected
@@ -806,21 +814,27 @@ Impodo fetches optional uniqueness metadata in one bounded model batch. If it
 cannot read that metadata, it does not present a recommendation as confirmed
 governance.
 
-Final Odoo 20 uses `uom_id` on `mrp.bom` and `mrp.bom.line`, removes
-`product.template.uom_po_id`, and replaces the Odoo 19 Unit of Measure category,
-rounding, and unit-type shape with `relative_uom_id`, `relative_factor`, and a
-stored `factor`. The schema adapter preserves those native contracts. It does
-not introduce field aliases. The Odoo 19 curated Unit name within Category
-recommendation therefore does not match the Odoo 20 schema; an Odoo 20 unit
-identity needs an explicit reviewed rule until a separate version-specific
-recommendation is approved.
+The verified standard Odoo 19 BOM and BOM line models use `product_uom_id`.
+Odoo 20 uses `uom_id` for the same relationships. Both examined standard
+Product models use `uom_id` and `uom_ids` for the inventory unit and additional
+packaging units. Both examined Unit of Measure models use `relative_uom_id`,
+`relative_factor` and a computed, stored `factor`. Odoo 19 retains a computed
+compatibility `rounding` field. These are the native contracts in the
+[Odoo 19 Unit of Measure model](https://github.com/odoo/odoo/blob/157874aad3aebef5bc9268de6e17530641107e31/addons/uom/models/uom_uom.py)
+and [Odoo 20 Unit of Measure model](https://github.com/odoo/odoo/blob/576abc7f1d5d2a0b686cb4d91ded94ebe29e6a23/addons/uom/models/uom_uom.py).
+
+The schema adapter preserves the connected database's field definitions. The
+curated Unit name within Category recommendation requires the actual category
+relationship in the captured schema. A relative-unit schema requires an
+explicit reviewed business key until a separate recommendation for that shape
+is qualified.
 
 Business keys are explicit, versioned, and actor-confirmed. A recommendation
 may come from one exact supported rule or one unambiguous Odoo uniqueness
 constraint, but it remains non-authoritative until confirmation. Relationships
 and matching use these portable keys rather than remembered numeric Odoo IDs.
 
-`business_keys.py` owns recommendation policy version 1. It classifies a
+`business_keys.py` owns recommendation policy version 2. It classifies a
 preferred rule as `ODOO_ENFORCED` or `CURATED_CONVENTION`, and returns
 `MULTIPLE_CANDIDATES` or `NO_SAFE_CANDIDATE` without a preferred rule when it
 cannot choose safely. A curated rule is an exact model, field type, and relation
@@ -835,6 +849,12 @@ Center Usage operation name within its BoM. Convention rules carry a warning
 when Odoo permits blanks or duplicates. In particular, BoM Component within
 Parent BoM is not the default because the same component may legitimately
 occur more than once; it remains available through the advanced editor.
+
+For the captured company-aware Category field surface, the recommendation
+includes both the parent and company relationship. The standard Odoo 20
+Category model exposes this shape. Missing or incompatible metadata cannot
+qualify a name-only recommendation. A previously actor-confirmed rule retains
+its recorded meaning when a new recommendation policy is introduced.
 
 `_schema_key_views` server-renders the preferred fields, scope, and description
 when there is no submitted draft and no confirmed rule. A submitted draft wins

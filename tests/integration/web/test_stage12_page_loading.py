@@ -14,11 +14,43 @@ from impodo.adapters.duckdb.unit_of_work import (
     DuckDbConnectionFactory,
     retain_databases_for_operation,
 )
+from impodo.application.data_version.source_snapshots import SourceSnapshotCandidateWriter
+from impodo.application.shared.artifacts import WorkspaceArtifactStore
 from impodo.application.shared.secrets import SecretStoreError
+from impodo.domain.source_snapshot import SourceSnapshot
 from impodo.domain.workspace.workbench import OdooConnectionMode
 from impodo.web.target_credentials import TargetCredentialRole, store_target_credential
 from tests.support.browser_scenarios import ProjectSetupBrowserTestCase
 from tests.support.identity import resolve_local_actor
+
+
+def _publish_mapping_source(artifacts: WorkspaceArtifactStore, snapshot: SourceSnapshot) -> SourceSnapshot:
+    """Provide the physical evidence needed to review the fixture's related tables."""
+
+    with artifacts.prepare_source_snapshot(snapshot.data_version_id) as workspace:
+        writer = SourceSnapshotCandidateWriter(workspace, snapshot.schema, batch_rows=1)
+        writer.append_columnar_page(
+            first_row_ordinal=1,
+            values_by_name={"Reference": ("P001",), "Value": ("Example",)},
+        )
+        candidate = writer.finalize()
+        published = SourceSnapshot.create(
+            data_version_id=snapshot.data_version_id,
+            dataset_id=snapshot.dataset_id,
+            dataset_name=snapshot.dataset_name,
+            source=snapshot.source,
+            physical_selection_hash=snapshot.physical_selection_hash,
+            schema=snapshot.schema,
+            row_count=candidate.row_count,
+            data_logical_hash=candidate.data_logical_hash,
+            parquet_sha256=candidate.parquet_sha256,
+            created_at=snapshot.created_at,
+        )
+        artifacts.publish_source_snapshot(
+            snapshot.data_version_id, candidate.path, published.parquet_storage_key,
+            expected_sha256=candidate.parquet_sha256,
+        )
+        return published
 
 
 class _QueryCounter:
@@ -128,7 +160,9 @@ class Stage12PageLoadingTests(ProjectSetupBrowserTestCase):
             self.assertLessEqual(timings.connection_count, 6)
 
     def test_related_rule_cards_do_not_add_sql_or_package_reads(self):
-        workspace_id, dataset, _key = self._mapping_ready_workspace(scalar_field_count=2)
+        workspace_id, dataset, _key = self._mapping_ready_workspace(
+            scalar_field_count=2, source_snapshot_builder=_publish_mapping_source,
+        )
         context = self.app.state.context
         counts_by_size = []
         real_connect = DuckDbConnectionFactory.connect

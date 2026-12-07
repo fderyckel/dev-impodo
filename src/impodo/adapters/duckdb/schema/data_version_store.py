@@ -19,7 +19,7 @@ from .structure import read_table_columns
 
 DATA_VERSION_STORE_GENERATION = "impodo-data-version-store-2026-10-31-project-owned"
 DATA_VERSION_STORE_BASELINE_VERSION = 1
-DATA_VERSION_STORE_VERSION = 1
+DATA_VERSION_STORE_VERSION = 2
 EXPECTED_DATA_VERSION_STORE_COLUMNS = {
     "schema_version": ("singleton_id", "generation", "version"),
     "schema_migration": SCHEMA_MIGRATION_COLUMNS,
@@ -40,6 +40,7 @@ EXPECTED_DATA_VERSION_STORE_COLUMNS = {
         "package_hash",
         "updated_at",
         "frozen_at",
+        "odoo_company_scope_json",
     ),
     "source_package_file": (
         "file_id",
@@ -118,7 +119,8 @@ def initialize_data_version_store(
             origin VARCHAR CHECK (origin IN ('FILE', 'ODOO')),
             package_hash VARCHAR,
             updated_at VARCHAR NOT NULL,
-            frozen_at VARCHAR
+            frozen_at VARCHAR,
+            odoo_company_scope_json VARCHAR
         );
         CREATE TABLE source_package_file (
             file_id VARCHAR PRIMARY KEY,
@@ -177,7 +179,7 @@ def initialize_data_version_store(
         ],
     )
     connection.execute(
-        "INSERT INTO source_package_state VALUES (1, 0, 'DRAFT', NULL, NULL, ?, NULL)",
+        "INSERT INTO source_package_state VALUES (1, 0, 'DRAFT', NULL, NULL, ?, NULL, NULL)",
         [data_version.created_at.isoformat()],
     )
 
@@ -236,7 +238,18 @@ def _validate_current_schema(
             raise _compatibility_error(database_path)
 
 
-DATA_VERSION_STORE_UPGRADES: dict[int, ForwardSchemaUpgrade] = {}
+def _add_odoo_company_scope(connection: duckdb.DuckDBPyConnection) -> None:
+    connection.execute(
+        "ALTER TABLE source_package_state ADD COLUMN odoo_company_scope_json VARCHAR"
+    )
+
+
+DATA_VERSION_STORE_UPGRADES = {
+    1: ForwardSchemaUpgrade(
+        migration_id="odoo-source-company-scope-v2",
+        apply=_add_odoo_company_scope,
+    ),
+}
 
 
 def _tables(connection: duckdb.DuckDBPyConnection) -> tuple[str, ...]:

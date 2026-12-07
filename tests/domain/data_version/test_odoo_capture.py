@@ -24,6 +24,7 @@ from impodo.domain.odoo_source_policy import (
     ProductionWriteDisposition,
     ProtectedEvidenceEncryption,
     TargetInstanceAssurance,
+    odoo_source_policy_hash,
 )
 from impodo.domain.source_binding import FileSourceBinding, SourceOriginKind
 from impodo.domain.serialization import content_hash
@@ -138,6 +139,30 @@ class OdooCaptureContractTests(unittest.TestCase):
             with self.subTest(page_size=page_size):
                 selection = self._selection(page_size=page_size)
                 self.assertEqual(selection.page_size, page_size)
+
+    def test_wide_selection_round_trips_but_request_byte_limit_stays_closed(self) -> None:
+        names = tuple(f"x_field_{index:03d}" for index in range(182))
+        oversized = tuple(f"x_{index:03d}_" + "a" * 122 for index in range(600))
+        for major in (19, 20):
+            with self.subTest(major=major):
+                selection = replace(
+                    self._selection(), field_names=names,
+                    policy_hash=odoo_source_policy_hash(major),
+                    content_hash="", _calculate_content_hash=True,
+                )
+                self.assertEqual(
+                    OdooCaptureSelection.from_json(selection.to_json()), selection,
+                )
+                with self.assertRaisesRegex(OdooCaptureContractError, "request size limit"):
+                    replace(
+                        selection, field_names=oversized,
+                        content_hash="", _calculate_content_hash=True,
+                    )
+                with self.assertRaisesRegex(OdooCaptureContractError, "protected identity"):
+                    replace(
+                        selection, field_names=("id", *names),
+                        content_hash="", _calculate_content_hash=True,
+                    )
 
     def test_linked_only_selection_round_trips_without_source_ids(self) -> None:
         original = self._selection()

@@ -461,7 +461,11 @@ class EditableScalarTransferTests(unittest.TestCase):
             with self.subTest(major=major):
                 scenario = _TransferScenario(major)
                 previous_hash = content_hash(
-                    replace(ODOO_SOURCE_POLICIES[major], contract_version=4).to_dict()
+                    {
+                        **ODOO_SOURCE_POLICIES[major].to_dict(),
+                        "contract_version": 4,
+                        "max_fields": 50,
+                    }
                 )
                 previous = replace(
                     scenario.capture,

@@ -2,7 +2,7 @@
 
 ## Status and outcome
 
-**Status (2026-11-13):** The bounded transfer engine is implemented. Recorded
+**Status (2026-12-04):** The bounded transfer engine is implemented. Recorded
 live Contact qualification covers Odoo 19 relationships. Odoo 20 scalar
 transfers include interruption and recovery in both LOCAL-to-REMOTE and
 REMOTE-to-LOCAL directions. Broader parent/company identities,
@@ -34,6 +34,21 @@ owns the shared capture, identity, dependency, matching and execution engine.
 Plan 31 owns reusable saved versions and the restoration journey. A shared
 capability is implemented once and verified through both entry points.
 
+Plan 36, Multi-company Odoo transfer, extends the
+same engine. Plan 36 owns the selection of several source companies, the
+company-specific capture evidence, the reviewed company mapping and the
+coordination of company-scoped MigrationRuns. Plan 05 owns the shared identity,
+dependency, matching and execution rules. Extend those rules once, including
+parent-scoped identities needed by both Product and bill-of-material transfers
+and the Chart of Accounts. A completed ordinary single-company transfer and a
+completed multi-company transfer each need their own acceptance evidence.
+
+The existing database generation ledger, explicit reset declaration and
+reviewed source rebind provide the shared authority boundary for these plans.
+Their controlled tests cover both Odoo majors. The remaining reset work is to
+qualify actual database recreation and recovery with reused endpoint, database
+name and record IDs. See the shared checklist for the implementation and tests.
+
 A data manager selects records from a supported Odoo 19 or final Odoo 20
 instance to move to another instance of the same major. The records may be
 Contacts, Products, bills of materials,
@@ -43,15 +58,135 @@ reuse, create, or update in the destination, and executes one approved plan.
 It verifies the resulting values and relationships in the destination.
 
 The engine must use captured metadata, selected relationship edges, reviewed
-identities, and explicit per-model policies. It must not infer a transfer rule
-from a model's name. A model with business actions or generated records may
-need a separately qualified handler; the generic create/write path must stop
-when it cannot prove a safe result.
+identities, and explicit reviewed policies for any selected record type.
+Capture, portable identity, relationship dependency planning, destination
+matching, compilation, execution, read-back and recovery are one shared,
+model-agnostic implementation. Do not infer a transfer rule from a model or
+field name, or add a separate engine path for the model that exposed a
+failure. A model with genuinely different native business actions or generated
+records may need a versioned, metadata-checked capability adapter; the generic
+create/write path must stop when it cannot prove a safe result.
+
+Named record types below are qualification examples, not feature boundaries.
+Every shared capability must pass the same journey for an unrelated or
+synthetic custom model with the equivalent metadata and reviewed decisions,
+on both supported Odoo majors. Keep tests for actual native Odoo differences
+separate from the generic contract tests.
 
 The supported transfer pairs use two distinct disposable instances of the
 same major: 19 to 19 or 20 to 20. Cross-major transfer remains blocked.
 Qualified-plan file-source Production supports both majors; Odoo-source
 Production remains outside the transfer lifecycle.
+
+## Order of the next implementation increments
+
+1. Reconcile actual field and relationship capabilities for Odoo 19 and Odoo
+   20 using connected model metadata. Use Product, Product Category, Unit of
+   Measure and BOM as qualification examples, with an unrelated model to
+   verify the same shared identity and relationship policies.
+2. Extend the generic portable identity and dependency contracts to nested
+   and newly created parents, optional and company-scoped relationships, and
+   links to a scoped record from another selected record type. Derive the
+   identity components and referenced datasets from the reviewed definition
+   and checked metadata. Generalize any model-specific hierarchy implementation
+   before accepting the slice. Preserve existing direct-parent matching,
+   aliases, ambiguity checks, execution ordering and recovery semantics.
+   Prove the complete journey with a hierarchical custom model and an unrelated
+   dependent record using the same matching, compiler and writer paths.
+3. Qualify the shared engine in ordinary two-instance transfers on each major.
+   Use Product and BOM scenarios, including generated variants, missing
+   supporting records, lines and operations, as breadth tests of shared
+   capabilities rather than introducing model-specific workflows.
+4. Integrate Plan 36's company-specific source evidence and reviewed company
+   mapping with the shared matching, dependency and execution contracts. Its
+   source capture work can proceed independently of the Product qualification.
+5. Verify ordinary rule reuse, broader bounded filters, complete repeat and
+   interrupted-run recovery, and the shared saved-data restoration acceptance
+   sequence. Retain the existing supported-platform and live qualification
+   requirements.
+
+### Version-specific qualification findings
+
+The following findings come from the exact standard Community source revisions
+used for Plan 36's native checks. Installed modules may change the effective
+fields, so each qualification must still capture the live schema.
+
+| Field or behavior | Odoo 19 (`157874aad3aebef5bc9268de6e17530641107e31`) | Odoo 20 (`576abc7f1d5d2a0b686cb4d91ded94ebe29e6a23`) |
+| --- | --- | --- |
+| BOM header and line unit | `product_uom_id` | `uom_id` |
+| Unit of Measure conversion | `relative_uom_id`, `relative_factor` and computed `factor`; computed compatibility `rounding` | `relative_uom_id`, `relative_factor` and computed `factor` |
+| Product unit and additional packaging units | `uom_id` and `uom_ids` | `uom_id` and `uom_ids` |
+| Product Category full name | Stored computed `complete_name` | Non-stored computed `complete_name`, with changed search behavior |
+| Product Category company | No `company_id` on the standard category model | `company_id` can restrict a category to a company |
+| Product variants | The parent create generates variants | The parent create generates variants |
+
+The pinned sources are the Unit of Measure models for
+[Odoo 19](https://github.com/odoo/odoo/blob/157874aad3aebef5bc9268de6e17530641107e31/addons/uom/models/uom_uom.py)
+and [Odoo 20](https://github.com/odoo/odoo/blob/576abc7f1d5d2a0b686cb4d91ded94ebe29e6a23/addons/uom/models/uom_uom.py),
+Product Category models for
+[Odoo 19](https://github.com/odoo/odoo/blob/157874aad3aebef5bc9268de6e17530641107e31/addons/product/models/product_category.py)
+and [Odoo 20](https://github.com/odoo/odoo/blob/576abc7f1d5d2a0b686cb4d91ded94ebe29e6a23/addons/product/models/product_category.py),
+Product models for
+[Odoo 19](https://github.com/odoo/odoo/blob/157874aad3aebef5bc9268de6e17530641107e31/addons/product/models/product_template.py)
+and [Odoo 20](https://github.com/odoo/odoo/blob/576abc7f1d5d2a0b686cb4d91ded94ebe29e6a23/addons/product/models/product_template.py),
+and BOM models for
+[Odoo 19](https://github.com/odoo/odoo/blob/157874aad3aebef5bc9268de6e17530641107e31/addons/mrp/models/mrp_bom.py)
+and [Odoo 20](https://github.com/odoo/odoo/blob/576abc7f1d5d2a0b686cb4d91ded94ebe29e6a23/addons/mrp/models/mrp_bom.py).
+
+Qualify Product Category matching using each category's parent and company
+assignment where the native model exposes them. The stored Odoo 19 identity
+uses `complete_name`. Odoo 20 changes its search behavior and ordinary
+capture excludes that non-stored, read-only scalar. The initial Odoo 20
+hierarchy slice uses the captured name, parent links and blank company
+assignments instead. The remaining qualification must include newly created
+parents and company-specific categories where supported. Qualify relative
+Unit of Measure dependencies and exact reviewed identities using actual
+metadata on both majors.
+
+The first compatibility increment now has controlled coverage. The source
+relationship profile recognizes the native BOM unit fields and optional Product
+packaging units. Category lookup for execution and reconciliation compares
+returned full paths exactly and rejects incomplete or oversized candidate
+results. Ordinary transfer admits the qualified stored Odoo 19 Category path
+and blocks unqualified Category hierarchies before a new load can start.
+Existing journals retain their recovery authority.
+
+The bounded recursive-identity increment now uses one model-agnostic contract
+for an existing hierarchy, including the Odoo 20 shared Product Category
+example. It consumes checked arbitrary scalar key fields, ordered reviewed
+scope fields, protected self-parent origins and optionally an explicitly blank
+external scope. Controlled tests exercise native Categories and custom
+hierarchical records with compound keys and unrelated dependent records on
+Odoo 19 and Odoo 20, locally and remotely, including lost replies and resumed
+execution. The shared modules are guarded against literal model dispatch.
+The model-specific native compatibility profiles remain separate from the
+generic matching, compiler, writer and reconciliation paths.
+
+Missing hierarchy records, writes to the hierarchy itself, nonblank additional
+scope and saved restore reuse of this recursive contract remain open. The next
+increment is generic creation of hierarchy records in dependency order, not a
+Category-only extension. Live independent-database qualification remains open.
+
+The opt-in [Product qualification runner](../../scripts/qualify_odoo_to_odoo_product.py)
+now prepares a fictional shared single-variant Product using separate source fixture
+authority. It admits both requested final majors and local or remote endpoints,
+requires explicit disposable write authorization, and independently verifies a
+single reviewed creation, a repeat match and exact fixture cleanup. Its
+[controlled tests](../../tests/integration/odoo/test_product_transfer_qualification.py)
+cover admission and cleanup, including a lost reply. The bounded trial uses
+an existing active root Unit with matching unconverted factors in both
+databases. The Odoo 20 runner selects an existing shared root Category and
+records the Company evidence.
+A real Product transfer on each major remains to be qualified.
+
+For Plan 36, account membership remains a separate Many2many relationship.
+The company root determines the account code, while the company's hierarchy
+determines eligible matching candidates and the impact of a code change. The
+shared matching rules must preserve this distinction. Qualify sibling branches,
+archived duplicate accounts, Bank and Cash account restrictions, and the
+different permitted account-code characters on Odoo 19 and Odoo 20 before
+approving shared-account writes. Qualify the Odoo 20 parent-account relationship
+and retained-earnings account type through the same version-specific field policy.
 
 ## Current implementation used by this plan
 

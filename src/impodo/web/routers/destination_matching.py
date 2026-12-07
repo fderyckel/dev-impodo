@@ -11,12 +11,12 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from impodo.application.destination_matching_service import (
-    DESTINATION_GOVERNED_IDENTITY_MODELS,
     DestinationMatchingService,
     DestinationMatchKeyChoice,
     destination_governed_key_choices,
     destination_match_key_candidates,
     destination_match_scope_candidates,
+    selected_governed_transfer_problems,
 )
 from impodo.application.shared.secrets import SecretStoreError
 from impodo.domain.mapping.contracts import (
@@ -35,6 +35,10 @@ from impodo.domain.odoo_source_scope import (
 )
 from impodo.domain.shared.access import Actor, Capability
 from impodo.domain.source_binding import OdooSourceBinding
+from impodo.domain.workspace.business_keys import (
+    governed_transfer_identity_shape_problem,
+    recommend_business_key,
+)
 from impodo.domain.workspace.destination_matching import (
     DESTINATION_HANDLINGS,
     DestinationCreateFieldDecision,
@@ -274,6 +278,14 @@ def _parse_choices(form, selection) -> tuple[DestinationMatchKeyChoice, ...]:
         if not separator or not dataset_id or not field_name or dataset_id in scopes:
             raise WorkspaceStateError("Choose one parent or company for each matching rule")
         scopes[dataset_id] = (field_name,)
+    for raw in form.getlist("match_scope_extra"):
+        if not raw:
+            continue
+        dataset_id, separator, field_name = str(raw).partition("::")
+        prior = scopes.get(dataset_id, ())
+        if not separator or not dataset_id or not field_name or len(prior) != 1 or field_name in prior:
+            raise WorkspaceStateError("Choose one parent and at most one additional hierarchy scope")
+        scopes[dataset_id] = (*prior, field_name)
     for raw in form.getlist("match_key"):
         dataset_id, separator, source_column_key = str(raw).partition("::")
         if not separator or not dataset_id or not source_column_key:
@@ -310,10 +322,12 @@ def _matching_rows(
     candidates = destination_match_key_candidates(selection, schema)
     scope_candidates = destination_match_scope_candidates(selection, schema, relationship_scope)
     governed_by_dataset = destination_governed_key_choices(selection, schema)
-    model_labels = {item.name: item.label for item in schema.models}
+    identity_problems = selected_governed_transfer_problems(selection, schema)
+    schema_models = {item.name: item for item in schema.models}
+    model_labels = {name: item.label for name, item in schema_models.items()}
     # An unsuccessful check has no result for the submitted choices. Keep any
     # saved evidence unchanged, but do not present it as the failed check's result.
-    plan = None if submitted_choices or identity_alias_drafts is not None else workspace_state.destination_match_plan
+    plan = None if submitted_choices or identity_alias_drafts is not None or identity_problems or _unqualified_governed_identity_plan(workspace_state, schema) else workspace_state.destination_match_plan
     submitted_by_dataset = {item.dataset_id: item for item in submitted_choices}
     selected_by_dataset = (
         {item.dataset_id: item.source_column_keys for item in plan.model_matches}
@@ -365,16 +379,12 @@ def _matching_rows(
             }
             for stable_key, field_name, label in candidates.get(dataset.dataset_id, ())
         )
+        model_fields = {field.name: field for field in schema_models[model].fields} if model in schema_models else {}
         text_fields = {
             field.name
-            for schema_model in schema.models
-            if schema_model.name == model
-            for field in schema_model.fields
+            for field in model_fields.values()
             if field.type in {"char", "text", "selection"}
         }
-        primary_candidates = tuple(
-            item for item in available if item["field_name"] in text_fields
-        )
         governed_identity = governed_by_dataset.get(dataset.dataset_id)
         selected_keys = selected_by_dataset.get(dataset.dataset_id, ())
         submitted = submitted_by_dataset.get(dataset.dataset_id)
@@ -383,6 +393,7 @@ def _matching_rows(
                 "field_name": field_name,
                 "label": label,
                 "value": _choice_value(dataset.dataset_id, field_name),
+                "recursive": model_fields[field_name].relation == model,
             }
             for field_name, label in scope_candidates.get(dataset.dataset_id, ())
         )
@@ -392,6 +403,19 @@ def _matching_rows(
             else result_by_dataset[dataset.dataset_id].scope_fields
             if dataset.dataset_id in result_by_dataset
             else ()
+        )
+        recursive_scope_fields = {candidate["field_name"] for candidate in available_scopes if candidate["recursive"]}
+        primary_candidates = tuple(item for item in available if item["field_name"] in text_fields or bool(recursive_scope_fields))
+        if submitted is None and dataset.dataset_id not in result_by_dataset and governed_identity is None and model in schema_models:
+            recommendation = recommend_business_key(schema_models[model])
+            if recommendation is not None and recommendation.scope_fields and recommendation.scope_fields[0] in recursive_scope_fields:
+                available_fields = {item["field_name"]: item["stable_key"] for item in available}
+                if set(recommendation.key_fields).issubset(available_fields) and set(recommendation.scope_fields).issubset(item["field_name"] for item in available_scopes):
+                    selected_keys = tuple(available_fields[name] for name in recommendation.key_fields)
+                    selected_scopes = recommendation.scope_fields
+        hierarchical_identity = bool(
+            (governed_identity is not None and governed_identity.hierarchical_identity)
+            or (selected_scopes and selected_scopes[0] in recursive_scope_fields)
         )
         if submitted is not None:
             submitted_keys = submitted.source_column_keys
@@ -442,11 +466,14 @@ def _matching_rows(
                 "primary_candidates": primary_candidates,
                 "selected_keys": selected_keys,
                 "scope_candidates": available_scopes,
+                "hierarchy_external_candidates": tuple(item for item in available_scopes if not item["recursive"]) if recursive_scope_fields else (),
                 "selected_scopes": selected_scopes,
                 "governed_identity": governed_identity,
+                "governed_identity_problem": identity_problems.get(dataset.dataset_id),
                 "governed_identity_required": (
-                    model in DESTINATION_GOVERNED_IDENTITY_MODELS
+                    dataset.dataset_id in governed_by_dataset or dataset.dataset_id in identity_problems
                 ),
+                "hierarchical_identity": hierarchical_identity,
                 "governed_form_values": tuple(
                     _choice_value(dataset.dataset_id, key) for key in governed_keys
                 ),
@@ -501,18 +528,33 @@ def _matching_rows(
                     else "reuse_or_create"
                     if model in create_if_missing_models
                     else submitted.destination_handling
-                    if submitted is not None
+                    if submitted is not None and (not hierarchical_identity or submitted.destination_handling != "transfer")
                     else result_by_dataset[dataset.dataset_id].destination_handling
                     if dataset.dataset_id in result_by_dataset
                     else (
                         "reference_only"
                         if model in reuse_destination_models
+                        else "reuse_only"
+                        if hierarchical_identity
                         else "transfer"
                     )
                 ),
             }
         )
     return tuple(rows)
+
+
+def _unqualified_governed_identity_plan(workspace_state, schema) -> bool:
+    """Require a fresh mandatory identity check when its saved shape changed."""
+    plan = workspace_state.destination_match_plan
+    return bool(
+        plan is not None and any(
+            governed_transfer_identity_shape_problem(
+                model=item.model, odoo_version=schema.odoo_version,
+                key_fields=item.key_fields, scope_fields=item.scope_fields,
+            ) is not None for item in plan.model_matches
+        )
+    )
 
 
 def _render_matching(
@@ -530,7 +572,7 @@ def _render_matching(
     identity_alias_drafts=None,
     identity_alias_replace_confirmed=False,
 ):
-    unchecked = bool(submitted_choices) or identity_alias_drafts is not None
+    unchecked = bool(submitted_choices) or identity_alias_drafts is not None or _unqualified_governed_identity_plan(workspace_state, schema)
     current = not unchecked and workspace_state.destination_match_current(
         source_selection_hash=selection.content_hash,
         source_schema_hash=schema.content_hash,
@@ -558,6 +600,10 @@ def _render_matching(
         identity_aliases_by_dataset=aliases,
         identity_alias_drafts=identity_alias_drafts,
     )
+    identity_blocked = any(row["governed_identity_problem"] for row in rows)
+    if identity_blocked:
+        current = False
+        ready = False
     for row in rows:
         result = row["result"]
         if result is None or not (
@@ -596,7 +642,7 @@ def _render_matching(
             row["identity_issue_error"] = str(identity_error)
     create_field_rows: dict[str, list[dict[str, object]]] = {}
     create_field_evidence_error = None
-    plan = None if unchecked else workspace_state.destination_match_plan
+    plan = None if unchecked or identity_blocked else workspace_state.destination_match_plan
     if plan is not None and plan.create_field_evidence_id is not None:
         try:
             access = context.workspace_access.resolve(
@@ -817,6 +863,7 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
                 "match_key",
                 "match_key_extra",
                 "match_scope",
+                "match_scope_extra",
                 "destination_handling",
                 "replace_identity_aliases",
             } | _row_rule_fields(selection) | {
