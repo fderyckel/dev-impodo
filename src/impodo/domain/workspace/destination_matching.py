@@ -32,8 +32,9 @@ from impodo.domain.workspace.transfer_identity_aliases import (
 )
 
 DESTINATION_MATCH_CONTRACT_VERSION = 18
+DESTINATION_HIERARCHY_UPDATE_HANDLING = "update_existing_hierarchy"
 DESTINATION_HANDLINGS = frozenset(
-    {"transfer", "reuse_or_create", "reuse_only", "reference_only"}
+    {"transfer", "reuse_or_create", "reuse_only", "reference_only", DESTINATION_HIERARCHY_UPDATE_HANDLING}
 )
 DESTINATION_NO_WRITE_HANDLINGS = frozenset(
     {"reuse_only", "reference_only"}
@@ -644,6 +645,8 @@ class DestinationModelMatch:
             raise TypeError("Destination workflow requirement is invalid")
         if self.destination_handling not in DESTINATION_HANDLINGS:
             raise ValueError("Destination handling is invalid")
+        if self.destination_handling == DESTINATION_HIERARCHY_UPDATE_HANDLING and not self.hierarchical_identity:
+            raise ValueError("The existing hierarchy update policy requires a hierarchy identity")
         if self.hierarchical_identity and (
             self.destination_handling == "transfer"
             or self.row_inclusion.mode is not RowInclusionMode.ALL_ROWS
@@ -652,7 +655,7 @@ class DestinationModelMatch:
             or self.rule_excluded_source_row_numbers
             or self.rule_blocked_source_row_numbers
         ):
-            raise ValueError("Hierarchical matching requires all captured rows and unchanged destination records")
+            raise ValueError("Hierarchical matching requires all captured rows")
         if any(
             rows != tuple(sorted(set(rows))) or any(type(number) is not int or number < 1 for number in rows)
             for rows in (
@@ -718,6 +721,17 @@ class DestinationModelMatch:
             len(group) for group in write_field_groups
         ):
             raise ValueError("Destination field results overlap")
+        if self.hierarchy_update_only and (
+            self.destination_create_key_count
+            or self.minimum_create_fields
+            or self.minimum_create_relationship_fields
+            or self.unresolved_create_fields
+            or {*self.key_fields, *self.scope_fields}.intersection(
+                (*self.compatible_fields, *self.missing_fields, *self.incompatible_fields)
+            )
+            or not (self.compatible_fields or self.missing_fields or self.incompatible_fields)
+        ):
+            raise ValueError("Hierarchy updates require existing identities and non-identity scalar fields")
         if not set(self.minimum_create_fields).issubset(
             set(self.compatible_fields)
             | set(self.missing_fields)
@@ -757,6 +771,12 @@ class DestinationModelMatch:
         """Total frozen rows before explicit identity exclusions."""
 
         return self.source_row_count + len(self.omitted_source_row_numbers)
+
+    @property
+    def hierarchy_update_only(self) -> bool:
+        """An explicitly selected existing-only scalar update of a hierarchy."""
+
+        return self.hierarchical_identity and self.destination_handling == DESTINATION_HIERARCHY_UPDATE_HANDLING
 
     @property
     def omitted_source_row_numbers(self) -> tuple[int, ...]:

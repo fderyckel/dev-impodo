@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 
+from impodo.application.data_version.company_acceptance_receipt import (
+    MULTI_COMPANY_ACCEPTED_SOURCE_MESSAGE,
+)
 from impodo.application.data_version.inspection import SourceFileCatalog
 from impodo.application.data_version.source_packages import (
     DataVersionSourcePackage,
@@ -208,5 +211,7 @@ class ProjectedPreparationSourceRepository(SourceRepository):
             raise WorkspaceStateError(
                 "The projected DataVersion source package is no longer current"
             )
+        if package.odoo_company_scope is not None:
+            raise WorkspaceStateError(MULTI_COMPANY_ACCEPTED_SOURCE_MESSAGE)
         self._package_cache = package
         return package

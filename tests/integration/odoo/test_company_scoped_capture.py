@@ -97,6 +97,7 @@ class FictionalAccountsOdoo:
         )
         self.calls = []
         self.value_reads = {}
+        self.constraint_rows = []
         self.failure = ""
         self.on_value = None
         self.companies = (3, 7, 9)
@@ -124,6 +125,8 @@ class FictionalAccountsOdoo:
     def read_transport(self, url, _headers, body, _timeout, _method):
         payload = json.loads(body) if body else {}
         self.calls.append((url, payload))
+        if self.failure == "constraint_access" and url.endswith("/ir.model.constraint/search_read"):
+            return 403, {"message": "Fictional constraint access denied"}
         return 200, self._dispatch(url, payload)
 
     def raw_transport(self, url, headers, body, timeout, method, max_bytes):
@@ -182,6 +185,14 @@ class FictionalAccountsOdoo:
             return [row for row in rows if row["id"] in requested]
         if url.endswith("/has_access"):
             return True
+        if url.endswith("/ir.model/search_read"):
+            if payload["domain"] != [["model", "in", [self.model]]]:
+                raise AssertionError("Metadata must restrict constraints to the selected model")
+            return [{"id": 31, "model": self.model}]
+        if url.endswith("/ir.model.constraint/search_read"):
+            if payload["domain"] != [["model", "in", [31]], ["type", "=", "u"]]:
+                raise AssertionError("Metadata must restrict constraints to the selected model")
+            return self.constraint_rows
         if url.endswith(f"/{self.model}/fields_get"):
             return self._metadata()
         if url.endswith(f"/{self.model}/search_count") or url.endswith(
@@ -420,6 +431,8 @@ class CompanyScopedCaptureTests(unittest.TestCase):
         mode="REMOTE",
         ids=(3, 7, 9),
         fake_factory=FictionalAccountsOdoo,
+        before_scope_save=None,
+        secret_store=None,
     ):
         root = Path(self.enterContext(TemporaryDirectory()))
         database = MigrationFoundationDatabase(root)
@@ -502,8 +515,10 @@ class CompanyScopedCaptureTests(unittest.TestCase):
             expected_generation_hash=generation.generation_hash,
         )
         self.test_evidence_root = root
-        self.test_artifacts = LocalArtifactStore(root)
-        project_evidence = ProtectedProjectEvidenceStore(root, MemorySecretStore())
+        self.test_artifacts = LocalArtifactStore(root / "artifacts")
+        self.test_secret_store = secret_store if secret_store is not None else MemorySecretStore()
+        project_evidence = ProtectedProjectEvidenceStore(root, self.test_secret_store)
+        self.test_project_evidence = project_evidence
         self.test_observations = ProtectedOdooCompanyCaptureStore(project_evidence)
         scope_service = DataVersionOdooCompanyScopeService(
             packages,
@@ -514,6 +529,8 @@ class CompanyScopedCaptureTests(unittest.TestCase):
             ),
             local_operation=run_local_operation_sync,
         )
+        if before_scope_save is not None:
+            before_scope_save(repository, workspace)
         draft = scope_service.save(
             binding, choice, actor=LOCAL_ACTOR, expected_package_revision=1
         )
@@ -563,7 +580,7 @@ class CompanyScopedCaptureTests(unittest.TestCase):
                 self.assertEqual(tuple(column.source_name for column in dataset.columns), ("account_type", "active", "name"))
                 self.assertEqual(shared["v_000002"].to_list(), ["True", "True", "False", "True"])
                 self.assertEqual(fake.value_reads, {(3, 7, 9): 3, (3,): 3, (7,): 3, (9,): 3})
-                with self.assertRaisesRegex(MigrationFoundationError, "group-aware"):
+                with self.assertRaisesRegex(MigrationFoundationError, "multi-company transfer workflow"):
                     dataset.to_mapping_dataset()
                 with self.assertRaisesRegex(MigrationFoundationError, "multi-company"):
                     reopened.require_acceptance_ready()
@@ -663,7 +680,8 @@ class CompanyScopedCaptureTests(unittest.TestCase):
         self.assertEqual(repository.get_source_package(draft.data_version_id), winner)
         dataset, = winner.datasets
         manifest = OdooCompanyCaptureManifest.from_dict(dataset.manifest[COMPANY_CAPTURE_MANIFEST_KEY])
-        self.assertEqual(self.test_observations.inventory_bytes(draft.project_id), sum(page.size_bytes for page in manifest.pages))
+        self.assertEqual(self.test_observations.inventory_bytes(draft.project_id), manifest.protected_size_bytes)
+        self.assertEqual(self.test_observations.read_schema(manifest).model, manifest.model)
         self.assertEqual(self.test_artifacts.source_snapshot_inventory_bytes(draft.data_version_id), self.test_artifacts.source_snapshot_size(draft.data_version_id, dataset.snapshot_storage_key))
         self.assertEqual(len(tuple(self.test_observations.read(manifest))), 11)
         new_plan = captures.prepare(binding, gateway, selection=ACCOUNT_SELECTION, actor=LOCAL_ACTOR, expected_package_revision=winner.revision)

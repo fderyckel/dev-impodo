@@ -8,6 +8,7 @@ from dataclasses import replace
 from impodo.domain.mapping.contracts import MAX_VALUE_MAPPINGS, ValueMapping
 from impodo.domain.serialization import canonical_json
 from impodo.domain.workspace.transfer_identity_aliases import (
+    identity_alias_token,
     normalize_transfer_identity_aliases,
     resolve_transfer_identity_aliases,
     transfer_identity_aliases_from_dict,
@@ -99,13 +100,40 @@ class TransferIdentityAliasTests(unittest.TestCase):
                     handling=handling,
                 )
 
-    def test_aliases_reject_composite_matching_fields(self):
-        with self.assertRaisesRegex(ValueError, "one scalar key"):
+    def test_aliases_reject_incomplete_composite_matching_fields(self):
+        with self.assertRaisesRegex(ValueError, "every component"):
             self.resolve(
                 (("North", "GB"),),
                 aliases=(ValueMapping("North", "A"),),
                 fields=("name", "code"),
             )
+
+    def test_composite_aliases_resolve_full_ordered_text_keys(self):
+        for fields, rows, destination in (
+            (("name", "region"), (("North", "GB"), ("North", "FR")), ("North", "UK")),
+            (("name", "region", "kind"), (("North", "GB", "A"), ("North", "GB", "B")), ("Other", "GB", "A")),
+        ):
+            with self.subTest(fields=fields):
+                aliases = (ValueMapping(identity_alias_token(rows[0]), identity_alias_token(destination)),)
+                result = self.resolve(rows, aliases=aliases, fields=fields)
+                self.assertEqual(result.source_identities, rows)
+                self.assertEqual(result.destination_identities, (destination, rows[1]))
+                self.assertEqual(result.binding.key_fields, fields)
+                self.assertEqual(result.binding.alias_count, 1)
+                self.assertNotIn("North", canonical_json(result.binding.to_dict()))
+
+    def test_composite_aliases_reject_collisions_wrong_order_and_noncanonical_components(self):
+        rows = (("North", "GB"), ("North", "FR"))
+        fields = ("name", "region")
+        for source, target in (
+            (identity_alias_token(rows[0]), identity_alias_token(rows[1])),
+            (identity_alias_token(("GB", "North")), identity_alias_token(("New", "GB"))),
+            ('["North", "GB"]', identity_alias_token(("New", "GB"))),
+            ('["North",""]', identity_alias_token(("New", "GB"))),
+            ('["North",5]', identity_alias_token(("New", "GB"))),
+        ):
+            with self.subTest(source=source, target=target), self.assertRaises(ValueError):
+                self.resolve(rows, aliases=(ValueMapping(source, target),), fields=fields)
 
     def test_alias_sources_must_be_unique_and_inside_included_scope(self):
         cases = (

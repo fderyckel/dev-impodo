@@ -69,6 +69,8 @@ class DataVersionOwnedSourceRepository(SourceRepository):
             raise MigrationFoundationError(
                 "The source review belongs to another workspace DataVersion"
             )
+        if package.state is SourcePackageState.FROZEN:
+            package.require_single_context_source()
         selection = super().get_source_selection(workspace_id)
         if (
             selection is not None
@@ -332,6 +334,8 @@ class DataVersionOwnedSourceRepository(SourceRepository):
             raise MigrationFoundationError(
                 "The workspace DataVersion source package is missing"
             )
+        if package.state is SourcePackageState.FROZEN:
+            package.require_single_context_source()
         return package
 
     def _draft_package(self, workspace_id: str) -> DataVersionSourcePackage:

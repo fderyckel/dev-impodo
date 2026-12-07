@@ -38,6 +38,7 @@ from impodo.domain.odoo_saved_data import (
     SavedOdooRestoreBinding,
     SavedOdooRestoreProfile,
 )
+from impodo.domain.odoo_saved_data_retention import SavedOdooVersionRetiredError
 from impodo.domain.project.foundation import (
     MigrationConflictError,
     MigrationFoundationError,
@@ -50,6 +51,10 @@ from impodo.domain.shared.access import LOCAL_ACTOR, CapabilityAuthorizationPoli
 from tests.support.database_probe import count_duckdb_statements
 
 SAVED_TABLES = (
+    "company_transfer_group_revision",
+    "company_transfer_group",
+    "company_transfer_group_identity",
+    "saved_odoo_version_retirement",
     "saved_odoo_source_binding",
     "odoo_workspace_database_binding",
     "odoo_database_generation_current",
@@ -133,8 +138,8 @@ class SavedOdooDataRegistryTests(unittest.TestCase):
         # persistence fixture establishes only the frozen registry prerequisite.
         with self.database.connect(self.database.registry_path) as connection:
             connection.execute(
-                "UPDATE data_version SET state = 'FROZEN', frozen_at = ? WHERE data_version_id = ?",
-                [datetime.now(UTC).isoformat(), self.data_version.data_version_id],
+                "UPDATE data_version SET state = 'FROZEN', frozen_at = ?, source_package_hash = ? WHERE data_version_id = ?",
+                [datetime.now(UTC).isoformat(), content_hash("fixture-package"), self.data_version.data_version_id],
             )
 
     def _version(
@@ -616,6 +621,184 @@ class SavedOdooDataRegistryTests(unittest.TestCase):
             )
 
 
+    def _isolated_retirement_capture(self, definition, number, *, close=True):
+        project = definition.project_id
+        data = self.data_versions.create(
+            project, actor=LOCAL_ACTOR,
+            expected_workspace_revision=self._project_revision(),
+            purpose="AUTHORING", label=f"Isolated capture {number}",
+        )
+        run = self.runs.create(
+            project, actor=LOCAL_ACTOR,
+            expected_workspace_revision=self._project_revision(),
+            data_version_id=data.data_version_id, purpose="AUTHORING",
+            label="Capture",
+        )
+        workspace = self.workspaces.create(
+            project, actor=LOCAL_ACTOR,
+            expected_workspace_revision=self._project_revision(),
+            data_version_id=data.data_version_id, migration_run_id=run.migration_run_id,
+            display_name="Isolated capture",
+        )
+        with self.database.connect(self.database.registry_path) as connection:
+            connection.execute(
+                """UPDATE data_version SET state = 'FROZEN', frozen_at = ?, source_package_hash = ?
+                   WHERE data_version_id = ?""",
+                [datetime.now(UTC).isoformat(), content_hash("fixture"), data.data_version_id],
+            )
+        if close:
+            self.workspaces.close(
+                workspace.workspace_id, actor=LOCAL_ACTOR,
+                expected_revision=workspace.optimistic_revision,
+            )
+        version = replace(
+            self._version(number), saved_data_id=definition.saved_data_id,
+            workspace_id=workspace.workspace_id, data_version_id=data.data_version_id,
+        )
+        return self.repository.append_version(
+            version, expected_revision=definition.revision, source_binding_hash=None,
+        )
+
+    def test_retirement_is_durable_fenced_and_keeps_numbers_and_payload(self):
+        for major in (19, 20):
+            with self.subTest(major=major):
+                definition = self.repository.create_definition(
+                    replace(self.definition, saved_data_id=str(uuid4()), odoo_major=major),
+                    source_binding_hash=None,
+                )
+                definition, older = self._isolated_retirement_capture(definition, 1)
+                definition, latest = self._isolated_retirement_capture(definition, 2)
+                identity = (definition.project_id, definition.saved_data_id)
+                request = {
+                    "expected_revision": definition.revision,
+                    "expected_version_hash": older.content_hash,
+                    "operation_id": str(uuid4()), "actor": LOCAL_ACTOR.identity,
+                }
+                with self.assertRaisesRegex(MigrationConflictError, "latest saved version"):
+                    self.repository.retire_version(
+                        *identity, 2, **{**request, "expected_version_hash": latest.content_hash}
+                    )
+                with self.assertRaisesRegex(MigrationConflictError, "Saved version changed"):
+                    self.repository.retire_version(
+                        *identity, 1, **{**request, "expected_version_hash": latest.content_hash}
+                    )
+                with collect_duckdb_request_timings() as timings, count_duckdb_statements() as statements:
+                    retirement = self.repository.retire_version(*identity, 1, **request)
+                self.assertEqual((timings.connection_count, timings.schema_check_count), (1, 1))
+                self.assertLessEqual(len(statements), 14)
+                self.assertEqual(timings.lock_retry_count, 0)
+                reopened = DuckDbSavedOdooDataRepository(MigrationFoundationDatabase(self.database.root))
+                self.assertEqual(reopened.retire_version(*identity, 1, **request), retirement)
+                self.assertEqual(reopened.list_versions(*identity), (latest,))
+                self.assertTrue(reopened.retained_data_version(older.data_version_id))
+                self.assertTrue(self.database.data_version_store_path(
+                    definition.project_id, older.data_version_id
+                ).is_file())
+                with self.assertRaises(SavedOdooVersionRetiredError):
+                    reopened.get_version(*identity, 1)
+                with self.assertRaises(SavedOdooVersionRetiredError):
+                    reopened.get_version_for_operation(*identity, older.operation_id)
+                with self.assertRaises(SavedOdooVersionRetiredError):
+                    reopened.append_version(
+                        older, expected_revision=definition.revision, source_binding_hash=None
+                    )
+                with self.assertRaises(SavedOdooVersionRetiredError):
+                    self.runs.create(
+                        identity[0], actor=LOCAL_ACTOR,
+                        expected_workspace_revision=self._project_revision(),
+                        data_version_id=older.data_version_id, purpose="AUTHORING", label="Denied",
+                    )
+                with self.assertRaises(SavedOdooVersionRetiredError):
+                    self.data_versions.create(
+                        identity[0], actor=LOCAL_ACTOR,
+                        expected_workspace_revision=self._project_revision(),
+                        parent_data_version_id=older.data_version_id, purpose="AUTHORING",
+                        label="Denied child",
+                    )
+                retained = reopened.get_definition(*identity)
+                self.assertEqual(retained.latest_version, 2)
+                self.assertEqual(retained.revision, definition.revision + 1)
+                newest, version = self._isolated_retirement_capture(retained, 3)
+                self.assertEqual(newest.latest_version, 3)
+                self.assertEqual(reopened.list_versions(*identity), (version, latest))
+
+    def test_retirement_rechecks_active_references_before_creating_receipt(self):
+        definition = self.repository.create_definition(self.definition, source_binding_hash=None)
+        definition, older = self._isolated_retirement_capture(definition, 1, close=False)
+        definition, _ = self._isolated_retirement_capture(definition, 2)
+        request = {
+            "expected_revision": definition.revision, "expected_version_hash": older.content_hash,
+            "operation_id": str(uuid4()), "actor": LOCAL_ACTOR.identity,
+        }
+        with self.assertRaisesRegex(MigrationConflictError, "still has"):
+            self.repository.retire_version(
+                definition.project_id, definition.saved_data_id, 1, **request
+            )
+        self.assertEqual(self.repository.get_version(
+            definition.project_id, definition.saved_data_id, 1
+        ), older)
+        self.workspaces.close(
+            older.workspace_id, actor=LOCAL_ACTOR,
+            expected_revision=self.workspaces.get(older.workspace_id, actor=LOCAL_ACTOR).optimistic_revision,
+        )
+        self.runs.create(
+            definition.project_id, actor=LOCAL_ACTOR,
+            expected_workspace_revision=self._project_revision(),
+            data_version_id=older.data_version_id, purpose="AUTHORING", label="Referenced",
+        )
+        with self.assertRaisesRegex(MigrationConflictError, "still has"):
+            self.repository.retire_version(
+                definition.project_id, definition.saved_data_id, 1, **request
+            )
+        self.assertEqual(self.repository.get_definition(definition.project_id, definition.saved_data_id), definition)
+
+
+    def test_interrupted_run_admission_cannot_create_after_retirement(self):
+        definition = self.repository.create_definition(self.definition, source_binding_hash=None)
+        definition, older = self._isolated_retirement_capture(definition, 1)
+        definition, _ = self._isolated_retirement_capture(definition, 2)
+        identity = (definition.project_id, definition.saved_data_id)
+        operation_id = str(uuid4())
+
+        def retire_after_reservation(stage):
+            if stage == "INTENT_RESERVED":
+                self.repository.retire_version(
+                    *identity, 1, expected_revision=definition.revision,
+                    expected_version_hash=older.content_hash, operation_id=str(uuid4()),
+                    actor=LOCAL_ACTOR.identity,
+                )
+
+        with self.assertRaises(MigrationConflictError):
+            self.runs.create(
+                identity[0], actor=LOCAL_ACTOR,
+                expected_workspace_revision=self._project_revision(),
+                data_version_id=older.data_version_id, purpose="AUTHORING",
+                label="Interrupted admission", operation_id=operation_id,
+                fault=retire_after_reservation,
+            )
+        with self.assertRaises(SavedOdooVersionRetiredError):
+            self.foundation.resume_migration_run_creation(operation_id, actor=LOCAL_ACTOR)
+        self.assertEqual(
+            sum(run.data_version_id == older.data_version_id for run in self.runs.list(identity[0], actor=LOCAL_ACTOR)),
+            1,
+        )
+
+    def test_v5_retained_versions_survive_upgrade_to_retirement_schema(self):
+        definition = self.repository.create_definition(self.definition, source_binding_hash=None)
+        definition, version = self._isolated_retirement_capture(definition, 1)
+        with self.database.connect(self.database.registry_path) as connection:
+            connection.execute("DROP TABLE company_transfer_group_revision")
+            connection.execute("DROP TABLE company_transfer_group")
+            connection.execute("DROP TABLE company_transfer_group_identity")
+            connection.execute("DROP TABLE saved_odoo_version_retirement")
+            connection.execute("UPDATE schema_version SET version = 5")
+        reopened = DuckDbSavedOdooDataRepository(MigrationFoundationDatabase(self.database.root))
+        identity = (definition.project_id, definition.saved_data_id)
+        self.assertEqual(reopened.get_definition(*identity), definition)
+        self.assertEqual(reopened.get_version(*identity, 1), version)
+        self.assertTrue(reopened.retained_data_version(version.data_version_id))
+
+
 
 class SavedOdooRegistryUpgradeTests(unittest.TestCase):
     def test_recognized_registry_v1_upgrades_without_changing_existing_data(
@@ -640,6 +823,8 @@ class SavedOdooRegistryUpgradeTests(unittest.TestCase):
                     (2, 3, "saved-odoo-restore-profile-v3"),
                     (3, 4, "saved-odoo-capture-recovery-v4"),
                     (4, 5, "odoo-database-generation-authority-v5"),
+                    (5, 6, "saved-odoo-version-retirement-v6"),
+                    (6, 7, "company-transfer-group-draft-v7"),
                 ],
             )
             self.assertEqual(

@@ -245,7 +245,7 @@ class ScopedTransferFixture:
             requested,
         )
 
-    def match(self, relationship_scope=None):
+    def match(self, relationship_scope=None, **kwargs):
         self.captured.clear()
         self.match_plan = DestinationMatchingService(self).check(
             self.workspace,
@@ -260,6 +260,7 @@ class ScopedTransferFixture:
             source_origins=self.origins,
             relationship_scope=relationship_scope,
             record_snapshot_sink=self.captured.append,
+            **kwargs,
         )
         self.records = self.captured[0]
         return self.match_plan

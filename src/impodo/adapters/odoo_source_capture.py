@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import json
-import math
 import time
 from collections.abc import Callable, Iterator, Mapping
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -37,6 +36,7 @@ from ..domain.odoo_capture import (
 )
 from ..domain.odoo_provenance import OdooOriginBatch, OdooRelationshipOriginColumn
 from ..domain.odoo_source_capture import (
+    MAX_ODOO_CAPTURE_ID,
     CancellationProbe,
     CaptureScalar,
     OdooCaptureAccounting,
@@ -51,8 +51,11 @@ from ..domain.odoo_source_capture import (
     OdooSourceCaptureRequest,
     OdooSourceCaptureResponseLimitError,
     OdooSourceCaptureRowLimitExceeded,
+    decode_odoo_capture_relationship,
+    decode_odoo_capture_value,
     normalize_odoo_datetime,
     require_not_cancelled,
+    require_odoo_capture_id,
 )
 from ..domain.serialization import canonical_json
 
@@ -61,7 +64,6 @@ RawCaptureTransport = Callable[
     tuple[int, bytes],
 ]
 
-_MAX_ODOO_ID = 2**63 - 1
 _TRANSIENT_STATUSES = frozenset({429, 502, 503, 504})
 _CONSISTENCY_LIMITATION = (
     "High-water keyset interval: each JSON-2 page is coherent, but deletes, "
@@ -179,7 +181,7 @@ class Json2OdooSourceCapture:
                 raise OdooSourceCaptureConsistencyError(
                     "Odoo high-water response projection is invalid"
                 )
-            high_water_id = _require_id(rows[0]["id"])
+            high_water_id = require_odoo_capture_id(rows[0]["id"])
         matching_rows = 0
         count_response_bytes = 0
         if high_water_id:
@@ -257,7 +259,7 @@ class Json2OdooSourceCapture:
                 raise OdooSourceCaptureConsistencyError(
                     "Odoo relationship scan high-water response is invalid"
                 )
-            high_water_id = _require_id(rows[0]["id"])
+            high_water_id = require_odoo_capture_id(rows[0]["id"])
             count, count_bytes = self._search_count(
                 request, context,
                 domain=[*base_domain, ["id", "<=", high_water_id]],
@@ -343,7 +345,7 @@ class Json2OdooSourceCapture:
                     raise OdooSourceCaptureConsistencyError(
                         "Odoo relationship scan response is incomplete"
                     )
-                identifier = _require_id(row["id"])
+                identifier = require_odoo_capture_id(row["id"])
                 if not previous < identifier <= high_water_id:
                     raise OdooSourceCaptureConsistencyError(
                         "Odoo relationship scan identifiers are reordered"
@@ -357,7 +359,7 @@ class Json2OdooSourceCapture:
                 write_date, _ = _decode_write_date(row["write_date"])
                 dates.append(write_date)
                 for relation in projections:
-                    values[relation.name].append(_decode_relationship(
+                    values[relation.name].append(decode_odoo_capture_relationship(
                         relation.kind,
                         row[relation.name],
                         maximum_members=policy.max_relationship_members_per_row,
@@ -413,7 +415,7 @@ class Json2OdooSourceCapture:
             rows,
             first_row_ordinal=1,
             lower_exclusive=0,
-            upper_inclusive=_MAX_ODOO_ID,
+            upper_inclusive=MAX_ODOO_CAPTURE_ID,
             response_bytes=response_bytes,
         )
         require_not_cancelled(cancellation)
@@ -850,7 +852,7 @@ def _decode_page(
             raise OdooSourceCaptureConsistencyError(
                 "Odoo capture response projection is incomplete or unexpected"
             )
-        identifier = _require_id(row["id"])
+        identifier = require_odoo_capture_id(row["id"])
         if not previous < identifier <= upper_inclusive:
             raise OdooSourceCaptureConsistencyError(
                 "Odoo capture identifiers are reordered or outside the page bounds"
@@ -861,7 +863,7 @@ def _decode_page(
         write_dates.append(write_date)
         row_bytes = 8 + write_size
         for projection in request.projection:
-            value, value_bytes = _decode_value(
+            value, value_bytes = decode_odoo_capture_value(
                 projection.field_type,
                 row[projection.name],
                 maximum_bytes=request.max_value_bytes,
@@ -869,7 +871,7 @@ def _decode_page(
             value_columns[projection.name].append(value)
             row_bytes += value_bytes
         for projection in request.relationship_projection:
-            members = _decode_relationship(
+            members = decode_odoo_capture_relationship(
                 projection.kind,
                 row[projection.name],
                 maximum_members=(
@@ -925,110 +927,6 @@ def _decode_page(
     )
 
 
-def _decode_relationship(
-    kind: str,
-    raw: Any,
-    *,
-    maximum_members: int,
-) -> tuple[int, ...]:
-    """Decode Odoo relation values into protected, sorted identifiers."""
-
-    if raw is False or raw is None:
-        return ()
-    if kind == "many2one":
-        candidate = raw[0] if isinstance(raw, (list, tuple)) and raw else raw
-        return (_require_id(candidate),)
-    if kind not in {"many2many", "one2many"} or not isinstance(raw, (list, tuple)):
-        raise OdooSourceCaptureConsistencyError(
-            "Odoo returned an invalid relationship value"
-        )
-    if len(raw) > maximum_members:
-        raise OdooSourceCaptureLimitError(
-            "Odoo relationship exceeds the bounded capture size"
-        )
-    try:
-        members = tuple(sorted({_require_id(value) for value in raw}))
-    except TypeError as error:
-        raise OdooSourceCaptureConsistencyError(
-            "Odoo returned an invalid relationship value"
-        ) from error
-    if len(members) != len(raw):
-        raise OdooSourceCaptureConsistencyError(
-            "Odoo returned duplicate relationship identifiers"
-        )
-    return members
-
-
-def _decode_value(
-    field_type: str,
-    raw: Any,
-    *,
-    maximum_bytes: int,
-) -> tuple[CaptureScalar, int]:
-    if field_type == "boolean":
-        if not isinstance(raw, bool):
-            raise OdooSourceCaptureConsistencyError(
-                "Odoo returned an invalid boolean value"
-            )
-        return raw, 1
-    if raw is False or raw is None:
-        return None, 1
-    if field_type == "integer":
-        if isinstance(raw, bool) or not isinstance(raw, int):
-            raise OdooSourceCaptureConsistencyError(
-                "Odoo returned an invalid integer value"
-            )
-        return raw, 8
-    if field_type == "float":
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-            raise OdooSourceCaptureConsistencyError(
-                "Odoo returned an invalid float value"
-            )
-        try:
-            value = float(raw)
-        except OverflowError as error:
-            raise OdooSourceCaptureConsistencyError(
-                "Odoo returned an invalid float value"
-            ) from error
-        if not math.isfinite(value):
-            raise OdooSourceCaptureConsistencyError(
-                "Odoo returned an invalid float value"
-            )
-        return value, 8
-    if field_type in {"char", "text", "selection"}:
-        if not isinstance(raw, str):
-            raise OdooSourceCaptureConsistencyError(
-                "Odoo returned an invalid text value"
-            )
-        size = len(raw.encode("utf-8"))
-        if size > maximum_bytes:
-            raise OdooSourceCaptureLimitError(
-                "Odoo capture value exceeds the fixed byte limit"
-            )
-        return raw, max(1, size)
-    if field_type == "date":
-        if not isinstance(raw, str):
-            raise OdooSourceCaptureConsistencyError(
-                "Odoo returned an invalid date value"
-            )
-        try:
-            value = date.fromisoformat(raw)
-        except ValueError as error:
-            raise OdooSourceCaptureConsistencyError(
-                "Odoo returned an invalid date value"
-            ) from error
-        if value.isoformat() != raw:
-            raise OdooSourceCaptureConsistencyError(
-                "Odoo returned an invalid date value"
-            )
-        return value, 4
-    if field_type == "datetime":
-        return normalize_odoo_datetime(raw), 8
-    raise OdooSourceCaptureConsistencyError(
-        "Odoo returned an unsupported capture value"
-    )
-
-
 def _decode_write_date(raw: Any) -> tuple[datetime | None, int]:
     if raw is False or raw is None:
         return None, 1
@@ -1049,14 +947,6 @@ def _require_rows(raw: object, *, maximum: int) -> list[Mapping[str, Any]]:
             "Odoo capture response row shape is invalid"
         )
     return list(raw)
-
-
-def _require_id(raw: Any) -> int:
-    if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= _MAX_ODOO_ID:
-        raise OdooSourceCaptureConsistencyError(
-            "Odoo capture returned an invalid identifier"
-        )
-    return raw
 
 
 def _base_domain(request: OdooSourceCaptureRequest) -> list[list[object]]:

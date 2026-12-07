@@ -26,7 +26,10 @@ from impodo.domain.odoo_saved_data import (
 from impodo.domain.odoo_saved_data_retention import (
     MAX_RETENTION_RUN_DETAILS,
     SavedOdooRetentionReferences,
+    SavedOdooRetirementBlocker,
     SavedOdooRunReference,
+    SavedOdooVersionRetiredError,
+    SavedOdooVersionRetirement,
 )
 from impodo.domain.project.foundation import (
     MigrationConflictError,
@@ -37,11 +40,20 @@ from impodo.domain.project.foundation import (
     require_hash,
     require_revision,
     require_uuid,
+    utc_now,
 )
 from impodo.domain.run.models import MigrationRunState
 from impodo.domain.serialization import canonical_json
+from impodo.domain.shared.access import ActorIdentity
 
 from .migration_foundation_database import MigrationFoundationDatabase
+from .saved_odoo_version_retirement import (
+    insert_saved_version_retirement,
+    lock_saved_data_version_admission,
+    read_retirement_references,
+    require_retirement_references_clear,
+    retirement_for_operation,
+)
 from .schema.migration_registry import ensure_migration_registry_schema
 
 _DEFINITION_COLUMNS = (
@@ -51,6 +63,12 @@ _DEFINITION_COLUMNS = (
 _VERSION_COLUMNS = (
     "version_json, content_hash, project_id, saved_data_id, version_number, "
     "configuration_revision, workspace_id, data_version_id, operation_id"
+)
+
+_VERSION_RETIRED = (
+    "EXISTS(SELECT 1 FROM saved_odoo_version_retirement t "
+    "WHERE t.saved_data_id = saved_odoo_data_version.saved_data_id "
+    "AND t.version_number = saved_odoo_data_version.version_number)"
 )
 
 
@@ -129,7 +147,7 @@ class DuckDbSavedOdooDataRepository:
                     )
                 return current
             self._workspace(
-                connection, definition.project_id, definition.source_workspace_id
+                connection, definition.project_id, definition.source_workspace_id, admit=True
             )
             connection.execute(
                 "INSERT INTO saved_odoo_data_identity VALUES (?, ?)",
@@ -295,7 +313,7 @@ class DuckDbSavedOdooDataRepository:
             ):
                 raise MigrationConflictError("Saved configuration pointers changed")
             self._workspace(
-                connection, definition.project_id, definition.source_workspace_id
+                connection, definition.project_id, definition.source_workspace_id, admit=True
             )
             if (
                 current.label == definition.label
@@ -354,7 +372,7 @@ class DuckDbSavedOdooDataRepository:
                     "Review the replacement source in a fresh workspace before rebinding"
                 )
             self._workspace(
-                connection, definition.project_id, definition.source_workspace_id
+                connection, definition.project_id, definition.source_workspace_id, admit=True
             )
             updated = replace(
                 definition,
@@ -464,7 +482,7 @@ class DuckDbSavedOdooDataRepository:
             self._get_definition(connection, project_id, saved_data_id)
             rows = connection.execute(
                 f"""SELECT {_VERSION_COLUMNS} FROM saved_odoo_data_version
-                    WHERE project_id = ? AND saved_data_id = ?
+                    WHERE project_id = ? AND saved_data_id = ? AND NOT {_VERSION_RETIRED}
                     ORDER BY version_number DESC LIMIT ? OFFSET ?""",
                 [project_id, saved_data_id, limit, offset],
             ).fetchall()
@@ -510,23 +528,17 @@ class DuckDbSavedOdooDataRepository:
                     connection, version.project_id, version.workspace_id,
                     data_version_id=version.data_version_id, frozen=True,
                 )
-                counts = connection.execute(
-                    """WITH scope(project_id, saved_data_id, data_version_id) AS
-                         (VALUES (?, ?, ?))
-                       SELECT
-                         (SELECT COUNT(*) FROM saved_odoo_data_version v WHERE v.project_id = s.project_id AND v.saved_data_id = s.saved_data_id),
-                         (SELECT COUNT(*) FROM saved_odoo_data_version v WHERE v.project_id = s.project_id AND v.data_version_id = s.data_version_id),
-                         (SELECT COUNT(*) FROM saved_odoo_capture_operation o WHERE o.project_id = s.project_id AND o.data_version_id = s.data_version_id),
-                         (SELECT COUNT(*) FROM saved_odoo_restore_binding b WHERE b.project_id = s.project_id AND b.data_version_id = s.data_version_id),
-                         (SELECT COUNT(*) FROM data_version d WHERE d.project_id = s.project_id AND d.parent_data_version_id = s.data_version_id),
-                         (SELECT COUNT(*) FROM saved_odoo_restore_profile p JOIN migration_workspace w ON w.workspace_id = p.credential_workspace_id WHERE p.project_id = s.project_id AND w.project_id = s.project_id AND w.data_version_id = s.data_version_id),
-                         (SELECT COUNT(*) FROM migration_run r WHERE r.project_id = s.project_id AND r.data_version_id = s.data_version_id),
-                         (SELECT COUNT(*) FROM migration_workspace w WHERE w.project_id = s.project_id AND w.data_version_id = s.data_version_id)
-                         FROM scope s""",
-                    [version.project_id, version.saved_data_id, version.data_version_id],
-                ).fetchone()
-                if counts is None:
-                    raise self._corruption()
+                counts, blockers = read_retirement_references(connection, version)
+                if definition.latest_version is None or version.version_number >= definition.latest_version:
+                    blockers = (SavedOdooRetirementBlocker.LATEST, *blockers)
+                else:
+                    try:
+                        self._get_version(
+                            connection, version.project_id, version.saved_data_id,
+                            definition.latest_version,
+                        )
+                    except MigrationFoundationError:
+                        blockers = (SavedOdooRetirementBlocker.LATEST_UNAVAILABLE, *blockers)
                 rows = connection.execute(
                     """SELECT r.run_number, r.state,
                               EXISTS(SELECT 1 FROM migration_workspace w
@@ -555,7 +567,73 @@ class DuckDbSavedOdooDataRepository:
                 SavedOdooRunReference(int(row[0]), MigrationRunState(str(row[1])), bool(row[2]))
                 for row in rows
             ),
+            definition_revision=definition.revision,
+            retirement_blockers=blockers,
         )
+
+    def retire_version(
+        self, project_id: str, saved_data_id: str, version_number: int, *,
+        expected_revision: int, expected_version_hash: str, operation_id: str,
+        actor: ActorIdentity,
+    ) -> SavedOdooVersionRetirement:
+        """Retire an isolated older version without releasing its evidence."""
+        self._identifiers(project_id, saved_data_id)
+        require_revision(version_number, "version_number")
+        require_revision(expected_revision, "expected_revision")
+        require_hash(expected_version_hash, "expected_version_hash")
+        require_uuid(operation_id, "operation_id")
+        with self._connect(write=True) as connection:
+            definition = self._get_definition(connection, project_id, saved_data_id)
+            replay = retirement_for_operation(connection, operation_id)
+            if replay is not None:
+                if (
+                    (replay.project_id, replay.saved_data_id, replay.version_number,
+                     replay.expected_revision, replay.version_hash, replay.actor.issuer,
+                     replay.actor.subject_id)
+                    != (project_id, saved_data_id, version_number, expected_revision,
+                        expected_version_hash, actor.issuer, actor.subject_id)
+                ):
+                    raise MigrationOperationReplayError(
+                        "Retirement operation was reused for different saved data"
+                    )
+                return replay
+            if definition.revision != expected_revision:
+                raise MigrationConflictError("Saved configuration changed; reload before retiring")
+            version = self._get_version(connection, project_id, saved_data_id, version_number)
+            if version.content_hash != expected_version_hash:
+                raise MigrationConflictError("Saved version changed; reload before retiring")
+            if definition.latest_version is None or version_number >= definition.latest_version:
+                raise MigrationConflictError("The latest saved version must remain available")
+            self._get_version(connection, project_id, saved_data_id, definition.latest_version)
+            self._workspace(
+                connection, project_id, version.workspace_id,
+                data_version_id=version.data_version_id, frozen=True, admit=True,
+            )
+            require_retirement_references_clear(connection, version)
+            now = utc_now()
+            receipt = SavedOdooVersionRetirement(
+                project_id, saved_data_id, version_number, version.data_version_id,
+                version.content_hash, operation_id, expected_revision, actor, now,
+            )
+            insert_saved_version_retirement(connection, receipt)
+            self._update_definition(
+                connection,
+                replace(definition, revision=definition.revision + 1,
+                        updated_at=max(definition.updated_at, now)),
+                expected_revision,
+            )
+            # Generic creation commands use this same Project revision row.
+            # Concurrent admission cannot commit a new direct reference after
+            # retirement's reference check, even through an unrelated run.
+            if connection.execute(
+                """UPDATE migration_project
+                   SET optimistic_revision = optimistic_revision + 1,
+                       updated_at = greatest(updated_at, ?)
+                   WHERE project_id = ? RETURNING project_id""",
+                [now.isoformat(), project_id],
+            ).fetchone() is None:
+                raise MigrationConflictError("Project changed; reload before retiring")
+        return receipt
 
     def append_version(
         self,
@@ -574,15 +652,17 @@ class DuckDbSavedOdooDataRepository:
                 connection, version.project_id, version.saved_data_id
             )
             replay = connection.execute(
-                f"SELECT {_VERSION_COLUMNS} FROM saved_odoo_data_version WHERE operation_id = ?",
+                f"SELECT {_VERSION_COLUMNS}, {_VERSION_RETIRED} FROM saved_odoo_data_version WHERE operation_id = ?",
                 [version.operation_id],
             ).fetchone()
             if replay is not None:
-                previous = self._version(replay)
+                previous = self._version(replay[:-1])
                 if previous != version:
                     raise MigrationOperationReplayError(
                         "Capture operation was reused for different data"
                     )
+                if bool(replay[-1]):
+                    raise SavedOdooVersionRetiredError()
                 return current, previous
             if current.revision != expected_revision:
                 raise MigrationConflictError(
@@ -623,7 +703,7 @@ class DuckDbSavedOdooDataRepository:
                 version.project_id,
                 version.workspace_id,
                 data_version_id=version.data_version_id,
-                frozen=True,
+                frozen=True, admit=True,
             )
             connection.execute(
                 "INSERT INTO saved_odoo_data_version VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -658,16 +738,18 @@ class DuckDbSavedOdooDataRepository:
         with self._connect() as connection:
             self._get_definition(connection, project_id, saved_data_id)
             row = connection.execute(
-                f"SELECT {_VERSION_COLUMNS} FROM saved_odoo_data_version WHERE operation_id = ?",
+                f"SELECT {_VERSION_COLUMNS}, {_VERSION_RETIRED} FROM saved_odoo_data_version WHERE operation_id = ?",
                 [operation_id],
             ).fetchone()
         if row is None:
             return None
-        version = self._version(row)
+        version = self._version(row[:-1])
         if version.project_id != project_id or version.saved_data_id != saved_data_id:
             raise MigrationOperationReplayError(
                 "Capture operation belongs to another saved configuration"
             )
+        if bool(row[-1]):
+            raise SavedOdooVersionRetiredError()
         return version
 
     def retained_data_version(self, data_version_id: str) -> bool:
@@ -709,7 +791,7 @@ class DuckDbSavedOdooDataRepository:
                 connection,
                 operation.project_id,
                 operation.workspace_id,
-                data_version_id=operation.data_version_id,
+                data_version_id=operation.data_version_id, admit=True,
             )
             connection.execute(
                 "INSERT INTO saved_odoo_capture_operation VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -820,7 +902,7 @@ class DuckDbSavedOdooDataRepository:
                 binding.project_id,
                 binding.workspace_id,
                 data_version_id=binding.data_version_id,
-                frozen=True,
+                frozen=True, admit=True,
             )
             connection.execute(
                 "INSERT INTO saved_odoo_restore_binding VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1009,7 +1091,7 @@ class DuckDbSavedOdooDataRepository:
             self._get_definition(connection, profile.project_id, profile.saved_data_id)
             if profile.credential_workspace_id is not None:
                 self._workspace(
-                    connection, profile.project_id, profile.credential_workspace_id
+                    connection, profile.project_id, profile.credential_workspace_id, admit=True
                 )
             row = connection.execute(
                 """SELECT profile_json, content_hash, profile_id, project_id,
@@ -1220,18 +1302,20 @@ class DuckDbSavedOdooDataRepository:
         version_number: int,
     ) -> SavedOdooDataVersion:
         row = connection.execute(
-            f"SELECT {_VERSION_COLUMNS} FROM saved_odoo_data_version WHERE project_id = ? AND saved_data_id = ? AND version_number = ?",
+            f"SELECT {_VERSION_COLUMNS}, {_VERSION_RETIRED} FROM saved_odoo_data_version WHERE project_id = ? AND saved_data_id = ? AND version_number = ?",
             [project_id, saved_data_id, version_number],
         ).fetchone()
         if row is None:
             raise MigrationNotFoundError("Saved Odoo data version was not found")
-        version = self._version(row)
+        version = self._version(row[:-1])
         if (version.project_id, version.saved_data_id, version.version_number) != (
             project_id,
             saved_data_id,
             version_number,
         ):
             raise self._corruption()
+        if bool(row[-1]):
+            raise SavedOdooVersionRetiredError()
         return version
 
     @staticmethod
@@ -1242,6 +1326,7 @@ class DuckDbSavedOdooDataRepository:
         *,
         data_version_id: str | None = None,
         frozen: bool = False,
+        admit: bool = False,
     ) -> None:
         row = connection.execute(
             """SELECT w.project_id, w.data_version_id, d.state, d.project_id
@@ -1261,6 +1346,8 @@ class DuckDbSavedOdooDataRepository:
             raise MigrationFoundationError(
                 "Only a complete accepted data version can be saved"
             )
+        if admit:
+            lock_saved_data_version_admission(connection, str(row[1]))
 
     @staticmethod
     def _definition_columns(definition: SavedOdooDataDefinition) -> tuple[object, ...]:

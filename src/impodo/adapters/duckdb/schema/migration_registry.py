@@ -18,10 +18,24 @@ from .structure import read_table_columns
 
 MIGRATION_REGISTRY_GENERATION = "impodo-migration-registry-2026-10-31-project-root"
 MIGRATION_REGISTRY_BASELINE_VERSION = 1
-MIGRATION_REGISTRY_VERSION = 5
+MIGRATION_REGISTRY_VERSION = 7
 
 
 EXPECTED_REGISTRY_COLUMNS = {
+    "company_transfer_group_identity": ("group_id", "project_id"),
+    "company_transfer_group": (
+        "group_id", "project_id", "data_version_id", "source_workspace_id",
+        "destination_workspace_id", "state", "revision", "revision_hash",
+        "created_at", "updated_at",
+    ),
+    "company_transfer_group_revision": (
+        "group_id", "revision", "project_id", "data_version_id",
+        "operation_id", "revision_json", "content_hash",
+    ),
+    "saved_odoo_version_retirement": (
+        "project_id", "saved_data_id", "version_number", "data_version_id",
+        "operation_id", "retirement_json", "content_hash",
+    ),
     "odoo_database_generation": (
         "organization_id", "scope_hash", "generation", "operation_id", "generation_json", "content_hash",
     ),
@@ -787,6 +801,57 @@ def _create_odoo_database_bindings(connection: duckdb.DuckDBPyConnection) -> Non
     """)
 
 
+def _create_saved_odoo_version_retirement(connection: duckdb.DuckDBPyConnection) -> None:
+    """Fence retired versions without deleting source evidence or recycling IDs."""
+
+    connection.execute("""
+        CREATE TABLE saved_odoo_version_retirement (
+            project_id VARCHAR NOT NULL REFERENCES migration_project_identity(project_id),
+            saved_data_id VARCHAR NOT NULL,
+            version_number INTEGER NOT NULL CHECK (version_number >= 1),
+            data_version_id VARCHAR NOT NULL UNIQUE REFERENCES data_version_identity(data_version_id),
+            operation_id VARCHAR NOT NULL UNIQUE,
+            retirement_json VARCHAR NOT NULL,
+            content_hash VARCHAR NOT NULL,
+            PRIMARY KEY (saved_data_id, version_number),
+            FOREIGN KEY (saved_data_id, version_number) REFERENCES
+                saved_odoo_data_version(saved_data_id, version_number)
+        )
+    """)
+
+
+def _create_company_transfer_group(connection: duckdb.DuckDBPyConnection) -> None:
+    """Keep group draft ownership and exact protected revision references durable."""
+
+    connection.execute("""
+        CREATE TABLE company_transfer_group_identity (
+            group_id VARCHAR PRIMARY KEY,
+            project_id VARCHAR NOT NULL REFERENCES migration_project_identity(project_id)
+        );
+        CREATE TABLE company_transfer_group (
+            group_id VARCHAR PRIMARY KEY REFERENCES company_transfer_group_identity(group_id),
+            project_id VARCHAR NOT NULL REFERENCES migration_project_identity(project_id),
+            data_version_id VARCHAR NOT NULL REFERENCES data_version_identity(data_version_id),
+            source_workspace_id VARCHAR NOT NULL REFERENCES migration_workspace_identity(workspace_id),
+            destination_workspace_id VARCHAR NOT NULL REFERENCES migration_workspace_identity(workspace_id),
+            state VARCHAR NOT NULL CHECK (state = 'DRAFT'),
+            revision INTEGER NOT NULL CHECK (revision >= 1),
+            revision_hash VARCHAR NOT NULL,
+            created_at VARCHAR NOT NULL,
+            updated_at VARCHAR NOT NULL
+        );
+        CREATE TABLE company_transfer_group_revision (
+            group_id VARCHAR NOT NULL REFERENCES company_transfer_group_identity(group_id),
+            revision INTEGER NOT NULL CHECK (revision >= 1),
+            project_id VARCHAR NOT NULL REFERENCES migration_project_identity(project_id),
+            data_version_id VARCHAR NOT NULL REFERENCES data_version_identity(data_version_id),
+            operation_id VARCHAR NOT NULL UNIQUE,
+            revision_json VARCHAR NOT NULL,
+            content_hash VARCHAR NOT NULL,
+            PRIMARY KEY (group_id, revision)
+        )
+    """)
+
 MIGRATION_REGISTRY_UPGRADES: dict[int, ForwardSchemaUpgrade] = {
     1: ForwardSchemaUpgrade("saved-odoo-data-and-restore-v2", _create_saved_odoo_data),
     2: ForwardSchemaUpgrade(
@@ -794,6 +859,8 @@ MIGRATION_REGISTRY_UPGRADES: dict[int, ForwardSchemaUpgrade] = {
     ),
     3: ForwardSchemaUpgrade("saved-odoo-capture-recovery-v4", _create_saved_odoo_capture_operation),
     4: ForwardSchemaUpgrade("odoo-database-generation-authority-v5", _create_odoo_database_bindings),
+    5: ForwardSchemaUpgrade("saved-odoo-version-retirement-v6", _create_saved_odoo_version_retirement),
+    6: ForwardSchemaUpgrade("company-transfer-group-draft-v7", _create_company_transfer_group),
 }
 
 
@@ -1363,6 +1430,8 @@ def _initialize_migration_registry(
         _create_saved_odoo_data(connection)
         _create_saved_odoo_capture_operation(connection)
         _create_odoo_database_bindings(connection)
+        _create_saved_odoo_version_retirement(connection)
+        _create_company_transfer_group(connection)
         create_schema_migration_ledger(connection)
         connection.commit()
     except Exception:

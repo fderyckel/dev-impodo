@@ -1,10 +1,10 @@
 """Replay protected aliases before destination preflight or final preparation."""
 
 import asyncio
+import unittest
 from dataclasses import replace
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
@@ -21,10 +21,10 @@ from impodo.application.transfer_order_service import TransferOrderService
 from impodo.application.transfer_preflight_service import TransferPreflightService
 from impodo.application.transfer_review_service import TransferReviewService
 from impodo.domain.shared.access import (
+    LOCAL_ACTOR,
     AuthorizationError,
     Capability,
     CapabilityAuthorizationPolicy,
-    LOCAL_ACTOR,
 )
 from impodo.domain.workspace.transfer_review import TransferReviewApproval
 from impodo.domain.workspace.workbench import WorkspaceStateService
@@ -32,6 +32,11 @@ from impodo.web.routers.transfer_load import build_transfer_load_router
 from impodo.web.routers.transfer_preflight import build_transfer_preflight_router
 from tests.application.workspace.test_aliased_odoo_transfer import (
     AliasedTransferFixture,
+)
+from tests.application.workspace.test_composite_aliased_transfer import (
+    SOURCE_KEYS,
+    TARGET_KEYS,
+    CompositeAliasedTransferFixture,
 )
 from tests.application.workspace.test_destination_matching import BINDING_HASH
 from tests.application.workspace.test_scoped_odoo_transfer import ScopedTransferFixture
@@ -204,6 +209,44 @@ class AliasedTransferLoadRouteTests(unittest.TestCase):
                             for row in parents
                         )
                     )
+                    context.write_executor_factory.assert_not_called()
+
+    def test_final_prepare_replays_encrypted_composite_reference_tuples(self):
+        for major in (19, 20):
+            for mode in ("LOCAL", "REMOTE"):
+                with self.subTest(major=major, mode=mode), TemporaryDirectory() as directory:
+                    fixture = CompositeAliasedTransferFixture(major, mode, scoped=True)
+                    project_id = str(uuid4())
+                    store = ProtectedDestinationIdentityAliasStore(
+                        ProtectedProjectEvidenceStore(directory, MemorySecretStore())
+                    )
+                    _approve_stored(fixture, store, project_id)
+                    context, repository, _, execution, protected, _, _ = _context(
+                        fixture, store, project_id,
+                    )
+                    with patch(
+                        "impodo.web.routers.transfer_load.get_target_credential",
+                        return_value=SimpleNamespace(secret="fixture-key", binding_hash=BINDING_HASH),
+                    ):
+                        response = asyncio.run(
+                            _endpoint(build_transfer_load_router(context), "prepare_transfer_load")(
+                                _request("/transfer-load/prepare", {
+                                    "csrf_token": "csrf",
+                                    "revision": str(fixture.workspace.revision),
+                                    "preflight_hash": fixture.report.content_hash,
+                                }),
+                                fixture.workspace.workspace_id,
+                            )
+                        )
+                    self.assertEqual(response.status_code, 303)
+                    self.assertTrue(response.headers["location"].endswith("/transfer-load/confirm"))
+                    protected.read.assert_called_once_with(project_id, fixture.match_plan)
+                    self.assertTrue(repository.workspace.transfer_preflight_report.ready)
+                    self.assertEqual(len(fixture.calls), 2)
+                    parent_rows = tuple(row for row in execution.staged.rows if row.target_model == "x.scope_parent")
+                    self.assertEqual(tuple(row.business_identity for row in parent_rows), TARGET_KEYS)
+                    self.assertEqual(tuple(row.source_identity for row in parent_rows), SOURCE_KEYS)
+                    self.assertTrue(all(row.disposition == "UNCHANGED" and not row.fields for row in parent_rows))
                     context.write_executor_factory.assert_not_called()
 
     def test_denied_protected_access_stops_both_routes_before_source_or_target_io(self):

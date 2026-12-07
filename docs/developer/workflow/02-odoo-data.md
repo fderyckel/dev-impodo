@@ -601,7 +601,8 @@ keys, field rules, and required-value providers. It contains no API key.
 | `POST /projects/{project_id}/saved-odoo-data/{saved_data_id}/update` | Enqueues a complete refresh. The previous complete saved version remains usable if the new attempt fails. |
 | `POST /projects/{project_id}/saved-odoo-data/{saved_data_id}/restore` | Checks the destination under the selected version and policies. `Check destination` is read-only; explicitly confirmed `Restore all` can continue through checked execution and read-back. |
 | `GET /projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/compare` | Compares the saved version with its immediate predecessor when the source identity and capture coverage are comparable. It reads retained evidence only. |
-| `GET /projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/retention` | Shows recorded evidence size and the Data version's retained references. It does not remove evidence or authorize deletion. |
+| `GET /projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/retention` | Shows recorded evidence size, direct references and exact retirement blockers. It does not change the version. |
+| `POST /projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/retire` | Requires explicit confirmation, CSRF, exact version hash, definition revision and operation identity. Retires an eligible older version without removing its files or closing its workspace. |
 | `POST /projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/download` | Exports that exact version and configuration inside a password-protected `.impodo` file. |
 | `POST /projects/{project_id}/saved-odoo-data/import` | Authenticates and validates a complete package before admitting new source ownership in the selected project. |
 
@@ -635,6 +636,26 @@ API reads observe a bounded interval. Membership, schema, context and available
 change checks detect observed drift, but cannot provide a transactionally
 simultaneous database snapshot or detect every change that reverts between
 checks. Capture start and finish evidence remains retained.
+
+### Retained-version retirement
+
+The retention page uses one registry reference query for both its informational
+counts and the exact retirement blockers. The command repeats those checks in
+its own transaction after authorizing the Project and protected evidence
+change. It admits only an isolated older version whose capture workspace is
+already closed; the latest complete version, active or additional runs, and
+shared source/restore/profile references remain protected.
+
+The immutable [retirement receipt](../../../src/impodo/domain/odoo_saved_data_retention.py) binds the selected version, evidence hash,
+operation, actor and original revision. An exact replay returns that receipt.
+The saved list, export, restore, capture replay and new DataVersion/run/workspace
+admission reject the retired version. Adjacent comparison reports unavailable
+if the immediate predecessor has been retired. A successful command returns
+to the saved versions and preserves their monotonic numbering.
+
+No cleanup or workspace closure is performed by retirement. Retired evidence
+remains pinned against ordinary expiration; neither the recorded capture size
+nor the receipt is evidence of reclaimed disk space.
 
 ### Fresh restore ownership and field decisions
 

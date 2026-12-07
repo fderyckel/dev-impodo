@@ -452,6 +452,9 @@ class FoundationProjectRecords(FoundationRepositoryMixin):
         plan_ids = "SELECT cutover_plan_id FROM cutover_plan WHERE project_id = ?"
         saved_ids = "SELECT saved_data_id FROM saved_odoo_data_definition WHERE project_id = ?"
         return {
+            "company_transfer_group_revision": "project_id = ?",
+            "company_transfer_group": "project_id = ?",
+            "saved_odoo_version_retirement": "project_id = ?",
             "saved_odoo_capture_operation": "project_id = ?",
             "saved_odoo_restore_profile": "project_id = ?",
             "saved_odoo_restore_binding": "project_id = ?",
@@ -517,6 +520,7 @@ class FoundationProjectRecords(FoundationRepositoryMixin):
             "recipe_application_identity",
             "cutover_plan_identity",
             "saved_odoo_data_identity",
+            "company_transfer_group_identity",
             # Reset declarations remain Organization-wide authority after a
             # Project and its workspace bindings have been deliberately removed.
             "odoo_database_generation",

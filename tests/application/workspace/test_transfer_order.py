@@ -5,7 +5,10 @@ from datetime import UTC, datetime, timedelta
 import unittest
 from uuid import uuid4
 
-from impodo.application.transfer_order_service import TransferOrderService
+from impodo.application.transfer_order_service import (
+    TransferOrderService,
+    plan_order_candidate,
+)
 from impodo.domain.workspace.destination_matching import (
     DestinationMatchPlan,
     DestinationModelMatch,
@@ -27,6 +30,55 @@ HASHES = tuple("sha256:" + character * 64 for character in "abcdef123")
 
 
 class TransferOrderTests(unittest.TestCase):
+    def test_pure_candidate_matches_the_ordinary_order_without_admission(self) -> None:
+        alpha = _model("x.alpha", "Alpha", create=1)
+        beta = _model("x.beta", "Beta", create=1)
+        for required in (False, True):
+            match = _match_plan(
+                (alpha, beta),
+                (
+                    _relation(alpha, beta, "beta_id", required=required),
+                    _relation(beta, alpha, "alpha_id", required=required),
+                ),
+            )
+            candidate = plan_order_candidate(match)
+            for version in ("19.0", "20.0"):
+                with self.subTest(required=required, version=version):
+                    workspace = replace(
+                        _workspace(match), destination_verified_odoo_version=version,
+                    )
+                    plan = TransferOrderService().build(
+                        workspace, match, recorded_by="Data manager",
+                    )
+                    self.assertEqual(candidate.destination_match_plan_hash, match.content_hash)
+                    self.assertEqual(candidate.datasets, plan.datasets)
+                    self.assertEqual(candidate.dependencies, plan.dependencies)
+                    self.assertEqual(candidate.waves, plan.waves)
+                    self.assertEqual(candidate.blockers, plan.blockers)
+                    self.assertEqual(candidate.ready, plan.ready)
+                    self.assertEqual(plan.ready, not required)
+                    self.assertEqual(TransferOrderPlan.from_json(plan.to_json()), plan)
+                    self.assertFalse(hasattr(candidate, "workspace_id"))
+
+    def test_pure_candidate_rejects_unready_matching_evidence(self) -> None:
+        model = _model("x.item", "Item", create=2)
+        for changes in (
+            {"source_duplicate_key_count": 1},
+            {"destination_limit_reached": True},
+            {"unresolved_create_fields": ("required_value",)},
+            {"missing_fields": ("other_value",)},
+        ):
+            with self.subTest(changes=changes):
+                match = _match_plan((replace(model, **changes),), ())
+                with self.assertRaisesRegex(
+                    WorkspaceError, "Complete current destination matching first",
+                ):
+                    plan_order_candidate(match)
+                with self.assertRaisesRegex(
+                    WorkspaceError, "Complete current destination matching first",
+                ):
+                    _build(match)
+
     def test_required_uom_dependency_runs_before_product(self) -> None:
         product = _model("product.template", "Product", create=2)
         uom = _model("uom.uom", "Unit of Measure", existing=1, create=1)

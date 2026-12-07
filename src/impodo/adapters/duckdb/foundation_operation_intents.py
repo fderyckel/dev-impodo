@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 
 import duckdb
 
@@ -275,6 +276,7 @@ class FoundationOperationIntents(FoundationRepositoryMixin):
         expected_revision: int | None,
         detail: Mapping[str, object],
         actor: Actor,
+        connection: duckdb.DuckDBPyConnection | None = None,
     ) -> MigrationOperationIntent:
         operation_id = require_uuid(operation_id, "operation_id")
         project_id = require_uuid(project_id, "project_id")
@@ -285,9 +287,12 @@ class FoundationOperationIntents(FoundationRepositoryMixin):
                 expected_revision,
                 "expected_revision",
             )
-        with self.database.connect(self.registry_path) as connection:
+        with (
+            nullcontext(connection) if connection is not None
+            else self.database.connect(self.registry_path)
+        ) as registry_connection:
             rows = self._rows(
-                connection,
+                registry_connection,
                 "SELECT * FROM project_operation_intent WHERE operation_id = ?",
                 [operation_id],
             )
@@ -310,7 +315,7 @@ class FoundationOperationIntents(FoundationRepositoryMixin):
                     )
                 return current
             now = utc_now()
-            connection.execute(
+            registry_connection.execute(
                 """
                 INSERT INTO project_operation_intent VALUES (
                     ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'INTENT_RESERVED',
@@ -333,6 +338,8 @@ class FoundationOperationIntents(FoundationRepositoryMixin):
                     now.isoformat(),
                 ],
             )
+            if connection is not None:
+                return self._read_operation_intent(registry_connection, operation_id)
         return self.get_operation_intent(operation_id)
 
     def _finish_pending_intent(

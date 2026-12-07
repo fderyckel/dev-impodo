@@ -43,6 +43,7 @@ from .serialization import canonical_json
 
 CaptureScalar = bool | int | float | str | date | datetime | None
 CancellationProbe = Callable[[], bool]
+MAX_ODOO_CAPTURE_ID = 2**63 - 1
 
 _FIELD_NAME = re.compile(r"[a-z_][a-z0-9_]{0,127}")
 _MODEL_NAME = re.compile(r"[a-z_][a-z0-9_.]{0,127}")
@@ -1028,6 +1029,130 @@ def normalize_odoo_datetime(value: str) -> datetime:
             "Odoo returned an invalid datetime value"
         ) from error
     return parsed.replace(tzinfo=UTC)
+
+
+def require_odoo_capture_id(raw: object) -> int:
+    """Decode a positive bounded Odoo record ID without coercion."""
+
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, int)
+        or not 1 <= raw <= MAX_ODOO_CAPTURE_ID
+    ):
+        raise OdooSourceCaptureConsistencyError(
+            "Odoo capture returned an invalid identifier"
+        )
+    return raw
+
+
+def decode_odoo_capture_relationship(
+    kind: str,
+    raw: object,
+    *,
+    maximum_members: int,
+) -> tuple[int, ...]:
+    """Decode Odoo relation values into protected, sorted identifiers."""
+
+    if raw is False or raw is None:
+        return ()
+    if kind == "many2one":
+        candidate = raw[0] if isinstance(raw, (list, tuple)) and raw else raw
+        return (require_odoo_capture_id(candidate),)
+    if kind not in {"many2many", "one2many"} or not isinstance(raw, (list, tuple)):
+        raise OdooSourceCaptureConsistencyError(
+            "Odoo returned an invalid relationship value"
+        )
+    if len(raw) > maximum_members:
+        raise OdooSourceCaptureLimitError(
+            "Odoo relationship exceeds the bounded capture size"
+        )
+    try:
+        members = tuple(sorted({require_odoo_capture_id(value) for value in raw}))
+    except TypeError as error:
+        raise OdooSourceCaptureConsistencyError(
+            "Odoo returned an invalid relationship value"
+        ) from error
+    if len(members) != len(raw):
+        raise OdooSourceCaptureConsistencyError(
+            "Odoo returned duplicate relationship identifiers"
+        )
+    return members
+
+
+def decode_odoo_capture_value(
+    field_type: str,
+    raw: object,
+    *,
+    maximum_bytes: int,
+) -> tuple[CaptureScalar, int]:
+    """Decode governed scalar wire values and their bounded normalized size."""
+
+    if field_type == "boolean":
+        if not isinstance(raw, bool):
+            raise OdooSourceCaptureConsistencyError(
+                "Odoo returned an invalid boolean value"
+            )
+        return raw, 1
+    if raw is False or raw is None:
+        return None, 1
+    if field_type == "integer":
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise OdooSourceCaptureConsistencyError(
+                "Odoo returned an invalid integer value"
+            )
+        return raw, 8
+    if field_type == "float":
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise OdooSourceCaptureConsistencyError(
+                "Odoo returned an invalid float value"
+            )
+        try:
+            value = float(raw)
+        except OverflowError as error:
+            raise OdooSourceCaptureConsistencyError(
+                "Odoo returned an invalid float value"
+            ) from error
+        if not math.isfinite(value):
+            raise OdooSourceCaptureConsistencyError(
+                "Odoo returned an invalid float value"
+            )
+        return value, 8
+    if field_type in {"char", "text", "selection"}:
+        if not isinstance(raw, str):
+            raise OdooSourceCaptureConsistencyError(
+                "Odoo returned an invalid text value"
+            )
+        size = len(raw.encode("utf-8"))
+        if size > maximum_bytes:
+            raise OdooSourceCaptureLimitError(
+                "Odoo capture value exceeds the fixed byte limit"
+            )
+        return raw, max(1, size)
+    if field_type == "date":
+        if not isinstance(raw, str):
+            raise OdooSourceCaptureConsistencyError(
+                "Odoo returned an invalid date value"
+            )
+        try:
+            value = date.fromisoformat(raw)
+        except ValueError as error:
+            raise OdooSourceCaptureConsistencyError(
+                "Odoo returned an invalid date value"
+            ) from error
+        if value.isoformat() != raw:
+            raise OdooSourceCaptureConsistencyError(
+                "Odoo returned an invalid date value"
+            )
+        return value, 4
+    if field_type == "datetime":
+        if not isinstance(raw, str):
+            raise OdooSourceCaptureConsistencyError(
+                "Odoo returned an invalid datetime value"
+            )
+        return normalize_odoo_datetime(raw), 8
+    raise OdooSourceCaptureConsistencyError(
+        "Odoo returned an unsupported capture value"
+    )
 
 
 def _capture_value_matches_type(field_type: str, value: CaptureScalar) -> bool:

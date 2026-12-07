@@ -46,6 +46,27 @@
       {% endif %}
     {% endif %}
   </section>
-  <p class="muted">This read-only view describes direct references. It does not remove data or determine what can be safely deleted.</p>
+  <section class="form-card" aria-label="Retire saved version">
+    <h2>Retire saved version</h2>
+    {% if not retirement_authorized %}
+      <p>You do not have permission to retire saved versions.</p>
+    {% elif references.retirement_blockers or retirement_job_active %}
+      <p class="status review">This version cannot be retired yet.</p>
+      <ul>
+        {% for blocker in references.retirement_blockers %}<li>{{ blocker.explanation }}</li>{% endfor %}
+        {% if retirement_job_active %}<li>Wait for the current saved data action to finish.</li>{% endif %}
+      </ul>
+    {% else %}
+      <p>Retiring version {{ impact.version_number }} prevents future restores and downloads. The captured data remains stored; retirement does not free disk space.</p>
+      <form method="post" action="/projects/{{ project.project_id }}/saved-odoo-data/{{ saved_data_id }}/versions/{{ impact.version_number }}/retire">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="revision" value="{{ references.definition_revision }}">
+        <input type="hidden" name="version_hash" value="{{ impact.version_hash }}">
+        <input type="hidden" name="operation_id" value="{{ retirement_operation_id }}">
+        <label class="checkbox"><input type="checkbox" name="confirm_retirement" value="yes" required><span>Confirm retirement of version {{ impact.version_number }}</span></label>
+        <div class="actions"><button class="button action" type="submit">Retire saved version</button></div>
+      </form>
+    {% endif %}
+  </section>
   <div class="actions"><a class="button navigation" href="/projects/{{ project.project_id }}/saved-odoo-data?selected={{ saved_data_id }}#saved-data-versions">Back to saved versions</a></div>
 {% endblock %}

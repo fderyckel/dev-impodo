@@ -4,16 +4,22 @@ from __future__ import annotations
 
 from dataclasses import replace
 from itertools import product
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
 from impodo.adapters.duckdb.request_timing import collect_duckdb_request_timings
-from impodo.application.odoo_saved_data_retention import saved_version_retention_impact
+from impodo.application.odoo_saved_data_retention import (
+    retire_saved_version,
+    saved_version_retention_impact,
+)
+from impodo.domain.odoo_saved_data_retention import SavedOdooVersionRetiredError
 from impodo.domain.shared.access import AuthorizationError, Capability
 from impodo.domain.workspace.workbench import OdooConnectionMode
 from tests.integration.web import test_saved_odoo_data_refresh_lifecycle as refresh
 from tests.support.browser_scenarios import ProjectSetupBrowserTestCase
 from tests.support.database_probe import count_duckdb_statements
+from tests.support.source_forms import hidden_source_form_value
 
 
 class SavedOdooVersionRetentionTests(ProjectSetupBrowserTestCase):
@@ -82,7 +88,7 @@ class SavedOdooVersionRetentionTests(ProjectSetupBrowserTestCase):
                 self.assertNotIn("Capture size unavailable", response.text)
                 self.assertEqual(
                     sum(
-                        "WITH scope(project_id, saved_data_id, data_version_id)"
+                        "WITH scope(project_id, saved_data_id, data_version_id, workspace_id, operation_id)"
                         in query
                         for query in statements
                     ),
@@ -181,3 +187,133 @@ class SavedOdooVersionRetentionTests(ProjectSetupBrowserTestCase):
                     self.assertNotIn(f">Run {unbound.run_number + 52}<", expanded.text)
                     self.assertLessEqual(expanded_timings.connection_count, 3)
                     self.assertLessEqual(len(expanded_statements), 27)
+
+
+    def test_retired_version_is_not_admitted_to_restore_archive_or_comparison(self):
+        for major, mode in product(
+            (19, 20), (OdooConnectionMode.LOCAL, OdooConnectionMode.REMOTE)
+        ):
+            with self.subTest(major=major, mode=mode):
+                self.mode = mode
+                service, definition, factory, actor = self._configured(major)
+                identity = (definition.project_id, definition.saved_data_id)
+                first = service.refresh(
+                    *identity, actor=actor, expected_revision=definition.revision,
+                    operation_id=str(uuid4()), access_factory=factory,
+                )
+                definition = service.get(*identity, actor=actor)
+                second = service.refresh(
+                    *identity, actor=actor, expected_revision=definition.revision,
+                    operation_id=str(uuid4()), access_factory=factory,
+                )
+                definition = service.get(*identity, actor=actor)
+                third = service.refresh(
+                    *identity, actor=actor, expected_revision=definition.revision,
+                    operation_id=str(uuid4()), access_factory=factory,
+                )
+                definition = service.get(*identity, actor=actor)
+                # The first capture also owns the reusable source configuration.
+                # Retire its independent successor, not that source owner.
+                context = self.app.state.context
+                versions_url = f"/projects/{identity[0]}/saved-odoo-data/{identity[1]}/versions"
+                retention_url = versions_url + "/2/retention"
+                retire_url = versions_url + "/2/retire"
+                active_page = self.client.get(retention_url)
+                self.assertEqual(active_page.status_code, 200)
+                self.assertIn("originating capture workspace is open", active_page.text)
+                self.assertNotIn(f'action="{retire_url}"', active_page.text)
+                source_page = self.client.get(versions_url + "/1/retention")
+                self.assertIn("current source configuration", source_page.text)
+                latest_page = self.client.get(versions_url + "/3/retention")
+                self.assertIn("Keep the latest complete version available", latest_page.text)
+                workspace = context.migration_workspaces.get(second.workspace_id, actor=actor)
+                context.migration_workspaces.close(
+                    workspace.workspace_id, actor=actor,
+                    expected_revision=workspace.optimistic_revision,
+                )
+                with (
+                    collect_duckdb_request_timings() as page_timings,
+                    count_duckdb_statements() as page_statements,
+                ):
+                    eligible = self.client.get(retention_url)
+                self.assertEqual(eligible.status_code, 200)
+                self.assertIn("Confirm retirement of version 2", eligible.text)
+                self.assertIn("retirement does not free disk space", eligible.text)
+                self.assertLessEqual(page_timings.connection_count, 3)
+                self.assertLessEqual(page_timings.schema_check_count, 3)
+                # Same three owners as the read-only reference page; one
+                # additional exact latest-version check on non-latest captures.
+                self.assertLessEqual(len(page_statements), 28)
+                self.assertEqual(page_timings.lock_retry_count, 0)
+                form = {
+                    key: hidden_source_form_value(eligible.text, retire_url, key)
+                    for key in ("csrf_token", "revision", "version_hash", "operation_id")
+                }
+                self.assertEqual(form["revision"], str(definition.revision))
+                self.assertEqual(form["version_hash"], second.content_hash)
+                operation = form["operation_id"]
+                request = {
+                    "expected_revision": definition.revision,
+                    "expected_version_hash": second.content_hash,
+                    "operation_id": operation,
+                }
+                denied = replace(actor, capabilities=frozenset({Capability.PROJECT_VIEW}))
+                with (
+                    patch.object(service.repository, "retire_version",
+                                 side_effect=AssertionError("denied retirement")),
+                    self.assertRaises(AuthorizationError),
+                ):
+                    retire_saved_version(service, *identity, 2, actor=denied, **request)
+                factory.side_effect = AssertionError("Retirement must not contact Odoo")
+                unconfirmed = self._post(retire_url, form)
+                self.assertEqual(unconfirmed.status_code, 422)
+                confirmed = {**form, "confirm_retirement": "yes"}
+                stale = self._post(retire_url, {**confirmed, "revision": str(definition.revision - 1)})
+                self.assertEqual(stale.status_code, 422)
+                self.assertIn("Saved configuration changed", stale.text)
+                with patch.object(context.saved_odoo_jobs, "active", return_value=object()):
+                    blocked_page = self.client.get(retention_url)
+                    self.assertIn("Wait for the current saved data action", blocked_page.text)
+                    self.assertNotIn(f'action="{retire_url}"', blocked_page.text)
+                    blocked = self._post(retire_url, confirmed)
+                    self.assertEqual(blocked.status_code, 422)
+                self.assertEqual(service.get(*identity, actor=actor), definition)
+                with (
+                    collect_duckdb_request_timings() as command_timings,
+                    count_duckdb_statements() as command_statements,
+                ):
+                    retired = self._post(retire_url, confirmed)
+                self.assertEqual(retired.status_code, 303, retired.text)
+                self.assertIn("#saved-data-versions", retired.headers["location"])
+                self.assertLessEqual(command_timings.connection_count, 1)
+                self.assertLessEqual(command_timings.schema_check_count, 1)
+                self.assertLessEqual(len(command_statements), 16)
+                self.assertEqual(command_timings.lock_retry_count, 0)
+                replayed = self._post(retire_url, confirmed)
+                self.assertEqual(replayed.status_code, 303)
+                receipt = retire_saved_version(service, *identity, 2, actor=actor, **request)
+                self.assertEqual(receipt.version_hash, second.content_hash)
+                self.assertEqual(service.get(*identity, actor=actor).revision, definition.revision + 1)
+                self.assertEqual(service.repository.list_versions(*identity), (third, first))
+                with (
+                    patch.object(service.workspaces, "prepare_restore",
+                                 side_effect=AssertionError("retired restore admission")),
+                    self.assertRaises(SavedOdooVersionRetiredError),
+                ):
+                    service.prepare_restore(*identity, 2, actor=actor, operation_id=str(uuid4()))
+                archive = context.saved_odoo_archive
+                with (
+                    patch.object(archive.backend, "export_version",
+                                 side_effect=AssertionError("retired export admission")),
+                    self.assertRaises(SavedOdooVersionRetiredError),
+                ):
+                    archive.export_version(
+                        *identity, 2, actor=actor, destination=Path("unused"),
+                        password="fictional",
+                    )
+                comparison = context.saved_odoo_version_comparison
+                result = service.local_operation(
+                    lambda: comparison.compare_previous(*identity, 3, actor=actor)
+                )
+                self.assertIn("retired", result.unavailable)
+                self.assertTrue(service.repository.retained_data_version(second.data_version_id))

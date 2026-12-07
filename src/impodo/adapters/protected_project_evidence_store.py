@@ -32,6 +32,8 @@ _ARTIFACT_KINDS = frozenset(
         "odoo-discovery-omissions",
         "odoo-source-company-scopes",
         "odoo-company-observations",
+        "odoo-company-capture-schemas",
+        "odoo-company-group-drafts",
         "destination-create-fields",
         "destination-identity-aliases",
         "destination-identity-alias-rules",

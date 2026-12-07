@@ -222,6 +222,53 @@ class OdooDatabaseBindingService:
             )
         return current
 
+    def assert_recorded(
+        self, binding: OdooDatabaseBinding, *, actor: Actor, capability: Capability
+    ) -> OdooDatabaseBinding:
+        """Verify historical review evidence without granting current Odoo access.
+
+        A completed source-store acceptance may need to finish its registry
+        receipt after a declared reset. Only the original exact proof is valid;
+        a new acceptance still requires the current generation fence.
+        """
+        return self.require_recorded_scope(
+            binding.workspace_id,
+            binding.role,
+            scope_hash=binding.scope_hash,
+            expected_binding_hash=binding.content_hash,
+            actor=actor,
+            capability=capability,
+        )
+
+    def require_recorded_scope(
+        self,
+        workspace_id: str,
+        role: OdooDatabaseBindingRole,
+        *,
+        scope_hash: str,
+        expected_binding_hash: str,
+        actor: Actor,
+        capability: Capability,
+    ) -> OdooDatabaseBinding:
+        """Resolve a historical proof by its reviewed hashes, never an endpoint or current generation."""
+        owner = self.access.require(actor, capability, workspace_id=workspace_id)
+        role = OdooDatabaseBindingRole(role)
+        require_hash(scope_hash, "scope_hash")
+        require_hash(expected_binding_hash, "expected_binding_hash")
+        recorded = self.repository.get(owner.workspace_id, role, scope_hash)
+        if (
+            recorded is None
+            or recorded.workspace_id != owner.workspace_id
+            or recorded.project_id != owner.project_id
+            or recorded.role is not role
+            or recorded.scope_hash != scope_hash
+            or recorded.content_hash != expected_binding_hash
+        ):
+            raise OdooDatabaseGenerationConflict(
+                "The reviewed database authority changed; start a fresh review workspace"
+            )
+        return recorded
+
     def _request(
         self,
         owner: WorkspaceAccessContext,

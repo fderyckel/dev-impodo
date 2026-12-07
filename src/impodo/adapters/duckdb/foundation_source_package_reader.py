@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
+from impodo.application.data_version.company_acceptance_receipt import (
+    CompanySourceAcceptanceReceipt,
+)
 from impodo.application.data_version.source_packages import (
     DataVersionSourcePackage,
     SourcePackageCatalog,
@@ -65,7 +68,7 @@ def read_source_package_store(
 
     identity = connection.execute(
         """
-        SELECT data_version_id, project_id, source_package_hash
+        SELECT data_version_id, project_id, source_package_hash, state
           FROM data_version_identity
          WHERE singleton_id = 1
         """
@@ -136,9 +139,7 @@ def read_source_package_store(
             strict=True,
         )
     ):
-        raise MigrationConflictError(
-            "Stored source confirmation hash is inconsistent"
-        )
+        raise MigrationConflictError("Stored source confirmation hash is inconsistent")
     datasets = tuple(
         SourcePackageDataset(
             dataset_id=str(row[0]),
@@ -159,36 +160,91 @@ def read_source_package_store(
     try:
         company_scope = (
             OdooSourceCompanyScopeReference.from_json(str(state[6]))
-            if state[6] is not None else None
+            if state[6] is not None
+            else None
         )
     except (ValueError, TypeError) as error:
-        raise MigrationConflictError("Stored source company choice is invalid") from error
+        raise MigrationConflictError(
+            "Stored source company choice is invalid"
+        ) from error
+    state_value = SourcePackageState(str(state[1]))
+    acceptance = (
+        read_company_acceptance_receipt(
+            connection,
+            revision=int(state[0]),
+            package_hash=str(state[3]),
+            frozen_at=str(state[5]),
+        )
+        if company_scope is not None and state_value is SourcePackageState.FROZEN
+        else None
+    )
     package = DataVersionSourcePackage(
         data_version_id=expected_data_version_id,
         project_id=expected_project_id,
         revision=int(state[0]),
         origin=SourcePackageOrigin(str(state[2])),
-        state=SourcePackageState(str(state[1])),
+        state=state_value,
         files=files,
         catalogs=catalogs,
         configurations=configurations,
         datasets=datasets,
         odoo_company_scope=company_scope,
+        company_acceptance=acceptance,
         updated_at=datetime.fromisoformat(str(state[4])),
         frozen_at=(
-            datetime.fromisoformat(str(state[5]))
-            if state[5] is not None
-            else None
+            datetime.fromisoformat(str(state[5])) if state[5] is not None else None
         ),
     )
     computed_hash = package.content_hash
     if computed_hash != str(state[3]) or (
         identity[2] is not None and computed_hash != str(identity[2])
     ):
-        raise MigrationConflictError(
-            "Stored source package hash is inconsistent"
-        )
+        raise MigrationConflictError("Stored source package hash is inconsistent")
+    if company_scope is not None and (
+        identity[3] != state_value.value
+        or identity[2] != (computed_hash if state_value is SourcePackageState.FROZEN else None)
+    ):
+        raise MigrationConflictError("Stored company source acceptance identity is inconsistent")
     return package
+
+
+def read_company_acceptance_receipt(
+    connection,
+    *,
+    revision: int,
+    package_hash: str,
+    frozen_at: str,
+) -> CompanySourceAcceptanceReceipt:
+    """Reopen exactly one immutable source-store freeze event and its receipt."""
+    rows = connection.execute(
+        """SELECT detail_json, occurred_at FROM source_package_event
+             WHERE revision = ? AND event_type = 'SOURCE_PACKAGE_FROZEN'
+             LIMIT 2""",
+        [revision],
+    ).fetchall()
+    if len(rows) != 1 or str(rows[0][1]) != frozen_at:
+        raise MigrationConflictError(
+            "Frozen company source has no unique acceptance event"
+        )
+    try:
+        detail = _json_mapping(str(rows[0][0]))
+        receipt = CompanySourceAcceptanceReceipt.from_dict(
+            detail.get("company_acceptance")
+        )
+        if (
+            detail
+            != {
+                "package_hash": package_hash,
+                "company_acceptance": receipt.to_dict(),
+                "request_hash": receipt.request_hash,
+            }
+            or receipt.package_hash != package_hash
+            or receipt.package_revision + 1 != revision
+        ):
+            raise MigrationConflictError("Stored company acceptance receipt is inconsistent")
+        return receipt
+    except (TypeError, ValueError) as error:
+        raise MigrationConflictError("Stored company acceptance receipt is invalid") from error
 
 
 def _json_mapping(value: str) -> dict[str, object]:

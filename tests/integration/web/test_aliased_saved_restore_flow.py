@@ -51,6 +51,7 @@ from impodo.domain.workspace.contracts import OdooModelSummary, SchemaModel
 from impodo.domain.workspace.transfer_identity_aliases import (
     DestinationIdentityAliasRule,
     ProtectedIdentityAliasRulesReference,
+    identity_alias_token,
 )
 from impodo.domain.workspace.workbench import OdooConnectionMode
 from impodo.web.app import create_local_app
@@ -67,6 +68,22 @@ REFERENCE = "x.alias_reference"
 RELATION = "x_alias_reference_id"
 SOURCE_REFERENCE = "Clean source reference"
 DESTINATION_REFERENCE = "Existing target reference"
+REFERENCE_REGION = "x_region"
+SOURCE_REGION = "Clean source region"
+DESTINATION_REGION = "Existing target region"
+
+
+def _alias_rule(composite=False):
+    fields = ("name", REFERENCE_REGION) if composite else ("name",)
+    source = (SOURCE_REFERENCE, SOURCE_REGION) if composite else (SOURCE_REFERENCE,)
+    destination = (DESTINATION_REFERENCE, DESTINATION_REGION) if composite else (DESTINATION_REFERENCE,)
+    return DestinationIdentityAliasRule(
+        REFERENCE, fields, (ValueMapping(identity_alias_token(source), identity_alias_token(destination)),),
+    )
+
+
+def _destination_reference(composite=False):
+    return {"name": DESTINATION_REFERENCE, **({REFERENCE_REGION: DESTINATION_REGION} if composite else {})}
 
 
 def _metadata(workspace, schema):
@@ -123,7 +140,7 @@ def _metadata(workspace, schema):
 
 
 class _Session:
-    def __init__(self, request, now, *, duplicate_root=False):
+    def __init__(self, request, now, *, duplicate_root=False, composite=False):
         child = request.model == "res.partner"
         ids, names = (
             ((11, 12), ("Alice", "Alice") if duplicate_root else ("Alice", "Bob")) if child else ((7,), (SOURCE_REFERENCE,))
@@ -132,7 +149,10 @@ class _Session:
             first_row_ordinal=1,
             odoo_ids=ids,
             write_dates=(now,) * len(ids),
-            columns=(OdooCaptureValueColumn("name", "char", names),),
+            columns=(
+                OdooCaptureValueColumn("name", "char", names),
+                *((OdooCaptureValueColumn(REFERENCE_REGION, "char", (SOURCE_REGION,)),) if composite and not child else ()),
+            ),
             relationships=(
                 OdooCaptureRelationshipColumn(
                     RELATION, "many2one", REFERENCE, ((7,), (7,))
@@ -170,21 +190,22 @@ class _Session:
 
 
 class _Gateway(_BrowserOdooCaptureGateway):
-    def __init__(self, workspace_state, schema, *, duplicate_root=False):
+    def __init__(self, workspace_state, schema, *, duplicate_root=False, composite=False):
         super().__init__(workspace_state, schema)
         self.duplicate_root = duplicate_root
+        self.composite = composite
 
     def probe_schema(self, request, context, *, cancellation=None):
         return _metadata(self.workspace_state, self.schema)
 
     def open_capture(self, request, context, *, cancellation=None):
-        return _Session(request, self.now, duplicate_root=self.duplicate_root)
+        return _Session(request, self.now, duplicate_root=self.duplicate_root, composite=self.composite)
 
     def count_matching(self, request, context, *, limit, cancellation=None):
         return 2 if request.model == "res.partner" else 1
 
     def scan_origins(self, request, context, *, cancellation=None, observe_page=None):
-        page = _Session(request, self.now, duplicate_root=self.duplicate_root).page
+        page = _Session(request, self.now, duplicate_root=self.duplicate_root, composite=self.composite).page
         if observe_page:
             observe_page(page.row_count, page.response_bytes)
         return (page.origin_batch,)
@@ -218,7 +239,7 @@ class _Writer(restore_fixture._RestoreOdoo):
 
 
 class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
-    def _capture(self, major, mode, *, unreviewed_leaf=False, duplicate_root=False):
+    def _capture(self, major, mode, *, unreviewed_leaf=False, duplicate_root=False, composite=False):
         context = self.app.state.context
         actor = resolve_local_actor(context)
         state, schema = self._registered_remote_schema_workspace()
@@ -270,8 +291,15 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
             exportable=True,
         )
         reference_fields = fields
+        if composite:
+            reference_fields = tuple(
+                replace(field, stored=True, searchable=True, company_dependent=False, related=False)
+                if field.name == "name" else field for field in fields
+            )
+            key = next(field for field in reference_fields if field.name == "name")
+            reference_fields = (*reference_fields, replace(key, name=REFERENCE_REGION, label="Region"))
         if unreviewed_leaf:
-            reference_fields = (*fields, replace(relation, name="x_optional_contact_id", relation="res.partner", required=False))
+            reference_fields = (*reference_fields, replace(relation, name="x_optional_contact_id", relation="res.partner", required=False))
         schema = replace(
             schema,
             connection_mode=mode.value,
@@ -333,7 +361,7 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
                     if model == "res.partner"
                     else "reference_setup",
                     "model": model,
-                    "field_names": "name",
+                    "field_names": ["name", REFERENCE_REGION] if composite and model == REFERENCE else "name",
                     "include_archived": "",
                     "page_size": "100",
                 },
@@ -346,7 +374,7 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
             authorization_receipt=identity.authorization,
         )
         publication = context.odoo_capture_publication.publish(
-            state.workspace_id, _Gateway(state, schema, duplicate_root=duplicate_root), actor=actor
+            state.workspace_id, _Gateway(state, schema, duplicate_root=duplicate_root, composite=composite), actor=actor
         )
         context.data_version_source_projection.accept_odoo_capture(
             state.workspace_id,
@@ -368,7 +396,7 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
         )
         return definition, version, schema
 
-    def _profile(self, definition, mode):
+    def _profile(self, definition, mode, *, composite=False):
         context = self.app.state.context
         profile = restore_fixture.SavedOdooRestoreFlowTests._profile(
             self, definition, mode
@@ -377,7 +405,7 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
             profile,
             settings_json=canonical_json(
                 {
-                    "keys": {"res.partner": ["name"], REFERENCE: ["name"]},
+                    "keys": {"res.partner": ["name"], REFERENCE: _alias_rule(composite).key_fields},
                     "scopes": {},
                     "rules": {},
                     "defaults": {},
@@ -392,13 +420,7 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
         reference = context.destination_identity_aliases.put_rules(
             definition.project_id,
             owner_key=saved_identity_alias_rule_owner(profile, definition),
-            values=(
-                DestinationIdentityAliasRule(
-                    REFERENCE,
-                    ("name",),
-                    (ValueMapping(SOURCE_REFERENCE, DESTINATION_REFERENCE),),
-                ),
-            ),
+            values=(_alias_rule(composite),),
         )
         profile = replace(
             profile,
@@ -413,12 +435,12 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
             profile, expected_revision=None
         )
 
-    def _destination(self, major, mode, source_schema):
+    def _destination(self, major, mode, source_schema, *, composite=False):
         context = self.app.state.context
         original_identity = context.read_identity_probe
         state = {"adapter": None, "writer_count": 0}
         records = {
-            (REFERENCE, 901): {"name": DESTINATION_REFERENCE},
+            (REFERENCE, 901): _destination_reference(composite),
             ("res.partner", 40): {"name": "Target only", RELATION: False},
         }
 
@@ -511,12 +533,21 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
                 ):
                     self._assert_imported_alias_restore(major, mode, Path(directory))
 
-    def _assert_imported_alias_restore(self, major, mode, root):
-        definition, version, schema = self._capture(major, mode)
+    def test_imported_composite_alias_profiles_restore_and_repeat_offline(self):
+        for major in (19, 20):
+            for mode in (OdooConnectionMode.LOCAL, OdooConnectionMode.REMOTE):
+                with (
+                    self.subTest(major=major, mode=mode),
+                    tempfile.TemporaryDirectory() as directory,
+                ):
+                    self._assert_imported_alias_restore(major, mode, Path(directory), composite=True)
+
+    def _assert_imported_alias_restore(self, major, mode, root, *, composite=False):
+        definition, version, schema = self._capture(major, mode, composite=composite)
         original_app = self.app
         original_context = original_app.state.context
         actor = resolve_local_actor(original_context)
-        profile = self._profile(definition, mode)
+        profile = self._profile(definition, mode, composite=composite)
         # Simulate a locally remembered access reference. It must never travel.
         profile = original_context.saved_odoo_data.repository.save_restore_profile(
             replace(profile, credential_workspace_id=version.workspace_id),
@@ -623,13 +654,7 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
                 new_ref,
                 owner_key=saved_identity_alias_rule_owner(imported_profile, imported),
             ),
-            (
-                DestinationIdentityAliasRule(
-                    REFERENCE,
-                    ("name",),
-                    (ValueMapping(SOURCE_REFERENCE, DESTINATION_REFERENCE),),
-                ),
-            ),
+            (_alias_rule(composite),),
         )
         self.assertIsNone(
             new_secrets.get(f"{definition.project_id}:protected:project-evidence-v1")
@@ -639,7 +664,7 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
         )
         self.app = independent
         try:
-            state, records, adapters = self._destination(major, mode, schema)
+            state, records, adapters = self._destination(major, mode, schema, composite=composite)
             with patch.object(
                 destination,
                 "source_capture_factory",
@@ -666,7 +691,7 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
                 current = state["adapter"].records
                 self.assertEqual(len(current), 4)
                 self.assertEqual(
-                    current[REFERENCE, 901], {"name": DESTINATION_REFERENCE}
+                    current[REFERENCE, 901], _destination_reference(composite)
                 )
                 self.assertEqual(current["res.partner", 40], records["res.partner", 40])
                 links = [

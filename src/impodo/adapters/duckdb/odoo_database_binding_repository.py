@@ -234,8 +234,25 @@ class DuckDbOdooDatabaseBindingRepository:
         require_uuid(project_id, "project_id")
         require_hash(scope_hash, "scope_hash")
         with self._connect() as connection:
-            row = connection.execute(
-                """SELECT b.binding_json, b.content_hash, c.generation_hash, c.generation,
+            return self._workspace_binding_status_in_transaction(
+                connection,
+                workspace_id,
+                project_id,
+                role,
+                scope_hash,
+            )
+
+    @classmethod
+    def _workspace_binding_status_in_transaction(
+        cls,
+        connection: duckdb.DuckDBPyConnection,
+        workspace_id: str,
+        project_id: str,
+        role: OdooDatabaseBindingRole,
+        scope_hash: str,
+    ) -> tuple[OdooDatabaseBinding | None, str | None]:
+        row = connection.execute(
+            """SELECT b.binding_json, b.content_hash, c.generation_hash, c.generation,
                           g.generation_json, g.content_hash,
                           (SELECT MAX(newer.generation) FROM odoo_database_generation newer
                            WHERE newer.organization_id = b.organization_id AND newer.scope_hash = b.scope_hash)
@@ -245,16 +262,16 @@ class DuckDbOdooDatabaseBindingRepository:
                    LEFT JOIN odoo_database_generation g
                      ON g.organization_id = c.organization_id AND g.scope_hash = c.scope_hash AND g.generation = c.generation
                    WHERE b.workspace_id = ? AND b.project_id = ? AND b.role = ? AND b.scope_hash = ?""",
-                [
-                    workspace_id,
-                    project_id,
-                    OdooDatabaseBindingRole(role).value,
-                    scope_hash,
-                ],
-            ).fetchone()
+            [
+                workspace_id,
+                project_id,
+                OdooDatabaseBindingRole(role).value,
+                scope_hash,
+            ],
+        ).fetchone()
         if row is None:
             return None, None
-        binding = self._binding((row[0], row[1]))
+        binding = cls._binding((row[0], row[1]))
         if (
             binding.workspace_id != workspace_id
             or binding.project_id != project_id
@@ -268,7 +285,7 @@ class DuckDbOdooDatabaseBindingRepository:
             raise OdooDatabaseBindingError(
                 "The current database generation authority is incomplete"
             )
-        current = self._generation((row[4], row[5]))
+        current = cls._generation((row[4], row[5]))
         if (
             current.organization_id != binding.organization_id
             or current.scope_hash != scope_hash
@@ -279,6 +296,53 @@ class DuckDbOdooDatabaseBindingRepository:
                 "The current database generation authority is inconsistent"
             )
         return binding, current.generation_hash
+
+    @classmethod
+    def fence_current_binding(
+        cls,
+        connection: duckdb.DuckDBPyConnection,
+        *,
+        workspace_id: str,
+        project_id: str,
+        role: OdooDatabaseBindingRole,
+        scope_hash: str,
+        organization_id: str,
+        expected_binding_hash: str,
+        expected_generation_hash: str,
+    ) -> None:
+        """Check one exact authority and serialize its acceptance with reset declarations.
+
+        The caller owns the registry transaction. The unchanged pointer write
+        makes a concurrent reset conflict atomically rather than merely reading
+        a snapshot that could be superseded just before an intent is reserved.
+        """
+        binding, current = cls._workspace_binding_status_in_transaction(
+            connection,
+            workspace_id,
+            project_id,
+            role,
+            scope_hash,
+        )
+        if (
+            binding is None
+            or binding.organization_id != organization_id
+            or binding.content_hash != expected_binding_hash
+            or binding.generation_hash != expected_generation_hash
+            or current != expected_generation_hash
+        ):
+            raise OdooDatabaseGenerationConflict(
+                "The source database authority changed; review the source again"
+            )
+        changed = connection.execute(
+            """UPDATE odoo_database_generation_current SET generation_hash = generation_hash
+                 WHERE organization_id = ? AND scope_hash = ? AND generation_hash = ?
+                 RETURNING generation_hash""",
+            [organization_id, scope_hash, expected_generation_hash],
+        ).fetchone()
+        if changed != (expected_generation_hash,):
+            raise OdooDatabaseGenerationConflict(
+                "The source database authority changed; review the source again"
+            )
 
     def assert_current(
         self,

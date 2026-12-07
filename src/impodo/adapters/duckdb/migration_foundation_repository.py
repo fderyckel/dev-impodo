@@ -7,6 +7,7 @@ from impodo.application.data_version.source_packages import (
     WorkspaceSourceProjection,
 )
 
+from .foundation_company_acceptance import FoundationCompanyAcceptanceCommands
 from .foundation_data_version_commands import FoundationDataVersionCommands
 from .foundation_data_version_records import FoundationDataVersionRecords
 from .foundation_migration_run_commands import FoundationMigrationRunCommands
@@ -30,6 +31,7 @@ class MigrationFoundationRepository(
     FoundationMigrationRunRecords,
     FoundationWorkspaceRecords,
     FoundationDataVersionCommands,
+    FoundationCompanyAcceptanceCommands,
     FoundationMigrationRunCommands,
     FoundationWorkspaceCommands,
     FoundationOperationIntents,

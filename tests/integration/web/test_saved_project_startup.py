@@ -129,9 +129,13 @@ class SavedProjectStartupTests(unittest.TestCase):
             before = _saved_rows(root)
             if historical_registry:
                 with duckdb.connect(str(root / "registry.duckdb")) as connection:
-                    # Model an actual v2 registry: v4 capture recovery and v5
-                    # database authority tables did not exist in that layout.
+                    # Model actual v2: later capture recovery, database
+                    # authority, and retirement tables did not exist.
                     for table in (
+                        "company_transfer_group_revision",
+                        "company_transfer_group",
+                        "company_transfer_group_identity",
+                        "saved_odoo_version_retirement",
                         "saved_odoo_capture_operation",
                         "saved_odoo_source_binding",
                         "odoo_workspace_database_binding",
@@ -203,6 +207,8 @@ class SavedProjectStartupTests(unittest.TestCase):
                                     (2, 3, "saved-odoo-restore-profile-v3"),
                                     (3, 4, "saved-odoo-capture-recovery-v4"),
                                     (4, 5, "odoo-database-generation-authority-v5"),
+                                    (5, 6, "saved-odoo-version-retirement-v6"),
+                                    (6, 7, "company-transfer-group-draft-v7"),
                                 ]
                                 if historical_registry and path.name == "registry.duckdb"
                                 else [(1, 2, "odoo-source-company-scope-v2")]

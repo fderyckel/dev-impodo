@@ -78,12 +78,13 @@
                 <input type="hidden" name="destination_handling" value="{{ row.dataset.dataset_id }}::{{ row.destination_handling }}">
                 <p class="matching-fixed-outcome" role="status"><strong>{% if row.destination_handling_locked_reason == 'match_existing' %}Use existing destination records only{% elif row.destination_handling_locked_reason == 'preserve_linked' %}Keep linked value{% endif %}</strong></p>
               {% else %}
-                <label for="destination-handling-{{ row_index }}"><span>Missing-record policy</span><small>Choose what happens when an identity is not in the destination</small></label>
+                <label for="destination-handling-{{ row_index }}"><span>{% if hierarchical_identity %}Hierarchy policy{% else %}Missing-record policy{% endif %}</span><small>{% if hierarchical_identity %}Choose what happens to matching hierarchy records{% else %}Choose what happens when an identity is not in the destination{% endif %}</small></label>
                 <select id="destination-handling-{{ row_index }}" name="destination_handling" required>
                   <option value="{{ row.dataset.dataset_id }}::reference_only" {% if row.destination_handling == 'reference_only' %}selected{% endif %}>Use only to match linked destination records</option>
                   <option value="{{ row.dataset.dataset_id }}::reuse_only" {% if row.destination_handling == 'reuse_only' %}selected{% endif %}>Reuse existing destination records only</option>
                   {% if hierarchical_identity %}
                     <option value="{{ row.dataset.dataset_id }}::reuse_or_create" {% if row.destination_handling == 'reuse_or_create' %}selected{% endif %}>Reuse existing; create missing hierarchy records</option>
+                    <option value="{{ row.dataset.dataset_id }}::update_existing_hierarchy" {% if row.destination_handling == 'update_existing_hierarchy' %}selected{% endif %}>Update existing hierarchy values only</option>
                   {% else %}
                     <option value="{{ row.dataset.dataset_id }}::reuse_or_create" {% if row.destination_handling == 'reuse_or_create' %}selected{% endif %}>Reuse existing; create identity and required values only</option>
                     <option value="{{ row.dataset.dataset_id }}::transfer" {% if row.destination_handling == 'transfer' %}selected{% endif %}>Transfer missing records using selected fields</option>
@@ -91,7 +92,7 @@
                 </select>
               {% endif %}
               {% if row.destination_handling_locked_reason == 'match_existing' %}<small>Fixed by the Stage 2 “Use existing destination records only” decision.</small>{% elif row.destination_handling_locked_reason == 'preserve_linked' %}<small>Fixed by the Stage 2 “Keep linked value” decision.</small>{% endif %}
-              <small>{% if hierarchical_identity %}{% if row.destination_handling == 'reuse_or_create' %}Impodo reuses matching records unchanged and prepares missing ancestors before their children, using identity and required values only.{% else %}Every captured record must already exist in the same hierarchy. Impodo reuses each record unchanged.{% endif %}{% elif row.destination_handling == 'reference_only' %}Impodo checks only records referenced by the data being transferred. It will not create or update this record type.{% elif row.destination_handling == 'reuse_only' %}Every captured source identity must already exist exactly once in the destination. Impodo will not prepare creates for this record type.{% elif row.destination_handling == 'reuse_or_create' %}A matching destination record is reused unchanged. Otherwise, Impodo prepares only the identity and required values; unsafe or incomplete required values remain a named decision.{% else %}Existing identities are reused; missing records may be created from the selected fields after transfer review.{% endif %}</small>
+              <small>{% if hierarchical_identity %}{% if row.destination_handling == 'reuse_or_create' %}Impodo reuses matching records unchanged and prepares missing ancestors before their children, using identity and required values only.{% elif row.destination_handling == 'update_existing_hierarchy' %}Every captured record must match exactly. Only non-identity scalar fields may change; parent links, identities and other relationships are preserved.{% else %}Every captured record must already exist in the same hierarchy. Impodo reuses each record unchanged.{% endif %}{% elif row.destination_handling == 'reference_only' %}Impodo checks only records referenced by the data being transferred. It will not create or update this record type.{% elif row.destination_handling == 'reuse_only' %}Every captured source identity must already exist exactly once in the destination. Impodo will not prepare creates for this record type.{% elif row.destination_handling == 'reuse_or_create' %}A matching destination record is reused unchanged. Otherwise, Impodo prepares only the identity and required values; unsafe or incomplete required values remain a named decision.{% else %}Existing identities are reused; missing records may be created from the selected fields after transfer review.{% endif %}</small>
             </div>
 
             {% if row.governed_identity %}
@@ -181,17 +182,30 @@
                 </div>
               {% endif %}
             {% endif %}
-            {% if (row.destination_handling in ['reference_only', 'reuse_only'] and row.selected_keys|length == 1 and not row.selected_scopes and not hierarchical_identity) or row.identity_alias_present %}
+            {% if (row.destination_handling in ['reference_only', 'reuse_only'] and row.identity_alias_eligible) or row.identity_alias_present %}
               <details class="matching-technical-details" {% if row.identity_alias_present or identity_alias_evidence_error %}open{% endif %}>
                 <summary>Use different destination values</summary>
-                <p>Use an exact destination value when a linked record has a different name or code. This record type must use one identifier and existing destination records only. Impodo checks each destination value before accepting the mapping.</p>
-                  {% for alias in row.identity_alias_rows %}
+                <p>Use exact destination values when a linked record has different identifiers. Only existing destination records can be mapped.</p>
+                {% if row.identity_alias_key_fields %}
+                  <input type="hidden" name="{{ row.identity_alias_prefix }}_key_fields" value="{{ row.identity_alias_key_order }}">
+                  {% if not row.identity_alias_eligible %}<p class="hint">Check the new matching fields first. Clear these mappings or restore their reviewed field order.</p>{% endif %}
+                {% endif %}
+                {% for alias in row.identity_alias_rows %}
+                  {% if row.identity_alias_key_fields %}
+                    {% for component in alias.components %}
+                    <div class="form-grid">
+                      <label>Source {{ row.identity_alias_component_labels[component.index] }}<input name="{{ row.identity_alias_prefix }}_source_{{ alias.index }}_{{ component.index }}" value="{{ component.source_value }}" maxlength="10000" autocomplete="off"></label>
+                      <label>Destination {{ row.identity_alias_component_labels[component.index] }}<input name="{{ row.identity_alias_prefix }}_target_{{ alias.index }}_{{ component.index }}" value="{{ component.target_value }}" maxlength="10000" autocomplete="off"></label>
+                    </div>
+                    {% endfor %}
+                  {% else %}
                     <div class="form-grid">
                       <label>Source value<input name="{{ row.identity_alias_prefix }}_source_{{ alias.index }}" value="{{ alias.source_value }}" maxlength="10000" autocomplete="off"></label>
                       <label>Destination value<input name="{{ row.identity_alias_prefix }}_target_{{ alias.index }}" value="{{ alias.target_value }}" maxlength="10000" autocomplete="off"></label>
                     </div>
-                  {% endfor %}
-                  <small>Choose Check destination matches to check and save these mappings. Clear both values to remove a mapping. Linked destination records remain unchanged.</small>
+                  {% endif %}
+                {% endfor %}
+                <small>Choose Check destination matches to check and save these mappings. Clear all values to remove a mapping. Linked destination records remain unchanged.</small>
               </details>
             {% endif %}
             <details class="matching-technical-details">

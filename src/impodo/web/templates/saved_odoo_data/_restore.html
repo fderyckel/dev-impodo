@@ -61,15 +61,27 @@
                 <label>Match within<select name="scope__{{ row.model }}"><option value="">All records</option>{% for field in row.scope_fields %}<option value="{{ field.name }}" {% if field.name == values.get('scope__' ~ row.model, row.selected_scope) %}selected{% endif %}>{{ field.label }}</option>{% endfor %}</select><small>Each linked parent or company must already match one destination record.</small></label>
               {% endif %}
               {% if row.identity_alias_eligible or row.identity_alias_present %}
-                <details {% if row.identity_alias_present or identity_alias_problem|default(none) or values.get(row.identity_alias_prefix ~ '_source_0', '') or values.get(row.identity_alias_prefix ~ '_target_0', '') %}open{% endif %}>
+                <details {% if row.identity_alias_present or identity_alias_problem|default(none) or values.get(row.identity_alias_prefix ~ '_source_0', '') or values.get(row.identity_alias_prefix ~ '_target_0', '') or values.get(row.identity_alias_prefix ~ '_key_fields', '') %}open{% endif %}>
                   <summary>Use different destination values</summary>
-                  <p>Match linked setup records by an exact destination name or code. This applies only to existing destination records using one identifier. It does not rename or update those records.</p>
+                  <p>Use exact destination identifiers for linked setup records. Only existing destination records can be mapped.</p>
+                  {% if row.identity_alias_key_fields %}
+                    <input type="hidden" name="{{ row.identity_alias_prefix }}_key_fields" value="{{ row.identity_alias_key_order }}">
+                    {% if row.identity_alias_key_fields != row.selected %}<p class="hint">Check the new matching fields first. Clear these mappings or restore their reviewed field order.</p>{% endif %}
+                  {% endif %}
                   {% for alias in row.identity_alias_rows %}
-                    {% set alias_source = row.identity_alias_prefix ~ '_source_' ~ alias.index %}
-                    {% set alias_target = row.identity_alias_prefix ~ '_target_' ~ alias.index %}
-                    <div class="form-grid"><label>Source value<input name="{{ alias_source }}" value="{{ values.get(alias_source, alias.source_value) }}" maxlength="10000" autocomplete="off"></label><label>Destination value<input name="{{ alias_target }}" value="{{ values.get(alias_target, alias.target_value) }}" maxlength="10000" autocomplete="off"></label></div>
+                    {% if row.identity_alias_key_fields %}
+                      {% for component in alias.components %}
+                        {% set alias_source = row.identity_alias_prefix ~ '_source_' ~ alias.index ~ '_' ~ component.index %}
+                        {% set alias_target = row.identity_alias_prefix ~ '_target_' ~ alias.index ~ '_' ~ component.index %}
+                        <div class="form-grid"><label>Source {{ row.identity_alias_component_labels[component.index] }}<input name="{{ alias_source }}" value="{{ values.get(alias_source, component.source_value) }}" maxlength="10000" autocomplete="off"></label><label>Destination {{ row.identity_alias_component_labels[component.index] }}<input name="{{ alias_target }}" value="{{ values.get(alias_target, component.target_value) }}" maxlength="10000" autocomplete="off"></label></div>
+                      {% endfor %}
+                    {% else %}
+                      {% set alias_source = row.identity_alias_prefix ~ '_source_' ~ alias.index %}
+                      {% set alias_target = row.identity_alias_prefix ~ '_target_' ~ alias.index %}
+                      <div class="form-grid"><label>Source value<input name="{{ alias_source }}" value="{{ values.get(alias_source, alias.source_value) }}" maxlength="10000" autocomplete="off"></label><label>Destination value<input name="{{ alias_target }}" value="{{ values.get(alias_target, alias.target_value) }}" maxlength="10000" autocomplete="off"></label></div>
+                    {% endif %}
                   {% endfor %}
-                  <small>Check the destination to validate and remember these choices. Clear both values to remove a mapping.</small>
+                  <small>Check the destination to validate and remember these choices. Clear all values to remove a mapping.</small>
                 </details>
               {% endif %}
             </div>

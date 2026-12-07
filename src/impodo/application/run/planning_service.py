@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 
+from impodo.application.data_version.company_acceptance_receipt import (
+    MULTI_COMPANY_ACCEPTED_SOURCE_MESSAGE,
+)
 from impodo.application.data_version.service import DataVersionService
 from impodo.application.data_version.source_packages import (
     DataVersionDatasetView,
@@ -386,6 +389,8 @@ class MigrationRunPlanningService:
     def _package_selection(
         package: DataVersionSourcePackage,
     ) -> DataVersionDatasetView:
+        if package.odoo_company_scope is not None:
+            raise MigrationRunPlanningError(MULTI_COMPANY_ACCEPTED_SOURCE_MESSAGE)
         datasets = tuple(item.to_mapping_dataset() for item in package.datasets)
         return DataVersionDatasetView(
             data_version_id=package.data_version_id,

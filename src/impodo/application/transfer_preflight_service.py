@@ -141,6 +141,8 @@ class TransferPreflightService:
                     or fresh.source_column_keys != prior.source_column_keys
                     or fresh.source_row_count != item.source_row_count
                     or fresh.source_distinct_key_count != prior.source_distinct_key_count
+                    or fresh.hierarchy_update_only != prior.hierarchy_update_only
+                    or item.hierarchy_update_only != fresh.hierarchy_update_only
                 ):
                     blockers.add("DESTINATION_MATCH_KEY_DRIFT")
                 if (
@@ -353,7 +355,7 @@ def _restored_field_name(plan: OdooRestorePlan | None, name: str) -> str:
 def _effective_write_fields(item: DestinationModelMatch, plan: OdooRestorePlan | None = None) -> tuple[str, ...]:
     """Return the exact fields the approved model policy could write."""
 
-    if item.hierarchical_identity and not item.destination_create_key_count:
+    if item.hierarchical_identity and not item.hierarchy_update_only and not item.destination_create_key_count:
         return ()
     if item.destination_handling not in DESTINATION_CREATE_ONLY_HANDLINGS:
         return tuple(sorted(_restored_field_name(plan, name) for name in item.compatible_fields))

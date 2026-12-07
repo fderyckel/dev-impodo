@@ -476,6 +476,8 @@ stages:
       - src/impodo/web/routers/saved_odoo_data.py::build_saved_odoo_data_router
       - src/impodo/application/odoo_saved_data_comparison.py::SavedOdooVersionComparisonService
       - src/impodo/application/odoo_saved_data_retention.py::saved_version_retention_impact
+      - src/impodo/application/odoo_saved_data_retention.py::retire_saved_version
+      - src/impodo/domain/odoo_saved_data_retention.py::SavedOdooVersionRetirement
       - src/impodo/web/composition/saved_odoo_data.py::saved_capture_access
       - src/impodo/web/composition/saved_odoo_restore.py::restore_saved_odoo_data
       - src/impodo/domain/odoo_saved_data.py::saved_identity_alias_rule_owner

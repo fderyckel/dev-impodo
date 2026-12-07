@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
+import duckdb
+
 from impodo.application.data_version.source_packages import (
     DataVersionSourcePackage,
     SourcePackageState,
@@ -12,6 +14,7 @@ from impodo.domain.project.foundation import (
     FaultInjector,
     MigrationConflictError,
     MigrationNotFoundError,
+    MigrationOperationIntent,
     MigrationOperationKind,
     MigrationOperationState,
     require_revision,
@@ -24,6 +27,7 @@ from ...domain.data_version.models import (
     DataVersion,
     DataVersionState,
 )
+from .foundation_data_version_records import retire_replaced_company_acceptances
 from .foundation_repository_mixin import FoundationRepositoryMixin
 
 
@@ -184,6 +188,13 @@ class FoundationDataVersionCommands(FoundationRepositoryMixin):
         saved = self.get_source_package(package.data_version_id)
         if saved is None:
             raise MigrationConflictError("Source package was not persisted")
+        if package.odoo_company_scope is not None:
+            # The source CAS proved that an older draft could not have frozen.
+            # Retire only its stale reserved acceptance, never a frozen result.
+            with self._registry_transactions.transaction() as connection:
+                retire_replaced_company_acceptances(
+                    connection, package.data_version_id, package.revision,
+                )
         return saved
 
     def freeze_source_package(
@@ -240,65 +251,73 @@ class FoundationDataVersionCommands(FoundationRepositoryMixin):
             actor=actor,
         )
         self._fault(fault, "STORE_CREATED")
-        with self.database.connect(self.registry_path) as connection:
-            connection.begin()
-            try:
-                row = connection.execute(
-                    """
+        with self._registry_transactions.transaction() as connection:
+            self._commit_source_freeze(connection, data_version, intent, actor=actor)
+        self._fault(fault, "REGISTRY_COMMITTED")
+        frozen = self.get_source_package(data_version_id)
+        if frozen is None:
+            raise MigrationConflictError("Frozen source package is missing")
+        return frozen
+
+    def _commit_source_freeze(
+        self,
+        connection: duckdb.DuckDBPyConnection,
+        data_version: DataVersion,
+        intent: MigrationOperationIntent,
+        *,
+        actor: Actor,
+    ) -> None:
+        """Commit the same registry freeze for ordinary and company sources."""
+        stored = dict(intent.detail)
+        data_version_id = data_version.data_version_id
+        row = connection.execute(
+            """
                     SELECT state, source_package_hash, optimistic_revision
                       FROM data_version WHERE data_version_id = ?
                     """,
-                    [data_version_id],
-                ).fetchone()
-                expected = expected_data_version_revision
-                if row == (DataVersionState.DRAFT.value, None, expected):
-                    connection.execute(
-                        """
+            [data_version_id],
+        ).fetchone()
+        expected = self._integer(intent.expected_revision, "DataVersion revision")
+        if row == (DataVersionState.DRAFT.value, None, expected):
+            connection.execute(
+                """
                         UPDATE data_version
                            SET state = 'FROZEN', source_package_hash = ?,
                                optimistic_revision = ?, updated_at = ?,
                                frozen_at = ?
                          WHERE data_version_id = ?
                         """,
-                        [
-                            stored["package_hash"],
-                            expected + 1,
-                            stored["frozen_at"],
-                            stored["frozen_at"],
-                            data_version_id,
-                        ],
-                    )
-                    self._insert_event(
-                        connection,
-                        project_id=data_version.project_id,
-                        aggregate_kind="DATA_VERSION",
-                        aggregate_id=data_version_id,
-                        aggregate_revision=expected + 1,
-                        event_type="DATA_VERSION_SOURCE_PACKAGE_FROZEN",
-                        detail={"package_hash": stored["package_hash"]},
-                        actor=actor,
-                        occurred_at=datetime.fromisoformat(str(stored["frozen_at"])),
-                    )
-                elif row != (
-                    DataVersionState.FROZEN.value,
+                [
                     stored["package_hash"],
                     expected + 1,
-                ):
-                    raise MigrationConflictError(
-                        "DataVersion changed before source acceptance"
-                    )
-                self._commit_intent(
-                    connection,
-                    operation_id,
-                    stage="SOURCE_PACKAGE_FROZEN",
-                    result={"data_version_id": data_version_id},
-                )
-                connection.commit()
-            except Exception:
-                connection.rollback()
-                raise
-        self._fault(fault, "REGISTRY_COMMITTED")
-        frozen = self.get_source_package(data_version_id)
-        if frozen is None:
-            raise MigrationConflictError("Frozen source package is missing")
-        return frozen
+                    stored["frozen_at"],
+                    stored["frozen_at"],
+                    data_version_id,
+                ],
+            )
+            event_detail = {"package_hash": stored["package_hash"]}
+            if "company_acceptance" in stored:
+                event_detail["company_acceptance_request_hash"] = intent.request_hash
+            self._insert_event(
+                connection,
+                project_id=data_version.project_id,
+                aggregate_kind="DATA_VERSION",
+                aggregate_id=data_version_id,
+                aggregate_revision=expected + 1,
+                event_type="DATA_VERSION_SOURCE_PACKAGE_FROZEN",
+                detail=event_detail,
+                actor=actor,
+                occurred_at=datetime.fromisoformat(str(stored["frozen_at"])),
+            )
+        elif row != (
+            DataVersionState.FROZEN.value,
+            stored["package_hash"],
+            expected + 1,
+        ):
+            raise MigrationConflictError("DataVersion changed before source acceptance")
+        self._commit_intent(
+            connection,
+            intent.operation_id,
+            stage="SOURCE_PACKAGE_FROZEN",
+            result={"data_version_id": data_version_id},
+        )

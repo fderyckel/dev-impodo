@@ -26,20 +26,22 @@ from impodo.application.data_version.source_snapshots import (
 )
 from impodo.application.shared.artifacts import DataVersionSourceArtifactStore
 from impodo.domain.odoo.company_capture_manifest import (
+    COMPANY_CAPTURE_INTERNAL_ANCHOR,
     COMPANY_CAPTURE_MANIFEST_KEY,
     CompanyCaptureFact,
     CompanyCapturePageReference,
+    CompanyCaptureSchemaReference,
     OdooCompanyCaptureManifest,
+    company_capture_columns,
     company_capture_set_hash,
 )
+from impodo.domain.odoo.company_capture_schema import CompanyCaptureModelSchema
 from impodo.domain.odoo.company_scoped_capture import (
     OdooCompanyScopedCapture,
     OdooCompanyScopedCapturePlan,
 )
 from impodo.domain.odoo_capture import (
     MAX_ODOO_CAPTURE_ROOT_DATASETS,
-    odoo_capture_candidate_type,
-    odoo_column_stable_key,
     odoo_dataset_id,
 )
 from impodo.domain.odoo_database_binding import OdooDatabaseBinding
@@ -55,6 +57,7 @@ from impodo.domain.odoo_source_policy import (
     odoo_source_policy_hash,
 )
 from impodo.domain.project.foundation import MigrationFoundationError, utc_now
+from impodo.domain.serialization import content_hash
 from impodo.domain.shared.access import Actor
 from impodo.domain.source_binding import OdooSourceBinding
 from impodo.domain.source_snapshot import (
@@ -64,11 +67,30 @@ from impodo.domain.source_snapshot import (
 )
 from impodo.domain.workspace.contracts import SourceDatasetColumn
 
-_INTERNAL_ANCHOR = "__impodo_company_capture_row"
-
 
 class CompanyCaptureObservationStore(Protocol):
     """Store typed restricted pages without revealing ids or values to the package."""
+
+    def put_schema(
+        self,
+        project_id: str,
+        publication_id: str,
+        plan_hash: str,
+        snapshot_hash: str,
+        schema: CompanyCaptureModelSchema,
+        *,
+        maximum_bytes: int,
+    ) -> CompanyCaptureSchemaReference: ...
+
+    def read_schema(self, manifest: OdooCompanyCaptureManifest) -> CompanyCaptureModelSchema: ...
+
+    def discard_schema(
+        self,
+        project_id: str,
+        publication_id: str,
+        plan_hash: str,
+        reference: CompanyCaptureSchemaReference,
+    ) -> None: ...
 
     def put(
         self,
@@ -263,7 +285,7 @@ class CompanyCapturePublicationService:
         dataset_id = odoo_dataset_id(
             plan.data_version_id, plan.spec.model, slot="company-group"
         )
-        columns = _columns(plan)
+        columns = company_capture_columns(plan)
         internal_anchor = not plan.spec.shared_fields
         schema = SourceSnapshotSchema.create(
             SourceSnapshotColumn.create(
@@ -322,6 +344,22 @@ class CompanyCapturePublicationService:
                 rule.projection.name for rule in plan.spec.scoped_fields
             )
             relationship_fields = tuple(rule.name for rule in plan.spec.relationships)
+            require_not_cancelled(cancellation)
+            schema_reference = self._observations.put_schema(
+                project_id,
+                publication_id,
+                plan.content_hash,
+                snapshot.logical_hash,
+                result.schema,
+                maximum_bytes=maximum_bytes - candidate.size_bytes,
+            )
+            cleanup.callback(
+                self._observations.discard_schema,
+                project_id,
+                publication_id,
+                plan.content_hash,
+                schema_reference,
+            )
             pages = self._observations.put(
                 project_id,
                 publication_id,
@@ -331,7 +369,7 @@ class CompanyCapturePublicationService:
                 scoped_fields=scoped_fields,
                 relationship_fields=relationship_fields,
                 batch_rows=policy.page_size,
-                maximum_bytes=maximum_bytes - candidate.size_bytes,
+                maximum_bytes=maximum_bytes - candidate.size_bytes - schema_reference.size_bytes,
             )
             cleanup.callback(
                 self._observations.discard,
@@ -354,6 +392,8 @@ class CompanyCapturePublicationService:
                 context_hashes=tuple(proof.context_hash for proof in plan.contexts),
                 context_row_counts=result.context_row_counts,
                 context_digests=result.context_digests,
+                context_high_water_hash=content_hash(result.context_high_water_ids),
+                reviewed_selection=plan.selection,
                 scoped_fields=scoped_fields,
                 relationship_fields=relationship_fields,
                 scalar_rules=tuple(
@@ -367,6 +407,7 @@ class CompanyCapturePublicationService:
                 membership_field=result.membership_field,
                 snapshot_hash=snapshot.logical_hash,
                 snapshot_artifact_hash=snapshot.parquet_sha256,
+                schema=schema_reference,
                 pages=pages,
                 internal_anchor=internal_anchor,
             )
@@ -389,9 +430,7 @@ class CompanyCapturePublicationService:
                     COMPANY_CAPTURE_MANIFEST_KEY: manifest.to_dict(),
                 },
             )
-            return dataset, candidate.size_bytes + sum(
-                page.size_bytes for page in pages
-            )
+            return dataset, candidate.size_bytes + manifest.protected_size_bytes
 
     def _verify_protected(
         self,
@@ -401,6 +440,9 @@ class CompanyCapturePublicationService:
     ) -> None:
         # Independently authenticate stored bytes and compare lossless typed
         # projections before publishing the manifest; never trust a write receipt alone.
+        require_not_cancelled(cancellation)
+        if self._observations.read_schema(manifest) != result.schema:
+            raise MigrationFoundationError("Company protected schema differs from capture")
         for expected, actual in zip_longest(
             _facts(result, cancellation), self._observations.read(manifest)
         ):
@@ -440,32 +482,6 @@ def _require_plan_set(
     return ordered, policy
 
 
-def _columns(plan: OdooCompanyScopedCapturePlan) -> tuple[SourceDatasetColumn, ...]:
-    shared = frozenset(plan.spec.shared_fields)
-    if not shared:
-        # The standard snapshot contract needs a column. An ordinal-only
-        # internal anchor is not an Odoo identity or an ordinary mapping column.
-        return (
-            SourceDatasetColumn(1, _INTERNAL_ANCHOR, "internal-company-row", "integer"),
-        )
-    return tuple(
-        SourceDatasetColumn(
-            index,
-            field.name,
-            odoo_column_stable_key(plan.spec.model, field.name),
-            odoo_capture_candidate_type(field.field_type),
-        )
-        for index, field in enumerate(
-            (
-                rule.projection
-                for rule in plan.spec.scalars
-                if rule.projection.name in shared
-            ),
-            1,
-        )
-    )
-
-
 def _source(plan: OdooCompanyScopedCapturePlan) -> OdooSourceBinding:
     proof = plan.contexts[0]
     policy_hash = odoo_source_policy_hash(plan.odoo_major)
@@ -495,7 +511,11 @@ def _append_shared_rows(
     for batch in batched(result.records, batch_rows):
         require_not_cancelled(cancellation)
         if internal_anchor:
-            values = {_INTERNAL_ANCHOR: tuple(range(offset, offset + len(batch)))}
+            values = {
+                COMPANY_CAPTURE_INTERNAL_ANCHOR: tuple(
+                    range(offset, offset + len(batch))
+                )
+            }
         else:
             rows = tuple(dict(record.shared_values) for record in batch)
             values = {

@@ -357,7 +357,7 @@ class OdooDatabaseBindingRepositoryTests(TestCase):
             )
             self.assertEqual(
                 connection.execute("SELECT version FROM schema_version").fetchone()[0],
-                5,
+                migration_registry.MIGRATION_REGISTRY_VERSION,
             )
             self.assertEqual(
                 connection.execute("SELECT COUNT(*) FROM migration_project").fetchone()[
@@ -415,6 +415,10 @@ class OdooDatabaseBindingRepositoryTests(TestCase):
     def _downgrade_fixture_to_v4(self):
         with self.database.connect(self.database.registry_path) as connection:
             for table in (
+                "company_transfer_group_revision",
+                "company_transfer_group",
+                "company_transfer_group_identity",
+                "saved_odoo_version_retirement",
                 "saved_odoo_source_binding",
                 "odoo_workspace_database_binding",
                 "odoo_database_generation_current",

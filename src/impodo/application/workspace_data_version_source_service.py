@@ -98,6 +98,7 @@ class WorkspaceDataVersionSourceService:
                 )
                 if package is None or package.state is not SourcePackageState.FROZEN:
                     return None
+                package.require_single_context_source()
                 selection = self.workspace_sources.get_source_selection(workspace_id)
                 if selection is None:
                     raise MigrationFoundationError(
@@ -160,6 +161,7 @@ class WorkspaceDataVersionSourceService:
         )
         if current is None:
             raise MigrationFoundationError("DataVersion source package is missing")
+        current.require_single_context_source()
         if current.state is SourcePackageState.DRAFT:
             if data_version.state is not DataVersionState.DRAFT:
                 raise MigrationFoundationError(
@@ -380,6 +382,7 @@ class WorkspaceDataVersionSourceService:
         *,
         actor: Actor,
     ) -> WorkspaceSourceProjection:
+        package.require_single_context_source()
         selected_ids = tuple(sorted(item.dataset_id for item in selection.datasets))
         packaged_ids = tuple(sorted(item.dataset_id for item in package.datasets))
         selected_datasets = tuple(

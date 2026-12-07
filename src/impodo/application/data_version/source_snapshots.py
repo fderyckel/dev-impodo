@@ -117,7 +117,7 @@ class SourceSnapshotCandidateWriter:
         self.candidate = workspace / "snapshot.parquet"
         self.parts = workspace / "parts"
         self.parts.mkdir()
-        self._hasher = _SnapshotDataHasher()
+        self._hasher = SourceSnapshotDataHasher()
         self._row_count = 0
         self._fragment_count = 0
         self._previous_row = 0
@@ -550,7 +550,7 @@ def _physical_columnar_batch(
     row_numbers: tuple[int, ...],
     values_by_name: Mapping[str, Sequence[object]],
     schema: SourceSnapshotSchema,
-    data_hasher: _SnapshotDataHasher,
+    data_hasher: SourceSnapshotDataHasher,
 ) -> pl.DataFrame:
     data: dict[str, Sequence[object]] = {SOURCE_ROW_COLUMN: list(row_numbers)}
     encoded_by_column: list[tuple[list[str | None], list[int]]] = []
@@ -755,7 +755,9 @@ def _validate_physical_schema(path: Path, schema: SourceSnapshotSchema) -> None:
         )
 
 
-class _SnapshotDataHasher:
+class SourceSnapshotDataHasher:
+    """Incrementally hash the canonical typed row content of a source snapshot."""
+
     def __init__(self) -> None:
         self._digest = sha256(b"impodo-source-snapshot-data-v1\0")
 
@@ -764,6 +766,7 @@ class _SnapshotDataHasher:
         row_number: int,
         values: tuple[tuple[int, str | None], ...],
     ) -> None:
+        """Hash one row's tagged values through the writer's canonical codec."""
         _hash_bytes(self._digest, str(row_number).encode("ascii"))
         for kind, text in values:
             self._digest.update(bytes((kind,)))
@@ -772,7 +775,16 @@ class _SnapshotDataHasher:
             else:
                 _hash_bytes(self._digest, text.encode("utf-8"))
 
+    def add_source_row(self, row: SourceRow, schema: SourceSnapshotSchema) -> None:
+        """Hash a reopened, decoded source row using the original write framing."""
+        cells = tuple(
+            EncodedSourceCell.from_python(row.values[column.source_name])
+            for column in schema.columns
+        )
+        self.add_encoded(row.number, tuple((int(cell.kind), cell.text) for cell in cells))
+
     def hexdigest(self) -> str:
+        """Return the canonical row-content digest."""
         return f"sha256:{self._digest.hexdigest()}"
 
 

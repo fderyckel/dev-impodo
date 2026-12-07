@@ -7,6 +7,10 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
+from impodo.application.data_version.company_acceptance_receipt import (
+    MULTI_COMPANY_ACCEPTED_SOURCE_MESSAGE,
+    CompanySourceAcceptanceReceipt,
+)
 from impodo.application.data_version.source_packages import (
     DataVersionSourcePackage,
     SourcePackageFile,
@@ -15,11 +19,17 @@ from impodo.application.data_version.source_packages import (
 )
 from impodo.application.odoo_database_binding_ports import OdooDatabaseBindingRepository
 from impodo.application.odoo_saved_data_ports import SavedOdooDataRepository
+from impodo.domain.data_version.models import DataVersionState
 from impodo.domain.odoo_database_binding import (
+    OdooDatabaseBinding,
     OdooDatabaseBindingRole,
     database_scope_hash,
 )
-from impodo.domain.project.foundation import MigrationConflictError, utc_now
+from impodo.domain.project.foundation import (
+    MigrationConflictError,
+    MigrationOperationState,
+    utc_now,
+)
 from impodo.domain.run.setup import MigrationRunTargetSetup
 from impodo.domain.shared.access import Actor
 from impodo.domain.workspace.workbench import (
@@ -82,6 +92,10 @@ class MigrationWorkspaceStateRepository(WorkspaceStateRepository):
         )
         if migration_workspace.state is not MigrationWorkspaceState.OPEN:
             raise WorkspaceStateError("A closed MigrationWorkspace cannot be initialized")
+        self.foundation.require_ordinary_data_version(
+            migration_workspace.data_version_id, migration_workspace.project_id,
+            allow_selected_draft=True,
+        )
         target = self.foundation.get_migration_run_target_setup(
             migration_workspace.migration_run_id
         )
@@ -140,7 +154,27 @@ class MigrationWorkspaceStateRepository(WorkspaceStateRepository):
         self, workspace_id: str, *, verified_package: DataVersionSourcePackage | None = None,
     ) -> tuple[WorkspaceState, DataVersionSourcePackage]:
         """Read current state, reusing a frozen package verified in the same local operation."""
+        return self._get_with_source_package(
+            workspace_id, verified_package=verified_package,
+        )
 
+    def get_company_destination_state(
+        self, workspace_id: str, *, accepted_receipt: CompanySourceAcceptanceReceipt,
+        verified_binding: OdooDatabaseBinding,
+    ) -> WorkspaceState:
+        """Read existing group evidence using the ledger proof verified in this operation."""
+        return self._get_with_source_package(
+            workspace_id, accepted_receipt=accepted_receipt, verified_binding=verified_binding,
+        )[0]
+
+    def _get_with_source_package(
+        self,
+        workspace_id: str,
+        *,
+        verified_package: DataVersionSourcePackage | None = None,
+        accepted_receipt: CompanySourceAcceptanceReceipt | None = None,
+        verified_binding: OdooDatabaseBinding | None = None,
+    ) -> tuple[WorkspaceState, DataVersionSourcePackage]:
         workspace = self.foundation.get_migration_workspace(workspace_id)
         database_path = self.workspace_directory(workspace_id) / "workspace-engine.duckdb"
         if not database_path.is_file():
@@ -160,12 +194,42 @@ class MigrationWorkspaceStateRepository(WorkspaceStateRepository):
             raise WorkspaceStateError(
                 "The MigrationWorkspace DataVersion source package is missing"
             )
-        with self._connect(database_path) as connection:
-            self._ensure_workspace_database_schema(connection)
-            source_company = (
-                read_saved_source_company(connection)
-                if package.origin is SourcePackageOrigin.ODOO else None
-            )
+        if accepted_receipt is None:
+            if package.state is SourcePackageState.FROZEN and package.odoo_company_scope is not None:
+                raise WorkspaceStateError(MULTI_COMPANY_ACCEPTED_SOURCE_MESSAGE)
+            with self._connect(database_path) as connection:
+                self._ensure_workspace_database_schema(connection)
+                source_company = (
+                    read_saved_source_company(connection)
+                    if package.origin is SourcePackageOrigin.ODOO else None
+                )
+        else:
+            data = self.foundation.get_data_version(workspace.data_version_id)
+            if (
+                workspace.state is not MigrationWorkspaceState.OPEN
+                or package.state is not SourcePackageState.FROZEN
+                or data.state is not DataVersionState.FROZEN
+                or data.project_id != workspace.project_id
+                or package.project_id != workspace.project_id
+                or data.source_package_hash != accepted_receipt.package_hash
+                or data.optimistic_revision != accepted_receipt.expected_data_version_revision + 1
+                or data.frozen_at != package.frozen_at
+            ):
+                raise MigrationConflictError(
+                    "The company destination requires an active workspace on the accepted DataVersion"
+                )
+            package.require_company_acceptance(accepted_receipt)
+            intent = self.foundation.get_operation_intent(accepted_receipt.operation_id)
+            if (
+                intent.state is not MigrationOperationState.COMMITTED
+                or intent.stage != "SOURCE_PACKAGE_FROZEN"
+                or intent.last_error
+                or accepted_receipt.require_intent(intent) != package.frozen_at
+            ):
+                raise MigrationConflictError("Complete company source acceptance before matching")
+            with self._connect(database_path) as connection:
+                self._ensure_workspace_database_schema(connection)
+            source_company = None
         # The verified DataVersion package below owns these files; reading the
         # engine mirror only to replace it would add one query per state read.
         workbench = self._get_workspace_unresolved(workspace_id, include_source_files=False)
@@ -205,7 +269,7 @@ class MigrationWorkspaceStateRepository(WorkspaceStateRepository):
             odoo_company=(self.get_odoo_company_binding(workspace_id, target.company_binding_hash)
                 if target is not None and target.company_workspace_id is not None and package.origin is SourcePackageOrigin.FILE else source_company if package.origin is SourcePackageOrigin.ODOO else None),
             destination_company=(self.get_odoo_company_binding(workspace_id, target.company_binding_hash)
-                if target is not None and target.company_workspace_id is not None and package.origin is SourcePackageOrigin.ODOO else None),
+                if accepted_receipt is None and target is not None and target.company_workspace_id is not None and package.origin is SourcePackageOrigin.ODOO else None),
             intended_applications=(
                 target.intended_applications if target is not None else ()
             ),
@@ -216,14 +280,37 @@ class MigrationWorkspaceStateRepository(WorkspaceStateRepository):
             saved_restore_generation_id=restore.generation_id if restore else None,
         )
         if self.database_bindings is not None and projected.source_mode is SourceMode.ODOO:
-            if projected.odoo_base_url and projected.odoo_database:
+            if accepted_receipt is None and projected.odoo_base_url and projected.odoo_database:
                 source_binding, source_current = self.database_bindings.workspace_binding_status(
                     workspace_id, workspace.project_id, OdooDatabaseBindingRole.SOURCE,
                     database_scope_hash(projected.odoo_base_url, projected.odoo_database),
                 )
                 projected = replace(projected, source_database_binding=source_binding,
                     source_database_generation_hash=source_current or "")
-            projected = self.with_destination_binding(projected, workspace.project_id)
+            if accepted_receipt is None:
+                projected = self.with_destination_binding(projected, workspace.project_id)
+        if accepted_receipt is not None:
+            if (
+                verified_binding is None
+                or verified_binding.workspace_id != workspace_id
+                or verified_binding.project_id != workspace.project_id
+                or verified_binding.role is not OdooDatabaseBindingRole.DESTINATION
+                or verified_binding.organization_id != accepted_receipt.organization_id
+                or verified_binding.scope_hash == accepted_receipt.database_scope_hash
+                or not projected.destination_configured
+                or verified_binding.scope_hash != database_scope_hash(
+                    projected.destination_odoo_base_url, projected.destination_odoo_database,
+                )
+            ):
+                raise MigrationConflictError("The verified destination database does not match the saved group destination")
+            # Database authority was rechecked by the admission service in the
+            # same retained operation. Reuse that exact proof, not another join.
+            projected = replace(
+                projected,
+                destination_database_binding=verified_binding,
+                destination_database_generation_hash=verified_binding.generation_hash,
+                saved_restore_database_reset_admitted=False,
+            )
         return projected, package
 
     def with_destination_binding(self, state: WorkspaceState, project_id: str | None = None) -> WorkspaceState:

@@ -7,7 +7,10 @@ from dataclasses import dataclass
 from impodo.application.odoo_saved_data_service import SavedOdooDataService
 from impodo.domain.odoo_provenance import OdooProvenanceError
 from impodo.domain.odoo_saved_data import SavedOdooDataVersion
-from impodo.domain.odoo_saved_data_retention import SavedOdooRetentionReferences
+from impodo.domain.odoo_saved_data_retention import (
+    SavedOdooRetentionReferences,
+    SavedOdooVersionRetirement,
+)
 from impodo.domain.shared.access import Actor, Capability
 from impodo.domain.workspace.errors import WorkspaceError
 
@@ -19,6 +22,7 @@ class SavedOdooRetentionImpact:
     version_number: int
     references: SavedOdooRetentionReferences
     captured_payload_bytes: int | None
+    version_hash: str
 
 
 def saved_version_retention_impact(
@@ -43,7 +47,10 @@ def saved_version_retention_impact(
         raise WorkspaceError("Saved version evidence has different ownership")
     references = service.repository.retention_impact_references(version)
     return SavedOdooRetentionImpact(
-        version.version_number, references, _captured_size(service, version, actor)
+        version.version_number,
+        references,
+        _captured_size(service, version, actor),
+        version.content_hash,
     )
 
 
@@ -79,3 +86,47 @@ def _captured_size(
         ):
             return None
     return sum(data_sizes.values()) + sum(provenance_sizes.values())
+
+
+def require_saved_version_retirement_authority(
+    service: SavedOdooDataService, project_id: str, *, actor: Actor
+) -> None:
+    """Authorize sensitive retention changes before any child registry access."""
+    for capability in (
+        Capability.PROJECT_EDIT,
+        Capability.DATA_VERSION_EDIT,
+        Capability.PROTECTED_EVIDENCE_MANAGE,
+    ):
+        service.authorization.require(actor, capability, project_id=project_id)
+
+
+def retire_saved_version(
+    service: SavedOdooDataService,
+    project_id: str,
+    saved_data_id: str,
+    version_number: int,
+    *,
+    expected_revision: int,
+    expected_version_hash: str,
+    operation_id: str,
+    actor: Actor,
+) -> SavedOdooVersionRetirement:
+    """Fence an explicitly selected older version without removing its payload.
+
+    Authorization precedes every registry access. The repository checks exact
+    lineage and current references inside its atomic retirement transaction.
+    """
+
+    def command() -> SavedOdooVersionRetirement:
+        require_saved_version_retirement_authority(service, project_id, actor=actor)
+        return service.repository.retire_version(
+            project_id,
+            saved_data_id,
+            version_number,
+            expected_revision=expected_revision,
+            expected_version_hash=expected_version_hash,
+            operation_id=operation_id,
+            actor=actor.identity,
+        )
+
+    return service.local_operation(command)

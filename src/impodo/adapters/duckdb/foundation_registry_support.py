@@ -7,6 +7,10 @@ from typing import Never
 
 import duckdb
 
+from impodo.application.data_version.company_acceptance_receipt import (
+    MULTI_COMPANY_ACCEPTED_SOURCE_MESSAGE,
+)
+from impodo.domain.odoo_saved_data_retention import SavedOdooVersionRetiredError
 from impodo.domain.project.foundation import (
     MigrationConflictError,
     MigrationIdentifierConfusionError,
@@ -26,9 +30,41 @@ from ...domain.workspace.models import (
     MigrationWorkspace,
 )
 from .foundation_repository_mixin import FoundationRepositoryMixin
+from .schema.data_version_store import ensure_data_version_store
 
 
 class FoundationRegistrySupport(FoundationRepositoryMixin):
+    def require_ordinary_data_version(
+        self, data_version_id: str, project_id: str, *, allow_selected_draft: bool = False,
+    ) -> None:
+        """Refuse ordinary provisioning once a group capture scope is selected.
+
+        The source store owns the choice, including during an interrupted
+        freeze before the registry is updated. Check its exact owner and one
+        state row rather than reading or materializing every source dataset.
+        Existing group capture workspaces remain available via owner reads.
+        """
+        data_version = self._get_data_version_registry(data_version_id, require_reusable=True)
+        if data_version.project_id != project_id:
+            raise MigrationConflictError("The DataVersion belongs to another Project")
+        path = self.database.data_version_store_path(project_id, data_version_id)
+        if not path.is_file():
+            raise MigrationNotFoundError("DataVersion store not found")
+        with self.database.connect(path) as connection:
+            ensure_data_version_store(connection, path, data_version)
+            state = connection.execute(
+                "SELECT state, odoo_company_scope_json IS NOT NULL "
+                "FROM source_package_state WHERE singleton_id = 1"
+            ).fetchone()
+        if state is None:
+            raise MigrationConflictError("DataVersion source package state is missing")
+        if state[1] and (not allow_selected_draft or state[0] == "FROZEN"):
+            raise MigrationConflictError(
+                MULTI_COMPANY_ACCEPTED_SOURCE_MESSAGE
+                if state[0] == "FROZEN"
+                else "The chosen source companies require a fresh multi-company capture."
+            )
+
     def _insert_data_version_if_needed(
         self,
         data_version: DataVersion,
@@ -55,14 +91,18 @@ class FoundationRegistrySupport(FoundationRepositoryMixin):
                     )
                     if data_version.parent_data_version_id is not None:
                         parent = connection.execute(
-                            "SELECT project_id FROM data_version "
-                            "WHERE data_version_id = ?",
+                            """SELECT project_id, EXISTS(
+                                   SELECT 1 FROM saved_odoo_version_retirement t
+                                   WHERE t.data_version_id = d.data_version_id
+                               ) FROM data_version d WHERE data_version_id = ?""",
                             [data_version.parent_data_version_id],
                         ).fetchone()
                         if parent is None or str(parent[0]) != data_version.project_id:
                             raise MigrationConflictError(
                                 "DataVersion parent does not belong to this Project"
                             )
+                        if bool(parent[1]):
+                            raise SavedOdooVersionRetiredError()
                     connection.execute(
                         "INSERT INTO data_version_identity VALUES (?)",
                         [data_version.data_version_id],
@@ -121,13 +161,18 @@ class FoundationRegistrySupport(FoundationRepositoryMixin):
                     )
                     self._assert_identity_available(connection, run.migration_run_id)
                     data = connection.execute(
-                        "SELECT project_id FROM data_version WHERE data_version_id = ?",
+                        """SELECT project_id, EXISTS(
+                               SELECT 1 FROM saved_odoo_version_retirement t
+                               WHERE t.data_version_id = d.data_version_id
+                           ) FROM data_version d WHERE data_version_id = ?""",
                         [run.data_version_id],
                     ).fetchone()
                     if data is None or str(data[0]) != run.project_id:
                         raise MigrationConflictError(
                             "MigrationRun DataVersion does not belong to this Project"
                         )
+                    if bool(data[1]):
+                        raise SavedOdooVersionRetiredError()
                     connection.execute(
                         "INSERT INTO migration_run_identity VALUES (?)",
                         [run.migration_run_id],
@@ -186,17 +231,21 @@ class FoundationRegistrySupport(FoundationRepositoryMixin):
                     )
                     self._assert_identity_available(connection, workspace.workspace_id)
                     run = connection.execute(
-                        "SELECT project_id, data_version_id FROM migration_run "
-                        "WHERE migration_run_id = ?",
+                        """SELECT project_id, data_version_id, EXISTS(
+                               SELECT 1 FROM saved_odoo_version_retirement t
+                               WHERE t.data_version_id = r.data_version_id
+                           ) FROM migration_run r WHERE migration_run_id = ?""",
                         [workspace.migration_run_id],
                     ).fetchone()
-                    if run != (
+                    if run is None or tuple(run[:2]) != (
                         workspace.project_id,
                         workspace.data_version_id,
                     ):
                         raise MigrationConflictError(
                             "MigrationWorkspace does not match its run context"
                         )
+                    if bool(run[2]):
+                        raise SavedOdooVersionRetiredError()
                     if workspace.recipe_application_id is not None:
                         application = connection.execute(
                             "SELECT project_id, migration_run_id, data_version_id "
@@ -382,6 +431,7 @@ class FoundationRegistrySupport(FoundationRepositoryMixin):
             SELECT owner_kind FROM (
                 SELECT 'MIGRATION_PROJECT' AS owner_kind, project_id AS identity
                   FROM migration_project
+                UNION ALL SELECT 'COMPANY_TRANSFER_GROUP', group_id FROM company_transfer_group_identity
                 UNION ALL SELECT 'DATA_VERSION', data_version_id FROM data_version
                 UNION ALL SELECT 'MIGRATION_RUN', migration_run_id FROM migration_run
                 UNION ALL SELECT 'MIGRATION_WORKSPACE', workspace_id

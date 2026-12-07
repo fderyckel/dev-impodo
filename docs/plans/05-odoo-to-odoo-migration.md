@@ -21,6 +21,18 @@ keeps source data and reference records unchanged. Broader relational scope,
 composite/scoped alias datasets and live qualification remain open. These
 increments do not qualify Product/BOM transfers or a complete accounting backup.
 
+The ordinary transfer now also admits explicit existing-hierarchy scalar
+updates. Every selected hierarchical identity must resolve uniquely to an
+existing destination record; the match key, hierarchy scope, ancestry and
+relationships remain unchanged. The shared compiler emits only qualified
+scalar updates, not upserts, missing-row creates or relationship mutations.
+The [controlled hierarchy update regression](../../tests/application/workspace/test_hierarchy_update_transfer.py)
+checks Odoo 19 and 20, local/remote access, repeat, interruption before/after
+an accepted update, exact target bindings and rejected tampered write scope.
+Mixed existing/new hierarchy populations, nonblank external scope, saved or
+group reuse of this update policy, broader dependencies and live ORM
+qualification remain open.
+
 The transfer uses one current design: matching contract 18 and review contract
 9. Retired saved checks and reviews are rejected with an instruction to check
 the destination again and rebuild and approve the review. Original source data

@@ -67,7 +67,7 @@ class TransferReviewTests(unittest.TestCase):
                 self.assertEqual(package.relationships[0].field_name, "x_group_id")
                 self.assertEqual(TransferReviewPackage.from_json(package.to_json()), package)
 
-                with self.assertRaisesRegex(ValueError, "existing unchanged records"):
+                with self.assertRaisesRegex(ValueError, "existing records and non-identity scalar fields"):
                     replace(reviewed, model_policy="upsert")
                 if external_scope:
                     with self.assertRaisesRegex(ValueError, "selected existing-only identity"):

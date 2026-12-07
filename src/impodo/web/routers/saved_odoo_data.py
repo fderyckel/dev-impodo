@@ -27,7 +27,11 @@ from impodo.application.destination_matching_service import (
     destination_match_scope_candidates,
 )
 from impodo.application.odoo_saved_data_jobs import SavedOdooActionError
-from impodo.application.odoo_saved_data_retention import saved_version_retention_impact
+from impodo.application.odoo_saved_data_retention import (
+    require_saved_version_retirement_authority,
+    retire_saved_version,
+    saved_version_retention_impact,
+)
 from impodo.application.odoo_saved_data_service import SavedOdooDataService
 from impodo.domain.odoo_relationship_scope import OdooRelationshipCaptureAction
 from impodo.domain.odoo_restore import (
@@ -41,18 +45,21 @@ from impodo.domain.odoo_saved_data import (
     SavedOdooRestoreProfile,
     saved_identity_alias_rule_owner,
 )
+from impodo.domain.odoo_saved_data_retention import SavedOdooVersionRetiredError
 from impodo.domain.project.foundation import (
     MigrationFoundationError,
+    MigrationNotFoundError,
     require_uuid,
 )
 from impodo.domain.serialization import canonical_json
-from impodo.domain.shared.access import Capability
+from impodo.domain.shared.access import AuthorizationError, Capability
 from impodo.domain.source_binding import OdooSourceBinding
 from impodo.domain.workspace.business_keys import recommend_business_key
 from impodo.domain.workspace.errors import WorkspaceError
 from impodo.domain.workspace.transfer_identity_aliases import (
     DestinationIdentityAliasRule,
     ProtectedIdentityAliasRulesReference,
+    is_composite_identity_alias_field,
 )
 from impodo.web.composition.page_reads import run_local_operation, run_page_read
 from impodo.web.composition.saved_odoo_data import (
@@ -258,6 +265,14 @@ def _source_rows(context: WebContext, workspace_id: str, settings: dict):
             )
             if field.type in {"char", "text", "integer", "selection"}:
                 candidates.append({"name": field.name, "label": field.label})
+        alias_keys = keys if len(keys) > 1 else ()
+        by_name = {field.name: field for field in model.fields}
+        composite_alias_eligible = bool(
+            alias_keys
+            and all(is_composite_identity_alias_field(by_name.get(key)) for key in alias_keys)
+        )
+        candidate_order = {key: rank for rank, key in enumerate(keys)}
+        candidates.sort(key=lambda item: candidate_order.get(item["name"], len(keys)))
         key_rows.append(
             {
                 "model": model.name,
@@ -271,8 +286,11 @@ def _source_rows(context: WebContext, workspace_id: str, settings: dict):
                 "selected_scope": matching_scopes[0] if matching_scopes else "",
                 "identity_alias_prefix": f"identity_alias__{model.name}",
                 "identity_alias_eligible": bool(scope is not None and model.name in scope.reference_models)
-                and len(keys) == 1 and not matching_scopes,
-                "identity_alias_rows": identity_alias_form_rows(),
+                and not matching_scopes and (len(keys) == 1 or composite_alias_eligible),
+                "identity_alias_key_fields": alias_keys,
+                "identity_alias_key_order": canonical_json(alias_keys),
+                "identity_alias_component_labels": tuple(by_name[key].label if key in by_name else key for key in alias_keys),
+                "identity_alias_rows": identity_alias_form_rows(key_fields=alias_keys),
                 "identity_alias_present": False,
             }
         )
@@ -387,7 +405,12 @@ def _page_data(
     for row in key_rows:
         rule = aliases_by_model.get(row["model"])
         if rule is not None:
-            row["identity_alias_rows"] = identity_alias_form_rows(rule.aliases)
+            alias_keys = rule.key_fields if len(rule.key_fields) > 1 else ()
+            labels = {field["name"]: field["label"] for field in row["fields"]}
+            row["identity_alias_key_fields"] = alias_keys
+            row["identity_alias_key_order"] = canonical_json(alias_keys)
+            row["identity_alias_component_labels"] = tuple(labels.get(key, key) for key in alias_keys)
+            row["identity_alias_rows"] = identity_alias_form_rows(rule.aliases, key_fields=alias_keys)
             row["identity_alias_present"] = True
     job = (
         context.saved_odoo_jobs.get(
@@ -517,6 +540,7 @@ def _restore_fields(values: dict) -> tuple[set[str], set[str]]:
         repeated.add(name)
         allowed.update(identity_alias_form_fields(
             row["identity_alias_prefix"], len(row["identity_alias_rows"]),
+            key_fields=row.get("identity_alias_key_fields", ()),
         ))
     for row in values["default_rows"]:
         suffix = f"{row['model']}__{row['name']}"
@@ -540,7 +564,8 @@ def _profile_from_form(
     )
     settings = json.loads(previous.settings_json) if previous else {}
     alias_edit = any(
-        name.startswith("identity_alias__") and isinstance(value, str) and value.strip()
+        name.startswith("identity_alias__") and not name.endswith("_key_fields")
+        and isinstance(value, str) and value.strip()
         for name, value in form.multi_items()
     )
     protected_rules = settings.get("identity_alias_rules")
@@ -663,8 +688,9 @@ def _profile_from_form(
     } if not values.get("identity_alias_rebind_required") else {}
     for row in values["key_rows"]:
         prefix = row["identity_alias_prefix"]
+        alias_keys = tuple(row.get("identity_alias_key_fields", ()))
         if row["model"] in rules_by_model and not identity_alias_form_fields(
-            prefix, len(row["identity_alias_rows"])
+            prefix, len(row["identity_alias_rows"]), key_fields=alias_keys,
         ).issubset(form):
             raise WorkspaceError(
                 "The saved destination value mapping form is incomplete. Reload and review its matching choices before continuing."
@@ -673,10 +699,16 @@ def _profile_from_form(
             continue
         aliases = parse_identity_alias_drafts(identity_alias_form_drafts(
             form, prefix=prefix, slots=len(row["identity_alias_rows"]),
-        ))
+            key_fields=alias_keys,
+        ), key_fields=alias_keys)
         if aliases:
-            if not row["identity_alias_eligible"] or len(keys.get(row["model"], ())) != 1 or scopes.get(row["model"]):
-                raise WorkspaceError("Reference mappings require one identifier, no parent scope, and existing destination records only")
+            selected = tuple(keys.get(row["model"], ()))
+            if (
+                alias_keys != selected if alias_keys else len(selected) != 1
+            ):
+                raise WorkspaceError("Check the new matching fields before entering composite reference mappings. Clear the current mappings or restore their reviewed field order.")
+            if not row["identity_alias_eligible"] or scopes.get(row["model"]):
+                raise WorkspaceError("Reference mappings require qualified identifiers, no parent scope, and existing destination records only")
             rules_by_model[row["model"]] = DestinationIdentityAliasRule(
                 row["model"], tuple(keys[row["model"]]), aliases,
             )
@@ -879,6 +911,28 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
 
         return await run_page_read(compare_page)
 
+    def retention_page(request, project_id, saved_data_id, version_number, *, error=None, status_code=200):
+        project = _visible_project(request, context, project_id)
+        actor = request_identity(request, context.identity_resolver).actor
+        service = _service(context)
+        impact = saved_version_retention_impact(
+            service, project.project_id, saved_data_id, version_number, actor=actor,
+        )
+        try:
+            require_saved_version_retirement_authority(service, project.project_id, actor=actor)
+        except AuthorizationError:
+            retirement_authorized = False
+        else:
+            retirement_authorized = True
+        jobs = context.saved_odoo_jobs
+        active = jobs.active(project.project_id, saved_data_id) if jobs is not None else None
+        return _render(
+            request, "saved_odoo_data/retention.html", project=project,
+            saved_data_id=saved_data_id, impact=impact,
+            retirement_authorized=retirement_authorized, retirement_job_active=active is not None,
+            retirement_operation_id=str(uuid4()), error=error, status_code=status_code,
+        )
+
     @router.get("/projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/retention")
     async def saved_data_retention(
         request: Request, project_id: str, saved_data_id: str, version_number: int,
@@ -886,18 +940,50 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
         require_session(request)
         if version_number < 1:
             raise HTTPException(422, "Choose a valid saved version")
+        return await run_page_read(retention_page, request, project_id, saved_data_id, version_number)
 
-        def retention_page():
-            project = _visible_project(request, context, project_id)
-            actor = request_identity(request, context.identity_resolver).actor
-            impact = saved_version_retention_impact(
-                _service(context), project.project_id, saved_data_id, version_number,
+    @router.post("/projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/retire")
+    async def retire_saved_data(
+        request: Request, project_id: str, saved_data_id: str, version_number: int,
+    ):
+        form = await request.form()
+        _singleton_form(request, form, {
+            "csrf_token", "revision", "version_hash", "operation_id", "confirm_retirement",
+        })
+        if version_number < 1 or _text(form, "confirm_retirement") != "yes":
+            raise HTTPException(422, "Confirm the exact saved version before retiring it")
+        actor = request_identity(request, context.identity_resolver).actor
+
+        def command():
+            _visible_project(request, context, project_id)
+            service = _service(context)
+            require_saved_version_retirement_authority(service, project_id, actor=actor)
+            jobs = context.saved_odoo_jobs
+            if jobs is not None and jobs.active(project_id, saved_data_id) is not None:
+                raise WorkspaceError("Wait for the current saved data action before retiring a version")
+            return retire_saved_version(
+                service, project_id, saved_data_id, version_number,
+                expected_revision=_revision(form),
+                expected_version_hash=_text(form, "version_hash"),
+                operation_id=require_uuid(_text(form, "operation_id"), "operation_id"),
                 actor=actor,
             )
-            return _render(request, "saved_odoo_data/retention.html", project=project,
-                           saved_data_id=saved_data_id, impact=impact)
 
-        return await run_page_read(retention_page)
+        try:
+            await run_local_operation(command)
+        except _SAFE_ERRORS as error:
+            try:
+                return await run_page_read(
+                    retention_page, request, project_id, saved_data_id, version_number,
+                    error=str(error), status_code=422,
+                )
+            except (SavedOdooVersionRetiredError, MigrationNotFoundError):
+                # If another request already retired the selected version, the
+                # details page is no longer available. Offer fresh choices.
+                _flash(request, "The selected version is no longer available. Review the saved versions.")
+                return RedirectResponse(_location(project_id, saved_data_id) + "#saved-data-versions", 303)
+        _flash(request, f"Saved version {version_number} retired. Its capture remains retained; no disk space was reclaimed.")
+        return RedirectResponse(_location(project_id, saved_data_id) + "#saved-data-versions", 303)
 
     @router.post("/projects/{project_id}/saved-odoo-data/{saved_data_id}/update")
     async def update_saved_data(request: Request, project_id: str, saved_data_id: str):
@@ -1002,7 +1088,8 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
             expected_profile_hash=_text(form, "profile_hash") if profile_id else None,
             alias_command=True,
             alias_edit=any(
-                name.startswith("identity_alias__") and isinstance(value, str) and value.strip()
+                name.startswith("identity_alias__") and not name.endswith("_key_fields")
+                and isinstance(value, str) and value.strip()
                 for name, value in form.multi_items()
             ),
         )

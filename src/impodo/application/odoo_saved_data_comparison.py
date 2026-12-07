@@ -28,6 +28,7 @@ from impodo.domain.odoo_database_binding import (
 from impodo.domain.odoo_provenance import OdooCaptureManifest, OdooOriginBatch
 from impodo.domain.odoo_relationship_scope import OdooRelationshipScope
 from impodo.domain.odoo_saved_data import SavedOdooDataDefinition, SavedOdooDataVersion
+from impodo.domain.odoo_saved_data_retention import SavedOdooVersionRetiredError
 from impodo.domain.odoo_source_capture import validate_odoo_capture_selection_reference
 from impodo.domain.project.foundation import require_revision
 from impodo.domain.shared.access import Actor, AuthorizationError, Capability
@@ -114,7 +115,13 @@ class SavedOdooVersionComparisonService:
             return SavedOdooVersionComparison(
                 0, 1, unavailable="There is no previous saved version."
             )
-        previous = repository.get_version(project_id, saved_data_id, version_number - 1)
+        try:
+            previous = repository.get_version(project_id, saved_data_id, version_number - 1)
+        except SavedOdooVersionRetiredError:
+            return SavedOdooVersionComparison(
+                version_number - 1, version_number,
+                unavailable="The immediately preceding saved version has been retired.",
+            )
         owners: list[WorkspaceAccessContext] = []
         for version in (previous, current):
             owner = self.saved_data.access.require(

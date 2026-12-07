@@ -28,6 +28,11 @@
               <input type="hidden" name="policy_{{ model.dataset_id }}" value="create_if_missing">
               <p class="hint" role="status"><strong>Keep linked value</strong></p>
               <p class="hint">Fixed by the Stage 2 related-data decision. A matching destination record is reused unchanged; otherwise only its identity and required values may be created.</p>
+            {% elif model.hierarchy_update_only %}
+              <p><strong>{{ model.model_label }}</strong></p>
+              <input type="hidden" name="policy_{{ model.dataset_id }}" value="upsert">
+              <p class="hint" role="status"><strong>Update existing hierarchy values only</strong></p>
+              <p class="hint">Only non-identity scalar fields are included. Parent links, identities and other relationships remain unchanged.</p>
             {% else %}
               <label for="policy_{{ model.dataset_id }}">{{ model.model_label }}</label>
               <select id="policy_{{ model.dataset_id }}" name="policy_{{ model.dataset_id }}">

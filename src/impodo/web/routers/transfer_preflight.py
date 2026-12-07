@@ -323,6 +323,8 @@ def build_transfer_preflight_router(context: WebContext) -> APIRouter:
                 credential_binding_hash=credential.binding_hash,
                 read_identity=identity,
                 reader=context.destination_match_reader,
+                allow_hierarchy_updates=True,
+                allow_composite_identity_aliases=True,
                 recorded_by=actor.identity.display_name,
                 source_origins=source_origins,
                 relationship_scope=relationship_scope,

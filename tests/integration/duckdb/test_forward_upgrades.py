@@ -147,7 +147,7 @@ class ForwardUpgradeCompatibilityTests(unittest.TestCase):
                 lambda c: ensure_migration_registry_schema(c, Path("registry.duckdb")),
                 MIGRATION_REGISTRY_GENERATION,
                 MIGRATION_REGISTRY_VERSION,
-                "89f0430db331f33d28bb8e8ad5f958b8009fccf8b30f7683193d4ad994b7813d",
+                "1d35f5eed716522541a77b9f6450b91e361fb05be03c3166bcb62e0120c11926",
             ),
             (
                 lambda c: initialize_data_version_store(c, data_version),

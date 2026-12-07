@@ -18,6 +18,10 @@ from pathlib import Path, PurePath
 from typing import BinaryIO, Protocol
 from uuid import uuid4
 
+from impodo.application.data_version.company_acceptance_receipt import (
+    MULTI_COMPANY_ACCEPTED_SOURCE_MESSAGE,
+    CompanySourceAcceptanceReceipt,
+)
 from impodo.application.data_version.source_worker import validate_source_file_isolated
 from impodo.application.shared.artifacts import (
     ArtifactStoreError,
@@ -250,7 +254,7 @@ class SourcePackageDataset:
 
         if COMPANY_CAPTURE_MANIFEST_KEY in self.manifest:
             raise MigrationFoundationError(
-                "Company-scoped datasets require the group-aware transfer workflow."
+                MULTI_COMPANY_ACCEPTED_SOURCE_MESSAGE
             )
         return SourceDataset(
             dataset_id=self.dataset_id,
@@ -290,6 +294,7 @@ class DataVersionSourcePackage:
     updated_at: datetime
     frozen_at: datetime | None = None
     odoo_company_scope: OdooSourceCompanyScopeReference | None = None
+    company_acceptance: CompanySourceAcceptanceReceipt | None = None
 
     def __post_init__(self) -> None:
         require_uuid(self.data_version_id, "data_version_id")
@@ -345,10 +350,12 @@ class DataVersionSourcePackage:
         raise MigrationFoundationError("Source package dataset not found")
 
     def require_single_context_source(self) -> None:
-        """Do not allow ordinary capture paths to publish a selected-company draft."""
+        """Keep ordinary source workflows closed for group drafts and accepted groups."""
         if self.odoo_company_scope is not None:
             raise MigrationFoundationError(
-                "The chosen source companies require a fresh multi-company capture."
+                MULTI_COMPANY_ACCEPTED_SOURCE_MESSAGE
+                if self.state is SourcePackageState.FROZEN
+                else "The chosen source companies require a fresh multi-company capture."
             )
 
     def _validate_membership(self) -> None:
@@ -452,14 +459,23 @@ class DataVersionSourcePackage:
                 raise MigrationFoundationError(
                     "A frozen source package requires a freeze time"
                 )
-            self.require_acceptance_ready()
+            if self.odoo_company_scope is not None:
+                if self.company_acceptance is None:
+                    raise MigrationFoundationError("Frozen company source has no acceptance receipt")
+                self.require_company_acceptance(self.company_acceptance)
+            else:
+                self.require_acceptance_ready()
         elif self.frozen_at is not None:
             raise MigrationFoundationError(
                 "A draft source package cannot have a freeze time"
             )
+        if self.company_acceptance is not None and (
+            self.state is not SourcePackageState.FROZEN or self.odoo_company_scope is None
+        ):
+            raise MigrationFoundationError("Company acceptance requires a frozen company source")
 
     def _validate_company_capture_set(self) -> None:
-        """Reject a partial, mixed or stale set of company-scoped draft datasets."""
+        """Reject a partial, mixed or stale set of company-scoped datasets."""
         scope = self.odoo_company_scope
         if scope is None:
             raise MigrationFoundationError("Company capture requires its reviewed company scope")
@@ -478,7 +494,7 @@ class DataVersionSourcePackage:
                 or item.scope_hash != scope.logical_hash
                 or item.project_id != self.project_id
                 or item.data_version_id != self.data_version_id
-                or item.plan_revision + 1 != self.revision
+                or item.plan_revision + 1 + int(self.state is SourcePackageState.FROZEN) != self.revision
                 or item.publication_id != first.publication_id
                 or item.odoo_major != first.odoo_major
                 or item.context_hashes != first.context_hashes
@@ -501,6 +517,7 @@ class DataVersionSourcePackage:
             ):
                 raise MigrationFoundationError("Company capture snapshot bindings are incomplete")
             try:
+                manifest.reconstruct_plan(dataset.source)
                 SourceSnapshot(
                     data_version_id=self.data_version_id, dataset_id=dataset.dataset_id,
                     dataset_name=dataset.display_name, source=dataset.source,
@@ -519,6 +536,27 @@ class DataVersionSourcePackage:
                 )
             except (KeyError, ValueError, TypeError) as error:
                 raise MigrationFoundationError("Company capture snapshot manifest is invalid") from error
+
+    def require_company_acceptance(self, receipt: CompanySourceAcceptanceReceipt) -> None:
+        """Check that an authenticated receipt owns this precise group package.
+
+        The application authenticates protected source evidence outside the
+        database operation. This local contract rechecks the identity and
+        exact revision that the repository will accept, including replays of
+        the already frozen source store.
+        """
+        if (
+            self.odoo_company_scope is None
+            or not self.datasets
+            or self.origin is not SourcePackageOrigin.ODOO
+            or receipt.project_id != self.project_id
+            or receipt.data_version_id != self.data_version_id
+            or receipt.package_hash != self.content_hash
+            or receipt.scope_hash != self.odoo_company_scope.logical_hash
+            or receipt.package_revision + int(self.state is SourcePackageState.FROZEN) != self.revision
+            or (self.state is SourcePackageState.FROZEN and receipt != self.company_acceptance)
+        ):
+            raise MigrationFoundationError("Company acceptance does not match the complete reviewed source")
 
 
     def require_acceptance_ready(self) -> None:
@@ -603,6 +641,19 @@ class DataVersionSourceRepository(Protocol):
         self,
         data_version_id: str,
         *,
+        expected_data_version_revision: int,
+        expected_package_revision: int,
+        operation_id: str,
+        request_hash: str,
+        actor: Actor,
+        fault: FaultInjector | None = None,
+    ) -> DataVersionSourcePackage: ...
+
+    def freeze_company_source_package(
+        self,
+        data_version_id: str,
+        *,
+        receipt: CompanySourceAcceptanceReceipt,
         expected_data_version_revision: int,
         expected_package_revision: int,
         operation_id: str,

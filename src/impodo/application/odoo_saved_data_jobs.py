@@ -97,6 +97,12 @@ class SavedOdooDataJobManager:
                 raise
             return job
 
+    def active(self, project_id: str, saved_data_id: str) -> SavedOdooJob | None:
+        """Return the current action for one authorized saved configuration."""
+        with self._lock:
+            job_id = self._active_by_project.get(project_id, {}).get(saved_data_id)
+            return self._jobs[job_id] if job_id is not None else None
+
     def active_for_project(self, project_id: str) -> SavedOdooJob | None:
         """Return the first unfinished action inside an authorized project."""
 

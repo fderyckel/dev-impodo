@@ -33,6 +33,7 @@ from impodo.domain.odoo_source_scope import (
     RelatedDataHandling,
     propose_related_odoo_data,
 )
+from impodo.domain.serialization import canonical_json
 from impodo.domain.shared.access import Actor, Capability
 from impodo.domain.source_binding import OdooSourceBinding
 from impodo.domain.workspace.business_keys import (
@@ -49,6 +50,9 @@ from impodo.domain.workspace.destination_matching import (
     set_destination_field_exclusion,
 )
 from impodo.domain.workspace.errors import WorkspaceError
+from impodo.domain.workspace.transfer_identity_aliases import (
+    is_composite_identity_alias_field,
+)
 from impodo.domain.workspace.workbench import (
     SourceMode,
     WorkspaceStateError,
@@ -64,6 +68,7 @@ from ..context import WebContext
 from ..forms import _revision, _secure_form
 from ..presenters.common import _flash, _render
 from ..presenters.identity_alias_forms import (
+    identity_alias_drafts_present,
     identity_alias_form_drafts,
     identity_alias_form_fields,
     identity_alias_form_rows,
@@ -346,6 +351,17 @@ def _parse_choices(form, selection) -> tuple[DestinationMatchKeyChoice, ...]:
     return tuple(choices)
 
 
+def _composite_alias_form_keys(workspace_state) -> dict[str, tuple[str, ...]]:
+    """Use the previously checked ordered columns, not unverified browser choices."""
+
+    previous = workspace_state.destination_match_plan
+    return {
+        item.dataset_id: item.source_column_keys
+        for item in (previous.model_matches if previous is not None else ())
+        if len(item.source_column_keys) > 1
+    }
+
+
 def _matching_rows(
     workspace_state,
     selection,
@@ -365,6 +381,7 @@ def _matching_rows(
     # saved evidence unchanged, but do not present it as the failed check's result.
     plan = None if submitted_choices or identity_alias_drafts is not None or identity_problems or _unqualified_governed_identity_plan(workspace_state, schema) else workspace_state.destination_match_plan
     submitted_by_dataset = {item.dataset_id: item for item in submitted_choices}
+    composite_alias_keys = _composite_alias_form_keys(workspace_state)
     selected_by_dataset = (
         {item.dataset_id: item.source_column_keys for item in plan.model_matches}
         if plan is not None
@@ -493,6 +510,19 @@ def _matching_rows(
             if dataset.dataset_id in result_by_dataset
             else RowInclusionPolicy()
         )
+        alias_keys = composite_alias_keys.get(dataset.dataset_id, ())
+        by_stable_key = {item["stable_key"]: item for item in available}
+        aliases = (identity_aliases_by_dataset or {}).get(dataset.dataset_id, ())
+        alias_drafts = (identity_alias_drafts or {}).get(dataset.dataset_id)
+        composite_alias_eligible = bool(
+            alias_keys
+            and selected_keys == alias_keys
+            and all(
+                (candidate := by_stable_key.get(key)) is not None
+                and is_composite_identity_alias_field(model_fields.get(candidate["field_name"]))
+                for key in alias_keys
+            )
+        )
         rows.append(
             {
                 "dataset": dataset,
@@ -541,11 +571,19 @@ def _matching_rows(
                 "identity_issue_error": None,
                 "identity_scope_guidance": None,
                 "identity_alias_prefix": f"identity_alias_{dataset_index}",
-                "identity_alias_present": bool((identity_aliases_by_dataset or {}).get(dataset.dataset_id))
-                or any(source or target for source, target in (identity_alias_drafts or {}).get(dataset.dataset_id, ())),
+                "identity_alias_present": bool(aliases)
+                or identity_alias_drafts_present(alias_drafts or (), key_fields=alias_keys),
+                "identity_alias_eligible": not selected_scopes and not hierarchical_identity and (
+                    composite_alias_eligible if alias_keys else len(selected_keys) == 1
+                ),
+                "identity_alias_key_fields": alias_keys,
+                "identity_alias_key_order": canonical_json(alias_keys),
+                "identity_alias_component_labels": tuple(
+                    by_stable_key[key]["label"] if key in by_stable_key else key
+                    for key in alias_keys
+                ),
                 "identity_alias_rows": identity_alias_form_rows(
-                    (identity_aliases_by_dataset or {}).get(dataset.dataset_id, ()),
-                    drafts=(identity_alias_drafts or {}).get(dataset.dataset_id),
+                    aliases, drafts=alias_drafts, key_fields=alias_keys,
                 ),
                 "relationship_fields": relationship_fields_by_model.get(model, set()),
                 "destination_handling_locked": (
@@ -848,7 +886,8 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
         require_session(request)
         actor = request_identity(request, context.identity_resolver).actor
         alias_edit = any(
-            name.startswith("identity_alias_") and isinstance(value, str) and value.strip()
+            name.startswith("identity_alias_") and not name.endswith("_key_fields")
+            and isinstance(value, str) and value.strip()
             for name, value in form.multi_items()
         )
         replace_aliases = str(form.get("replace_identity_aliases", "")) == "yes"
@@ -865,6 +904,7 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
                 state = context.queries.get(workspace_id)
                 selected, source_schema = _matching_evidence(context, workspace_id)
                 previous_plan = state.destination_match_plan
+                alias_keys = _composite_alias_form_keys(state)
                 counts = {
                     item.dataset_id: min(item.binding.alias_count + 1, MAX_VALUE_MAPPINGS)
                     for item in (previous_plan.identity_alias_bindings if previous_plan is not None else ())
@@ -873,6 +913,7 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
                     drafts = {
                         dataset.dataset_id: identity_alias_form_drafts(
                             form, prefix=f"identity_alias_{index}", slots=counts.get(dataset.dataset_id, 1),
+                            key_fields=alias_keys.get(dataset.dataset_id, ()),
                         )
                         for index, dataset in enumerate(selected.datasets)
                     }
@@ -883,6 +924,7 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
             return await run_page_read(render_alias_repair)
         except WorkspaceError:
             return RedirectResponse(f"/workspaces/{workspace_id}/sources", status_code=303)
+        composite_alias_keys = _composite_alias_form_keys(workspace_state)
         alias_slots = {
             dataset.dataset_id: identity_alias_slot_count(aliases.get(dataset.dataset_id, ()))
             for dataset in selection.datasets
@@ -904,7 +946,10 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
                 "replace_identity_aliases",
             } | _row_rule_fields(selection) | {
                 name for index, dataset in enumerate(selection.datasets)
-                for name in identity_alias_form_fields(f"identity_alias_{index}", alias_slots[dataset.dataset_id])
+                for name in identity_alias_form_fields(
+                    f"identity_alias_{index}", alias_slots[dataset.dataset_id],
+                    key_fields=composite_alias_keys.get(dataset.dataset_id, ()),
+                )
             },
         )
         if (
@@ -925,18 +970,30 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
                 )
             for index, dataset in enumerate(selection.datasets):
                 prefix = f"identity_alias_{index}"
+                alias_keys = composite_alias_keys.get(dataset.dataset_id, ())
                 if aliases.get(dataset.dataset_id) and not identity_alias_form_fields(
-                    prefix, alias_slots[dataset.dataset_id]
+                    prefix, alias_slots[dataset.dataset_id], key_fields=alias_keys,
                 ).issubset(form):
                     raise WorkspaceStateError(
                         "The destination value mapping form is incomplete. Reload this page and review its mapping values before checking again."
                     )
                 alias_drafts[dataset.dataset_id] = identity_alias_form_drafts(
                     form, prefix=prefix, slots=alias_slots[dataset.dataset_id],
+                    key_fields=alias_keys,
                 )
             choices = _parse_choices(form, selection)
+            for item in choices:
+                alias_keys = composite_alias_keys.get(item.dataset_id, ())
+                if identity_alias_drafts_present(alias_drafts.get(item.dataset_id, ()), key_fields=alias_keys) and (
+                    alias_keys != item.source_column_keys
+                    if alias_keys else len(item.source_column_keys) > 1
+                ):
+                    raise WorkspaceStateError(
+                        "Check the new matching fields before entering composite reference mappings. Clear the current mappings or restore their reviewed field order."
+                    )
             choices = tuple(replace(item, identity_aliases=parse_identity_alias_drafts(
                 alias_drafts.get(item.dataset_id, ()),
+                key_fields=composite_alias_keys.get(item.dataset_id, ()),
             )) for item in choices)
             previous = workspace_state.destination_match_plan
             choice_keys = {item.dataset_id: item.source_column_keys for item in choices}
@@ -987,6 +1044,8 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
                 credential_binding_hash=credential.binding_hash,
                 read_identity=identity,
                 reader=context.destination_match_reader,
+                allow_hierarchy_updates=True,
+                allow_composite_identity_aliases=True,
                 recorded_by=actor.identity.display_name,
                 source_origins=source_origins,
                 excluded_source_rows=exclusions,
@@ -1485,6 +1544,8 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
                 credential_binding_hash=credential.binding_hash,
                 read_identity=identity,
                 reader=context.destination_match_reader,
+                allow_hierarchy_updates=True,
+                allow_composite_identity_aliases=True,
                 recorded_by=actor.identity.display_name,
                 source_origins=source_origins,
                 excluded_source_rows=exclusions,

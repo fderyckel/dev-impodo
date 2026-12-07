@@ -36,6 +36,7 @@ class FoundationWorkspaceCommands(FoundationRepositoryMixin):
         actor: Actor,
         fault: FaultInjector | None = None,
     ) -> MigrationWorkspace:
+        self.require_ordinary_data_version(workspace.data_version_id, workspace.project_id)
         intent = self._reserve_intent(
             operation_id=operation_id,
             project_id=workspace.project_id,
@@ -55,6 +56,8 @@ class FoundationWorkspaceCommands(FoundationRepositoryMixin):
                 "MigrationWorkspace operation detail",
             )
         )
+        if (stored.data_version_id, stored.project_id) != (workspace.data_version_id, workspace.project_id):
+            self.require_ordinary_data_version(stored.data_version_id, stored.project_id)
         self._fault(fault, "INTENT_RESERVED")
         self._insert_workspace_if_needed(stored, intent, actor)
         self._fault(fault, "REGISTRY_COMMITTED")
@@ -123,6 +126,7 @@ class FoundationWorkspaceCommands(FoundationRepositoryMixin):
             raise MigrationConflictError(
                 "Workspace and source package belong to different Projects"
             )
+        package.require_single_context_source()
         requested = set(dataset_ids)
         available = {item.dataset_id for item in package.datasets}
         if not requested or not requested.issubset(available):

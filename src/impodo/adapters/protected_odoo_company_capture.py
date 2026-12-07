@@ -14,8 +14,10 @@ import polars as pl
 from impodo.domain.odoo.company_capture_manifest import (
     CompanyCaptureFact,
     CompanyCapturePageReference,
+    CompanyCaptureSchemaReference,
     OdooCompanyCaptureManifest,
 )
+from impodo.domain.odoo.company_capture_schema import CompanyCaptureModelSchema
 from impodo.domain.project.foundation import MigrationFoundationError
 from impodo.domain.serialization import content_hash
 from impodo.domain.source_snapshot import EncodedSourceCell
@@ -26,6 +28,7 @@ from .protected_project_evidence_store import (
 )
 
 _KIND = "odoo-company-observations"
+_SCHEMA_KIND = "odoo-company-capture-schemas"
 _BASE = ("row_ordinal", "record_id", "company_id", "write_date")
 
 
@@ -119,6 +122,20 @@ def _artifact_id(publication_id: str, plan_hash: str, index: int) -> str:
     return str(uuid5(UUID(publication_id), f"{plan_hash}:{index}"))
 
 
+def _schema_artifact_id(publication_id: str, plan_hash: str) -> str:
+    return str(uuid5(UUID(publication_id), f"{plan_hash}:schema"))
+
+
+def _schema_hash(plan_hash: str, snapshot_hash: str, raw: bytes) -> str:
+    return content_hash(
+        {
+            "plan": plan_hash,
+            "snapshot": snapshot_hash,
+            "schema_sha256": "sha256:" + sha256(raw).hexdigest(),
+        }
+    )
+
+
 def _encode_pages(
     facts: Iterable[CompanyCaptureFact],
     fields: tuple[str, ...],
@@ -182,6 +199,79 @@ class ProtectedOdooCompanyCaptureStore:
     def __init__(self, evidence: ProtectedProjectEvidenceStore) -> None:
         self._evidence = evidence
 
+    def put_schema(
+        self,
+        project_id: str,
+        publication_id: str,
+        plan_hash: str,
+        snapshot_hash: str,
+        schema: CompanyCaptureModelSchema,
+        *,
+        maximum_bytes: int,
+    ) -> CompanyCaptureSchemaReference:
+        """Retain exact reviewed metadata inside one authenticated budgeted artifact."""
+        raw = schema.to_protected_json().encode("utf-8")
+        if len(raw) > MAX_PROJECT_EVIDENCE_BYTES or len(raw) + 36 > maximum_bytes:
+            raise MigrationFoundationError("Company schema exceeds the capture byte limit")
+        logical_hash = _schema_hash(plan_hash, snapshot_hash, raw)
+        stored = self._evidence.put_artifact(
+            project_id,
+            artifact_kind=_SCHEMA_KIND,
+            artifact_id=_schema_artifact_id(publication_id, plan_hash),
+            logical_hash=logical_hash,
+            payload=raw,
+        )
+        return CompanyCaptureSchemaReference(
+            logical_hash, stored.artifact_hash, stored.size_bytes
+        )
+
+    def read_schema(self, manifest: OdooCompanyCaptureManifest) -> CompanyCaptureModelSchema:
+        """Authenticate exact metadata against the publication and shared snapshot."""
+        reference = manifest.schema
+        try:
+            raw = self._evidence.read(
+                manifest.project_id,
+                storage_key=self._evidence.artifact_storage_key(
+                    manifest.project_id,
+                    artifact_kind=_SCHEMA_KIND,
+                    artifact_id=_schema_artifact_id(manifest.publication_id, manifest.plan_hash),
+                    logical_hash=reference.logical_hash,
+                ),
+                logical_hash=reference.logical_hash,
+                expected_artifact_hash=reference.artifact_hash,
+            )
+            if (
+                len(raw) + 36 != reference.size_bytes
+                or len(raw) > MAX_PROJECT_EVIDENCE_BYTES
+                or _schema_hash(manifest.plan_hash, manifest.snapshot_hash, raw)
+                != reference.logical_hash
+            ):
+                raise ValueError("Schema bytes differ")
+            schema = CompanyCaptureModelSchema.from_protected_json(raw.decode("utf-8"))
+            if schema.model != manifest.model or schema.odoo_major != manifest.odoo_major:
+                raise ValueError("Schema model or version differs")
+            return schema
+        except (ValueError, TypeError, OSError, RuntimeError) as error:
+            raise MigrationFoundationError(
+                "Company schema evidence is unavailable or changed"
+            ) from error
+
+    def discard_schema(
+        self,
+        project_id: str,
+        publication_id: str,
+        plan_hash: str,
+        reference: CompanyCaptureSchemaReference,
+    ) -> None:
+        """Compensate only the authenticated unpublished schema artifact."""
+        self._evidence.discard_unpublished_artifact(
+            project_id,
+            artifact_kind=_SCHEMA_KIND,
+            artifact_id=_schema_artifact_id(publication_id, plan_hash),
+            logical_hash=reference.logical_hash,
+            expected_artifact_hash=reference.artifact_hash,
+        )
+
     def put(
         self,
         project_id: str,
@@ -235,7 +325,9 @@ class ProtectedOdooCompanyCaptureStore:
 
     def inventory_bytes(self, project_id: str) -> int:
         """Count retained company evidence, including interrupted attempts."""
-        return self._evidence.inventory_bytes(project_id, artifact_kind=_KIND)
+        return self._evidence.inventory_bytes(
+            project_id, artifact_kind=_KIND
+        ) + self._evidence.inventory_bytes(project_id, artifact_kind=_SCHEMA_KIND)
 
     def discard(
         self,

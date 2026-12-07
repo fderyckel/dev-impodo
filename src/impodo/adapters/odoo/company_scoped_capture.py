@@ -117,16 +117,21 @@ class Json2CompanyScopedCapture:
             config, transport=self._read_transport, now=self._now
         )
         metadata = reader.get_model_metadata(
-            (MetadataRequest(selection.model, (), all_fields=True),),
+            (
+                MetadataRequest(
+                    selection.model, (), all_fields=True, include_unique_constraints=True
+                ),
+            ),
             include_create_defaults=False,
         )
-        spec = qualify_company_model(scope, selection, metadata)
+        spec, schema = qualify_company_model(scope, selection, metadata)
         require_not_cancelled(cancellation)
         identity = reader.probe_read_identity(spec.readable_models)
         require_not_cancelled(cancellation)
         return OdooCompanyCaptureProbe(
             spec,
             qualify_company_read_identity(scope, context, identity, spec),
+            schema,
         )
 
     def count_matching(

@@ -17,8 +17,10 @@ from impodo.adapters.protected_destination_identity_aliases import (
 from impodo.adapters.protected_project_evidence_store import (
     ProtectedProjectEvidenceStore,
 )
+from impodo.domain.serialization import canonical_json
 from impodo.domain.shared.access import LOCAL_ACTOR, AuthorizationError, Capability
 from impodo.domain.workspace.errors import WorkspaceError
+from impodo.domain.workspace.transfer_identity_aliases import identity_alias_token
 from impodo.web.composition.saved_odoo_restore import saved_identity_alias_rules
 from impodo.web.presenters.identity_alias_forms import identity_alias_form_rows
 from impodo.web.routers.saved_odoo_data import _page_data, _profile_from_form
@@ -116,6 +118,48 @@ class SavedIdentityAliasChoiceTests(unittest.TestCase):
             form,
             values,
         )
+
+    def test_composite_profile_uses_ordered_fields_and_rejects_stale_key_selection(self):
+        fields = ("name", "x_region")
+        source = ("Source reference", "Source region")
+        target = ("Reviewed destination", "Target region")
+        prefix = "identity_alias__x.reference"
+        values = self._values()
+        values["key_rows"][0].update(
+            selected=fields,
+            fields=tuple({"name": field} for field in fields),
+            identity_alias_key_fields=fields,
+            identity_alias_rows=identity_alias_form_rows(key_fields=fields),
+        )
+        values["field_rows"].append({"model": "x.reference", "name": "x_region"})
+        form = FormData([
+            (name, value) for name, value in self._form().multi_items()
+            if not name.startswith(prefix) and name != "keys__x.reference"
+        ] + [
+            ("keys__x.reference", field) for field in fields
+        ] + [(f"{prefix}_key_fields", canonical_json(fields))] + [
+            (f"{prefix}_{side}_0_{index}", value)
+            for side, parts in (("source", source), ("target", target))
+            for index, value in enumerate(parts)
+        ])
+        profile = self._profile(form, values)
+        self.assertNotIn(source[1], profile.settings_json)
+        self.assertNotIn(target[1], profile.settings_json)
+        rules = saved_identity_alias_rules(
+            self.context, profile, self.definition, actor=LOCAL_ACTOR
+        )
+        self.assertEqual(rules[0].key_fields, fields)
+        self.assertEqual(rules[0].aliases[0].source_value, identity_alias_token(source))
+        self.assertEqual(rules[0].aliases[0].target_value, identity_alias_token(target))
+        wrong_order = FormData([
+            (name, value) for name, value in form.multi_items()
+            if name != "keys__x.reference"
+        ] + [("keys__x.reference", field) for field in reversed(fields)])
+        with patch.object(
+            self.context.destination_identity_aliases, "put_rules",
+            side_effect=AssertionError("Do not reinterpret prior alias components"),
+        ), self.assertRaisesRegex(WorkspaceError, "restore their reviewed field order"):
+            self._profile(wrong_order, values)
 
     def test_profile_stores_only_protected_reference_and_reuses_unchanged_rules(self):
         profile = self._profile(self._form(), self._values())

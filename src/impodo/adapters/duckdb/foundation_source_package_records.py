@@ -9,10 +9,14 @@ from uuid import uuid4
 
 import duckdb
 
+from impodo.application.data_version.company_acceptance_receipt import (
+    CompanySourceAcceptanceReceipt,
+)
 from impodo.application.data_version.source_packages import (
     DataVersionSourcePackage,
     SourcePackageState,
 )
+from impodo.domain.odoo.source_company_scope import OdooSourceCompanyScopeReference
 from impodo.domain.project.foundation import (
     MigrationConflictError,
 )
@@ -24,6 +28,7 @@ from ...domain.data_version.models import (
 )
 from ...domain.serialization import canonical_json
 from .foundation_repository_mixin import FoundationRepositoryMixin
+from .foundation_source_package_reader import read_company_acceptance_receipt
 
 
 class FoundationSourcePackageRecords(FoundationRepositoryMixin):
@@ -112,6 +117,7 @@ class FoundationSourcePackageRecords(FoundationRepositoryMixin):
         expected_package_revision: int,
         frozen_at: datetime,
         actor: Actor,
+        company_acceptance: CompanySourceAcceptanceReceipt | None = None,
     ) -> None:
         path = self.database.ensure_data_version_store(data_version)
         with self.database.connect(path) as connection:
@@ -119,7 +125,7 @@ class FoundationSourcePackageRecords(FoundationRepositoryMixin):
             try:
                 state = connection.execute(
                     """
-                    SELECT revision, state, package_hash
+                    SELECT revision, state, package_hash, odoo_company_scope_json, frozen_at
                       FROM source_package_state WHERE singleton_id = 1
                     """
                 ).fetchone()
@@ -133,7 +139,20 @@ class FoundationSourcePackageRecords(FoundationRepositoryMixin):
                     SourcePackageState.FROZEN.value,
                     package_hash,
                 )
-                if state == expected_draft:
+                if state is None or (state[3] is None) != (company_acceptance is None):
+                    raise MigrationConflictError(
+                        "Source package requires its own acceptance workflow"
+                    )
+                if company_acceptance is not None and (
+                    OdooSourceCompanyScopeReference.from_json(
+                        str(state[3])
+                    ).logical_hash
+                    != company_acceptance.scope_hash
+                ):
+                    raise MigrationConflictError(
+                        "Source company choice changed before acceptance"
+                    )
+                if state[:3] == expected_draft:
                     connection.execute(
                         """
                         UPDATE source_package_state
@@ -155,17 +174,36 @@ class FoundationSourcePackageRecords(FoundationRepositoryMixin):
                         """,
                         [package_hash],
                     )
+                    detail: dict[str, object] = {"package_hash": package_hash}
+                    if company_acceptance is not None:
+                        detail.update(
+                            company_acceptance=company_acceptance.to_dict(),
+                            request_hash=company_acceptance.request_hash,
+                        )
                     self._insert_source_package_event(
                         connection,
                         revision=expected_package_revision + 1,
                         event_type="SOURCE_PACKAGE_FROZEN",
-                        detail={"package_hash": package_hash},
+                        detail=detail,
                         actor=actor,
                         occurred_at=frozen_at,
                     )
-                elif state != expected_frozen:
+                elif state[:3] != expected_frozen:
                     raise MigrationConflictError(
                         "Source package changed before acceptance"
+                    )
+                elif company_acceptance is not None and (
+                    str(state[4]) != frozen_at.isoformat()
+                    or read_company_acceptance_receipt(
+                        connection,
+                        revision=expected_package_revision + 1,
+                        package_hash=package_hash,
+                        frozen_at=frozen_at.isoformat(),
+                    )
+                    != company_acceptance
+                ):
+                    raise MigrationConflictError(
+                        "Source package already belongs to another acceptance"
                     )
                 connection.commit()
             except Exception:

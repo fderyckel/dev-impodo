@@ -90,8 +90,18 @@ snapshot. Impodo stops when its checks detect changes during the capture.
 Select **Retention details** beside a saved version to review its recorded
 capture size and the runs that use its Data version. Impodo lists the first
 50 runs and shows the total, including runs that have not completed a restore.
-This view does not remove data. The recorded capture size is not a measure of
-how much disk space deletion could recover.
+The recorded capture size is not a measure of how much disk space could be recovered.
+
+An eligible older version can be taken out of use here. Review the references,
+select **Confirm retirement of version** for that version, and select
+**Retire saved version**. The retired version no longer appears as a restore
+or download choice. Its records and protected evidence remain stored; retirement
+does not free disk space or delete any Odoo records.
+
+Impodo retains the latest complete version. When a capture workspace is still
+open, or other runs, workspaces, configurations or saved destinations use the
+records, the page explains why retirement is blocked. The action does not
+close workspaces or discard their work.
 
 ### Check and restore a version
 

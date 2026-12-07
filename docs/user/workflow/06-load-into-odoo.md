@@ -135,19 +135,29 @@ Leave **All records** selected only when the complete identifier is unique
 across that record type.
 
 For a hierarchy within one record type, choose its parent relationship under
-**Match within**. Select **Reuse existing destination records only** if every
-record already exists, or **Reuse existing; create missing hierarchy records**
-to prepare missing records. Impodo keeps all captured records and ancestors.
-An optional **Additional hierarchy scope**
-must be explicitly blank for every hierarchy record. For example, Impodo
-requires Odoo 20 shared Product Categories to have no company assignment.
-Impodo reuses each unique destination match unchanged. For example, if `Europe`
-and its child `Belgium` are missing, Impodo prepares the minimum identity and
-required values for `Europe` first, then `Belgium`, then any records linked to
-them. Review any required values before approving the transfer. Ambiguous
-identities stop matching. Existing records are never updated by this hierarchy
-policy. Odoo 19's standard Product Category uses the qualified stored complete
-path. This choice applies to an ordinary transfer, not a saved-data restore.
+**Match within**. Impodo keeps all captured records and ancestors. An optional
+**Additional hierarchy scope** must be explicitly blank for every hierarchy
+record. For example, Impodo requires Odoo 20 shared Product Categories to have
+no company assignment.
+
+Under **Hierarchy policy**, choose:
+
+- **Reuse existing destination records only** if every record already exists
+  and must remain unchanged.
+- **Reuse existing; create missing hierarchy records** to prepare missing
+  records while keeping existing matches unchanged. For example, if `Europe`
+  and its child `Belgium` are missing, Impodo prepares the minimum identity and
+  required values for `Europe` first, then `Belgium`, then any records linked
+  to them. Review any required values before approving the transfer.
+- **Update existing hierarchy values only** to change the selected writable
+  stored values of existing records. Every captured record must match exactly
+  once. Select other fields besides the identifiers. Impodo keeps record
+  identities, parent links and other relationships unchanged. If a record is
+  missing, choose a separate create-missing transfer first.
+
+Ambiguous identities stop matching. Odoo 19's standard Product Category uses
+the qualified stored complete path. These recursive hierarchy choices apply
+to an ordinary transfer, not a saved-data restore.
 
 For records matched within a parent, **Put this source record aside** is not
 available for identity issues. Correct the identifier or parent choice and
@@ -234,9 +244,11 @@ destination-owned setup such as Company. Review the referenced and ignored
 record counts. You cannot enable creates or updates for those record types
 here. It also keeps **Keep linked value** fixed to **Reuse existing, create
 missing**: existing matches remain unchanged and only the minimum reviewed
-fields may be written for a missing record.
+fields may be written for a missing record. Stage 5 also keeps
+**Update existing hierarchy values only** fixed: review the selected scalar
+fields, with no creates or relationship changes for that record type.
 
-For each transferable record type, choose one policy:
+For each other transferable record type, choose one policy:
 
 - **Reuse existing, create missing** reuses a unique match and creates only a
   missing record.

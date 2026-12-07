@@ -19,6 +19,7 @@ from impodo.adapters.protected_destination_identity_aliases import (
 from impodo.adapters.protected_project_evidence_store import (
     ProtectedProjectEvidenceStore,
 )
+from impodo.domain.serialization import canonical_json
 from impodo.domain.shared.access import (
     AuthorizationError,
     Capability,
@@ -30,6 +31,11 @@ from impodo.web.presenters.identity_alias_forms import identity_alias_form_rows
 from impodo.web.routers.destination_matching import build_destination_matching_router
 from tests.application.workspace.test_aliased_odoo_transfer import (
     AliasedTransferFixture,
+)
+from tests.application.workspace.test_composite_aliased_transfer import (
+    SOURCE_KEYS,
+    TARGET_KEYS,
+    CompositeAliasedTransferFixture,
 )
 from tests.application.workspace.test_destination_matching import BINDING_HASH
 from tests.application.workspace.test_transfer_review import _WorkspaceRepository
@@ -82,7 +88,10 @@ class DestinationIdentityAliasRouteTests(unittest.TestCase):
                 read_current_origins=lambda _, *, dataset_id, **__: (
                     None,
                     fixture.origins[dataset_id],
-                )
+                ),
+                read_current_origins_by_dataset=lambda _, *, dataset_ids, **__: {
+                    dataset_id: fixture.origins[dataset_id] for dataset_id in dataset_ids
+                },
             ),
         )
         return context, repository, source
@@ -115,6 +124,75 @@ class DestinationIdentityAliasRouteTests(unittest.TestCase):
                     fixture.workspace.workspace_id,
                 )
             )
+
+    def test_composite_mapping_forms_preserve_key_order_and_protected_drafts(self):
+        for major in (19, 20):
+            with self.subTest(major=major), TemporaryDirectory() as directory:
+                fixture = CompositeAliasedTransferFixture(major, aliases=False)
+                context, repository, _ = self._context(fixture, directory)
+                entries = [
+                    pair for pair in self._entries(fixture, fixture.workspace.revision)
+                    if not pair[0].startswith("identity_alias_")
+                ] + [("match_key_extra", f"{fixture.parent.dataset_id}::region-key")]
+                response = self._post(context, fixture, entries)
+                self.assertEqual(response.status_code, 303)
+                previous = repository.workspace.destination_match_plan
+                self.assertTrue(previous.ready)
+                fixture.targets["x.scope_parent"] = tuple(
+                    replace(record, values={"name": key[0], "x_region": key[1]})
+                    for record, key in zip(
+                        fixture.targets["x.scope_parent"], TARGET_KEYS, strict=True,
+                    )
+                )
+                entries = [
+                    (name, str(repository.workspace.revision) if name == "revision" else value)
+                    for name, value in entries
+                ] + [
+                    ("identity_alias_1_key_fields", canonical_json(("uom-name", "region-key"))),
+                    ("identity_alias_1_source_0_0", SOURCE_KEYS[0][0]),
+                    ("identity_alias_1_source_0_1", SOURCE_KEYS[0][1]),
+                    ("identity_alias_1_target_0_0", TARGET_KEYS[0][0]),
+                    ("identity_alias_1_target_0_1", TARGET_KEYS[0][1]),
+                ]
+                # The unmapped source row still requires an exact existing match.
+                fixture.targets["x.scope_parent"] = (
+                    fixture.targets["x.scope_parent"][0],
+                    replace(
+                        fixture.targets["x.scope_parent"][1],
+                        values={"name": SOURCE_KEYS[1][0], "x_region": SOURCE_KEYS[1][1]},
+                    ),
+                )
+                response = self._post(context, fixture, entries)
+                self.assertEqual(response.status_code, 303)
+                saved = repository.workspace.destination_match_plan
+                self.assertTrue(saved.ready)
+                self.assertIsNone(saved.identity_alias_evidence)
+                self.assertNotIn(SOURCE_KEYS[0][1], saved.to_json())
+                self.assertNotIn(TARGET_KEYS[0][1], saved.to_json())
+                evidence = context.destination_identity_aliases.read(PROJECT, saved)
+                self.assertEqual(evidence.values[0].binding.key_fields, ("name", "x_region"))
+                post = [
+                    (name, str(repository.workspace.revision))
+                    if name == "revision" else
+                    (name, f"{fixture.parent.dataset_id}::region-key")
+                    if name == "match_key" and value.startswith(fixture.parent.dataset_id + "::") else
+                    (name, f"{fixture.parent.dataset_id}::uom-name")
+                    if name == "match_key_extra" else (name, value)
+                    for name, value in entries
+                ] + [
+                    (f"identity_alias_1_{side}_1_{component}", "")
+                    for side in ("source", "target") for component in (0, 1)
+                ]
+                calls_before = len(fixture.calls)
+                with patch(
+                    "impodo.web.routers.destination_matching._render_matching",
+                    side_effect=lambda *args, **kwargs: HTMLResponse(str(kwargs["error"]), status_code=422),
+                ):
+                    rejected = self._post(context, fixture, post)
+                self.assertEqual(rejected.status_code, 422)
+                self.assertIn("restore their reviewed field order", rejected.body.decode())
+                self.assertEqual(len(fixture.calls), calls_before)
+                self.assertEqual(repository.workspace.destination_match_plan, saved)
 
     def test_new_mapping_is_checked_and_encrypted_for_both_majors_and_modes(self):
         for major in (19, 20):

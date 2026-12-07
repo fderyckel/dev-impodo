@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import unittest
 from dataclasses import replace
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
 from jinja2 import ChoiceLoader, DictLoader, Environment, FileSystemLoader
 
 from impodo.web.routers import transfer_review
-from tests.application.workspace.test_aliased_odoo_transfer import AliasedTransferFixture
+from tests.application.workspace.test_aliased_odoo_transfer import (
+    AliasedTransferFixture,
+)
+from tests.application.workspace.test_hierarchy_update_transfer import _HierarchyUpdates
 from tests.application.workspace.test_transfer_order import _model
 from tests.support.paths import REPOSITORY_ROOT
 
@@ -60,6 +63,26 @@ class TransferReviewPresenterTests(unittest.TestCase):
             self.assertIn("Review destination value mappings", html)
             self.assertNotIn("Reviewed parent A", html)
             self.assertNotIn("Parent B", html)
+
+    def test_hierarchy_updates_review_has_fixed_existing_scalar_policy(self) -> None:
+        fixture = _HierarchyUpdates(20, optional_scope=True)
+        plan = fixture.check()
+        model = next(item for item in plan.model_matches if item.model == "x.node")
+        html = self.templates.get_template("workspace_transfer_review.html").render(
+            migration_project=SimpleNamespace(display_name="Test project"),
+            transfer_review_approved=False,
+            transfer_review_current=False,
+            transfer_review_stale=False,
+            transfer_review_package=None,
+            transfer_match_models=(model,),
+            workspace_state=SimpleNamespace(revision=7),
+            workspace_id="workspace-1",
+            csrf_token="csrf",
+        )
+        self.assertIn("Update existing hierarchy values only", html)
+        self.assertIn(f'name="policy_{model.dataset_id}" value="upsert"', html)
+        self.assertNotIn(f'<select id="policy_{model.dataset_id}"', html)
+        self.assertIn("Only non-identity scalar fields are included", html)
 
     def test_reference_only_model_is_locked_and_names_ignored_records(self) -> None:
         company = replace(

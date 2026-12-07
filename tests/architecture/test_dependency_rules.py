@@ -21,6 +21,7 @@ FORBIDDEN_IMPORTS = {
 }
 ADAPTER_CONSTRUCTION_MODULES = frozenset(
     {
+        "impodo.web.composition.company_group_matching",
         "impodo.web.composition.local_app",
         "impodo.web.composition.server_linux_admin",
         "impodo.web.composition.server_linux_administration",

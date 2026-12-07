@@ -18,6 +18,10 @@ from impodo.adapters.duckdb.schema.structure import read_table_columns
 from impodo.domain.project.foundation import MigrationStorageCompatibilityError
 
 _POST_V2_TABLES = (
+    "company_transfer_group_revision",
+    "company_transfer_group",
+    "company_transfer_group_identity",
+    "saved_odoo_version_retirement",
     "saved_odoo_source_binding",
     "odoo_workspace_database_binding",
     "odoo_database_generation_current",
@@ -136,6 +140,8 @@ class RegistryRestoreProfileUpgradeTests(unittest.TestCase):
                                 (2, 3, "saved-odoo-restore-profile-v3"),
                                 (3, 4, "saved-odoo-capture-recovery-v4"),
                                 (4, 5, "odoo-database-generation-authority-v5"),
+                                (5, 6, "saved-odoo-version-retirement-v6"),
+                                (6, 7, "company-transfer-group-draft-v7"),
                             ],
                         )
 

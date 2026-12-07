@@ -7,6 +7,9 @@ from dataclasses import replace
 from datetime import datetime
 from uuid import UUID, uuid4, uuid5
 
+from impodo.application.data_version.company_acceptance_receipt import (
+    MULTI_COMPANY_ACCEPTED_SOURCE_MESSAGE,
+)
 from impodo.application.data_version.source_packages import (
     DataVersionSourcePackage,
     SourcePackageOrigin,
@@ -140,6 +143,8 @@ class RunApplicationMaterializer:
         )
         if package is None:
             raise MigrationRunPlanningError("DataVersion source package is missing")
+        if package.odoo_company_scope is not None:
+            raise MigrationRunPlanningError(MULTI_COMPANY_ACCEPTED_SOURCE_MESSAGE)
         reviewed = {item.selection.recipe_id: item for item in review.applications}
         workspace_by_id = {item.workspace_id: item for item in bundle.workspaces}
         project = self._projects.get(bundle.run.project_id, actor=actor)

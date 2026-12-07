@@ -350,11 +350,40 @@ instead of silently deleting the last usable version.
 | Capture eligibility | The qualified capture policy exposes excluded coverage and supports admitted fields. | Company-dependent properties, translations, binary content and attachments remain excluded capability extensions. The first version does not establish a complete Chart of Accounts backup. |
 | Destination policies | [Restore compilation](../../src/impodo/domain/odoo_restore.py) and [restore composition](../../src/impodo/web/composition/saved_odoo_restore.py) apply field policies, schema decisions and effective verification through the shared transfer engine. Profiles retain one admitted direct existing-parent matching scope and protected scalar aliases for existing-only references, including Company A to Company B. | Broader parent/company identities and composite/scoped alias datasets remain unsupported. The matching-scope parent must currently be unscoped and uniquely present in the destination. Live qualification remains separate. |
 | Database reset and recovery | Restores use fresh workspaces, destination evidence and journals. Retained data can be opened without source access. | A local restore operation identity does not prove database generation. Qualify explicit reset declaration, stale-journal rejection, reused numeric IDs and source rebind at the same endpoint. |
-| Retention | Complete saved versions are pinned against ordinary expiry and successful-load cleanup. Retained versions currently block project deletion. The [retention view](../../src/impodo/application/odoo_saved_data_retention.py) discloses the retained evidence size and references from the owning Data version and runs. | Deliberate removal needs a durable retirement and admission fence, monotonic version numbers, protected cleanup and a recoverable storage-budget resolution. The read-only view does not authorize deletion or establish reclaimable disk bytes. |
+| Retention | Complete saved versions are pinned against ordinary expiry and successful-load cleanup. Retained versions currently block project deletion. The [retention view](../../src/impodo/application/odoo_saved_data_retention.py) discloses the retained evidence size and references. The confirmed browser retirement command atomically fences an expressly selected older version after checking its exact revision, hash, and isolated closed capture lineage. The immutable retirement receipt preserves the original version number and keeps the payload cleanup-pinned. | A qualified close-and-retire flow for open internal capture workspaces, wider reviewed historical-reference handling, protected cleanup and recoverable storage-budget resolution remain open. Retirement does not reclaim disk space or remove evidence. The latest complete restore point cannot retire through this bounded command. |
 | Operator and release qualification | Controlled route and application tests cover both majors and local/remote fixtures. | Complete fresh browser visual review, live ORM round trips, joined restart/recovery cases and applicable platform/performance evidence. |
 
 Use the shared checklist for priorities and exit conditions. Preserve the
 first version's working behavior while completing these requirements.
+
+### Bounded retirement admission and browser confirmation — 7 December 2026
+
+The [retirement registry](../../src/impodo/adapters/duckdb/saved_odoo_version_retirement.py)
+uses a forward schema upgrade and one registry transaction. A retired version
+cannot be opened for a new restore, exported, reused by a capture retry, or
+made the source of a new Data version, run or workspace. A comparison with a
+retired immediate predecessor is unavailable; it does not silently compare to
+a different capture. The latest version stays usable, and the next capture
+continues from its monotonically increasing number.
+
+The bounded command accepts only an older independently owned version, with
+its originating workspace closed and no running, incomplete, or additional
+runs, other workspaces, current source configuration, other saved references,
+child Data versions, restore binding or destination credential reference.
+A rejected command leaves that version retained. Existing registry evidence
+and source bytes remain present and protected; ordinary cleanup cannot
+reclaim the payload. A replay of the exact authorized retirement returns the
+original immutable receipt, rather than allocating another revision.
+
+The **Retention details** page now shows exact blockers and an explicit
+**Retire saved version** confirmation for eligible already-closed captures.
+The browser route rechecks the configuration revision, selected version hash,
+actor and active saved action without silently closing a workspace. Controlled
+route tests cover both Odoo majors and local/remote configuration modes.
+A later qualified close-and-retire flow and protected cleanup workflow must
+prove the disposition of all remaining evidence and recover interrupted
+cleanup before releasing storage. Do not interpret the retirement
+receipt as authority to silently remove the final usable version.
 
 ## Original implementation sequence
 

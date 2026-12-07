@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from impodo.domain.hierarchy import MAX_PARENT_DEPTH
+from impodo.domain.odoo.field_capabilities import is_editable_scalar_field
 from impodo.domain.odoo_provenance import OdooOriginBatch, OdooRelationshipOriginColumn
 from impodo.domain.serialization import canonical_json
 from impodo.domain.shared.models import (
@@ -86,6 +87,17 @@ class HierarchyIdentitySpec:
             raise HierarchyTransferIdentityError(
                 "The reviewed hierarchy identity shape is invalid"
             )
+
+
+def is_hierarchy_update_scalar_field(field: SchemaField | FieldMetadata | None) -> bool:
+    """Admit qualified stored values without editable projection side effects."""
+
+    return bool(
+        field is not None
+        and is_editable_scalar_field(field)
+        and field.stored is True
+        and field.computed is not True
+    )
 
 
 def hierarchy_identity_schema_problem(

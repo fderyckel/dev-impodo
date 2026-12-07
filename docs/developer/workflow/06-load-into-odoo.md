@@ -395,9 +395,19 @@ zero. Matching reconstructs exact literal identities and nested
 ambiguous ancestry, or a nonblank additional scope, blocks matching.
 With the `reuse_or_create` handling an ordinary transfer can create missing
 hierarchy records using compatible scalar keys, every scope relationship,
-and required create values. Existing records stay unchanged. No row omission
-or hierarchical upsert is admitted. Saved-data restore compilation does not
-admit this hierarchy shape.
+and required create values. Existing records stay unchanged. An explicit
+`update_existing_hierarchy` handling is available in ordinary transfer
+matching, recheck and load preparation. Every captured hierarchy identity
+must resolve to exactly one existing destination record. The matcher compares
+only qualified stored non-identity scalar write fields. The review binds the
+existing-only scope, with no create providers or relationship writes. The
+compiler independently reconstructs the protected recursive identity and
+rejects missing targets, changed field capabilities and any identity or
+relationship writes. Execution admission rejects a row whose disposition or
+scalar intents differ from that reviewed shape. No row omission, partial
+hierarchy update or mixed create/update policy is admitted by this capability.
+Group matching and saved-data restore remain outside the ordinary hierarchy
+update capability.
 
 Odoo 20 Product Categories qualify through this same contract, with the native
 metadata-specific key recommendation and an explicitly blank Company link.
@@ -430,6 +440,14 @@ interruption before and after root acceptance, repeat matching, required
 values, classification drift and tampered create-intent rejection. These are
 controlled fixtures on both majors and connection modes, not live ORM or
 Windows performance evidence. The
+[hierarchy update suite](../../../tests/application/workspace/test_hierarchy_update_transfer.py)
+checks a compound-key custom hierarchy through exact existing target matching,
+review, preflight, compilation, journalled scalar updates, independent
+read-back, before/after-write interruption recovery, repeat matching, and
+missing, ambiguous, incompatible and forged identity/scope update rejection.
+It covers both majors, local and remote modes, with and without an explicitly
+blank additional scope. This is controlled evidence, not live qualification
+or a latency claim. The
 [create-ancestor lookup tests](../../../tests/application/workspace/execution/test_create_ancestor_matches.py)
 check that an approved absent parent propagates absence without an invented
 numeric destination identifier and that unresolved or ambiguous unreviewed

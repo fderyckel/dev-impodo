@@ -12,7 +12,11 @@ from impodo.domain.odoo_saved_data import (
     SavedOdooRestoreProfile,
     SavedOdooSetSummary,
 )
-from impodo.domain.odoo_saved_data_retention import SavedOdooRetentionReferences
+from impodo.domain.odoo_saved_data_retention import (
+    SavedOdooRetentionReferences,
+    SavedOdooVersionRetirement,
+)
+from impodo.domain.shared.access import ActorIdentity
 
 
 class SavedOdooDataRepository(Protocol):
@@ -76,6 +80,12 @@ class SavedOdooDataRepository(Protocol):
     def retention_impact_references(
         self, version: SavedOdooDataVersion
     ) -> SavedOdooRetentionReferences: ...
+
+    def retire_version(
+        self, project_id: str, saved_data_id: str, version_number: int, *,
+        expected_revision: int, expected_version_hash: str, operation_id: str,
+        actor: ActorIdentity,
+    ) -> SavedOdooVersionRetirement: ...
 
     def get_version_for_operation(
         self, project_id: str, saved_data_id: str, operation_id: str

@@ -12,6 +12,9 @@ if TYPE_CHECKING:
 
     import duckdb
 
+    from impodo.application.data_version.company_acceptance_receipt import (
+        CompanySourceAcceptanceReceipt,
+    )
     from impodo.application.data_version.source_packages import (
         DataVersionSourcePackage,
         WorkspaceSourceProjection,
@@ -66,6 +69,10 @@ class FoundationRepositoryMixin:
             data_version_id: str,
         ) -> DataVersionSourcePackage | None: ...
 
+        def require_ordinary_data_version(
+            self, data_version_id: str, project_id: str, *, allow_selected_draft: bool = False,
+        ) -> None: ...
+
         def get_workspace_source_projection(
             self,
             workspace_id: str,
@@ -74,6 +81,7 @@ class FoundationRepositoryMixin:
         def _get_data_version_registry(
             self,
             data_version_id: str,
+            *, require_reusable: bool = False,
         ) -> DataVersion: ...
 
         def _get_workspace_registry(
@@ -100,6 +108,7 @@ class FoundationRepositoryMixin:
             expected_revision: int | None,
             detail: Mapping[str, object],
             actor: Actor,
+            connection: duckdb.DuckDBPyConnection | None = None,
         ) -> MigrationOperationIntent: ...
 
         def _finish_pending_intent(
@@ -215,6 +224,16 @@ class FoundationRepositoryMixin:
             package_hash: str,
             expected_package_revision: int,
             frozen_at: datetime,
+            actor: Actor,
+            company_acceptance: CompanySourceAcceptanceReceipt | None = None,
+        ) -> None: ...
+
+        def _commit_source_freeze(
+            self,
+            connection: duckdb.DuckDBPyConnection,
+            data_version: DataVersion,
+            intent: MigrationOperationIntent,
+            *,
             actor: Actor,
         ) -> None: ...
 

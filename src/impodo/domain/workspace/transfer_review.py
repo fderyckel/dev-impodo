@@ -170,9 +170,18 @@ class TransferReviewDataset:
             raise ValueError("Transfer-review model policy is invalid")
         if self.model_policy == "reuse_only" and self.destination_create_record_count:
             raise ValueError("Reuse-only models cannot have missing destination records")
-        if self.hierarchical_identity and (
-            self.model_policy == "upsert" or self.excluded_source_record_count
-            or (not self.destination_create_record_count and (self.scalar_write_fields or self.relationship_write_fields))
+        if self.hierarchical_identity and self.excluded_source_record_count:
+            raise ValueError("Hierarchical review requires every captured record")
+        if self.hierarchy_update_only:
+            if (
+                self.destination_create_record_count
+                or not self.scalar_write_fields
+                or self.relationship_write_fields
+                or {*self.key_fields, *self.scope_fields}.intersection(self.scalar_write_fields)
+            ):
+                raise ValueError("Hierarchy updates require existing records and non-identity scalar fields")
+        elif self.hierarchical_identity and (
+            (not self.destination_create_record_count and (self.scalar_write_fields or self.relationship_write_fields))
             or (self.destination_create_record_count and (
                 self.model_policy != "create_if_missing"
                 or not set(self.key_fields).issubset(self.scalar_write_fields)
@@ -201,6 +210,12 @@ class TransferReviewDataset:
             self.scalar_write_fields + self.relationship_write_fields
         ):
             raise ValueError("Excluded source fields cannot be in the write scope")
+
+    @property
+    def hierarchy_update_only(self) -> bool:
+        """An approved existing-only scalar update of a hierarchy."""
+
+        return self.hierarchical_identity and self.model_policy == "upsert"
 
     @property
     def hierarchical_identity(self) -> bool:

@@ -125,16 +125,19 @@ def compile_odoo_relationship_datasets(
                     "The saved source relationship requires reuse-or-create-minimum "
                     f"handling for {related.model}"
                 )
-        relationships_by_owner[owner.dataset_id].append(
-            _compile_relationship(relationship, owner, related, models_by_dataset)
-        )
+        if not owner.hierarchy_update_only:
+            relationships_by_owner[owner.dataset_id].append(
+                _compile_relationship(relationship, owner, related, models_by_dataset)
+            )
 
     return tuple(
         DatasetMapping(
             dataset_id=item.dataset_id,
             target_model=item.model,
             mode=(
-                MappingTargetMode.REFERENCE
+                MappingTargetMode.UPDATE
+                if item.hierarchy_update_only
+                else MappingTargetMode.REFERENCE
                 if item.hierarchical_identity and not item.destination_create_key_count
                 else MappingTargetMode.UPSERT
                 if item.destination_handling == "transfer"

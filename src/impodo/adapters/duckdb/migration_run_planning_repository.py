@@ -6,6 +6,7 @@ import json
 from collections.abc import Mapping
 from datetime import datetime
 
+from impodo.domain.odoo_saved_data_retention import SavedOdooVersionRetiredError
 from impodo.domain.project.foundation import (
     FaultInjector,
     MigrationConflictError,
@@ -138,6 +139,7 @@ class MigrationRunPlanningRepository:
         """Create one run, target, plan, and all applications atomically."""
 
         operation_id = require_uuid(operation_id, "operation_id")
+        self.foundation.require_ordinary_data_version(run.data_version_id, run.project_id)
         detail = {
             "applications": [self._planned_dict(item) for item in applications],
             "requirement_plan": requirement_plan.to_dict(),
@@ -208,6 +210,7 @@ class MigrationRunPlanningRepository:
         """Activate an existing setup-only Test run with fresh evidence."""
 
         operation_id = require_uuid(operation_id, "operation_id")
+        self.foundation.require_ordinary_data_version(run.data_version_id, run.project_id)
         detail = {
             "applications": [self._planned_dict(item) for item in applications],
             "reference_bundle": (
@@ -265,9 +268,11 @@ class MigrationRunPlanningRepository:
             raise MigrationConflictError(
                 "Operation identity does not belong to this Test activation"
             )
+        stored = self._stored_plan(intent.detail)
+        self.foundation.require_ordinary_data_version(stored[0].data_version_id, stored[0].project_id)
         return self._continue_test_activation(
             intent,
-            stored=self._stored_plan(intent.detail),
+            stored=stored,
             stored_binding=TestRunSetupBinding.from_dict(
                 _stored_mapping(
                     intent.detail.get("test_binding"),
@@ -352,6 +357,7 @@ class MigrationRunPlanningRepository:
         """Activate an existing setup-only run with fresh Production evidence."""
 
         operation_id = require_uuid(operation_id, "operation_id")
+        self.foundation.require_ordinary_data_version(run.data_version_id, run.project_id)
         detail = {
             "activation_inputs": dict(activation_inputs) if activation_inputs is not None else None,
             "applications": [self._planned_dict(item) for item in applications],
@@ -444,6 +450,7 @@ class MigrationRunPlanningRepository:
                 "Operation identity does not belong to this Production activation"
             )
         stored = self._stored_plan(intent.detail)
+        self.foundation.require_ordinary_data_version(stored[0].data_version_id, stored[0].project_id)
         stored_binding = self._production_binding_from_dict(
             _stored_mapping(
                 intent.detail.get("production_binding"),
@@ -514,6 +521,8 @@ class MigrationRunPlanningRepository:
                 "Operation identity does not belong to integrated run planning"
             )
         if intent.state is not MigrationOperationState.COMMITTED:
+            run = self.foundation.get_migration_run(intent.owner_id)
+            self.foundation.require_ordinary_data_version(run.data_version_id, run.project_id)
             self.foundation._finish_pending_intent(
                 operation_id,
                 stage="APPLICATIONS_MATERIALIZED",
@@ -1162,18 +1171,23 @@ class MigrationRunPlanningRepository:
         reference_bundle: MigrationRunReferenceBundle | None,
     ) -> None:
         data_version = connection.execute(
-            "SELECT project_id, purpose, state FROM data_version "
-            "WHERE data_version_id = ?",
+            """SELECT project_id, purpose, state, EXISTS(
+                   SELECT 1 FROM saved_odoo_version_retirement t
+                   WHERE t.data_version_id = d.data_version_id
+               ) FROM data_version d WHERE data_version_id = ?""",
             [run.data_version_id],
         ).fetchone()
         expected_purpose = run.purpose.value
         if (
             expected_purpose not in {"TEST", "PRODUCTION"}
-            or data_version != (run.project_id, expected_purpose, "FROZEN")
+            or data_version is None
+            or tuple(data_version[:3]) != (run.project_id, expected_purpose, "FROZEN")
         ):
             raise MigrationConflictError(
                 "Integrated planning requires one frozen matching DataVersion"
             )
+        if bool(data_version[3]):
+            raise SavedOdooVersionRetiredError()
         if target_binding.environment != expected_purpose:
             raise MigrationConflictError(
                 "Run purpose and target environment do not match"

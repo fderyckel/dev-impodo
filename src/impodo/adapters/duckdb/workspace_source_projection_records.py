@@ -55,6 +55,7 @@ class WorkspaceSourceProjectionRecords:
             raise MigrationConflictError(
                 "Workspace source projection no longer matches its DataVersion"
             )
+        package.require_single_context_source()
         datasets = tuple(package.dataset(str(item[0])) for item in dataset_rows)
         if any(
             dataset.snapshot_hash != str(stored[1])

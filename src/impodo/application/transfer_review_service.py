@@ -99,6 +99,11 @@ class TransferReviewService:
                     "existing records must stay unchanged and only missing records "
                     "may be created"
                 )
+            if item.hierarchy_update_only and model_policy != "upsert":
+                raise WorkspaceError(
+                    f"{item.model_label} was checked for existing hierarchy value updates. "
+                    "To reuse records unchanged, check the destination again with that policy."
+                )
             if model_policy == "reuse_only" and item.destination_create_key_count:
                 raise WorkspaceError(
                     f"{item.model_label} has {item.destination_create_key_count} missing "
@@ -154,6 +159,17 @@ class TransferReviewService:
         scalar_write_fields_by_dataset: dict[str, tuple[str, ...]] = {}
         relationship_write_fields_by_dataset: dict[str, tuple[str, ...]] = {}
         for item in match_plan.model_matches:
+            if item.hierarchy_update_only:
+                relationship_names = set(relationships_by_owner[item.dataset_id])
+                if (
+                    item.destination_create_key_count
+                    or not item.compatible_fields
+                    or relationship_names.intersection(item.compatible_fields)
+                ):
+                    raise WorkspaceError("Hierarchy updates require existing records and reviewed non-identity scalar fields")
+                scalar_write_fields_by_dataset[item.dataset_id] = item.compatible_fields
+                relationship_write_fields_by_dataset[item.dataset_id] = ()
+                continue
             if item.hierarchical_identity and not item.destination_create_key_count:
                 scalar_write_fields_by_dataset[item.dataset_id] = ()
                 relationship_write_fields_by_dataset[item.dataset_id] = ()

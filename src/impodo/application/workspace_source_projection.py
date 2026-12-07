@@ -82,6 +82,7 @@ class WorkspaceMappingSourceProjection:
         if context is None:
             return None
         projection, package = context
+        package.require_single_context_source()
         datasets = tuple(item.to_mapping_dataset() for item in projection.datasets)
         version = 1
         selection = canonical_mapping_source_selection(
@@ -125,6 +126,7 @@ class WorkspaceMappingSourceProjection:
         if context is None:
             return None
         projection, package = context
+        package.require_single_context_source()
         if package.content_hash != projection.package_hash:
             return None
         selected_ids = {item.dataset_id for item in projection.datasets}
@@ -164,6 +166,7 @@ class WorkspaceMappingSourceProjection:
         if context is None:
             return ()
         projection, package = context
+        package.require_single_context_source()
         if package.content_hash != projection.package_hash:
             return ()
         selected_ids = {item.dataset_id for item in projection.datasets}

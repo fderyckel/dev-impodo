@@ -26,6 +26,7 @@ class FoundationMigrationRunCommands(FoundationRepositoryMixin):
         actor: Actor,
         fault: FaultInjector | None = None,
     ) -> MigrationRun:
+        self.require_ordinary_data_version(run.data_version_id, run.project_id)
         intent = self._reserve_intent(
             operation_id=operation_id,
             project_id=run.project_id,
@@ -45,6 +46,8 @@ class FoundationMigrationRunCommands(FoundationRepositoryMixin):
                 "MigrationRun operation detail",
             )
         )
+        if (stored.data_version_id, stored.project_id) != (run.data_version_id, run.project_id):
+            self.require_ordinary_data_version(stored.data_version_id, stored.project_id)
         self._fault(fault, "INTENT_RESERVED")
         self._insert_run_if_needed(stored, intent, actor)
         self._fault(fault, "REGISTRY_COMMITTED")

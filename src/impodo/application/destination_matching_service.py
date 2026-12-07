@@ -50,6 +50,9 @@ from impodo.domain.odoo.field_capabilities import (
     is_editable_scalar_field,
     is_editable_scalar_projection,
 )
+from impodo.domain.odoo.transfer_field_capabilities import (
+    is_transferable_relationship_field,
+)
 from impodo.domain.odoo_provenance import OdooOriginBatch
 from impodo.domain.odoo_relationship_scope import (
     OdooRelationshipCaptureAction,
@@ -61,7 +64,6 @@ from impodo.domain.odoo_source_policy import (
     CURRENT_ODOO_SOURCE_POLICY,
     odoo_source_policy,
 )
-from impodo.domain.odoo_source_scope import is_writable_related_many2one
 from impodo.domain.serialization import content_hash
 from impodo.domain.shared.models import (
     BusinessReference,
@@ -77,14 +79,21 @@ from impodo.domain.workspace.business_keys import (
     recommend_business_key,
 )
 from impodo.domain.workspace.contracts import (
-    OdooSchemaCatalog,
     SchemaField,
     SchemaModel,
     SourceSelection,
 )
+from impodo.domain.workspace.destination_identity_evidence import (
+    DestinationIdentityRowEvidence,
+    DestinationIdentityStatus,
+    DestinationMatchIdentityEvidence,
+    DestinationModelIdentityEvidence,
+    protected_matching_origins_hash,
+)
 from impodo.domain.workspace.destination_matching import (
     DESTINATION_CREATE_ONLY_HANDLINGS,
     DESTINATION_HANDLINGS,
+    DESTINATION_HIERARCHY_UPDATE_HANDLING,
     DESTINATION_NO_WRITE_HANDLINGS,
     DestinationCreateFieldDecision,
     DestinationCreateFieldEvidence,
@@ -104,6 +113,7 @@ from impodo.domain.workspace.hierarchical_transfer_identity import (
     hierarchy_identity_schema_problem,
     hierarchy_identity_token,
     hierarchy_record_references,
+    is_hierarchy_update_scalar_field,
 )
 from impodo.domain.workspace.odoo_relationship_compilation import (
     OdooRelationshipCompilationError,
@@ -121,6 +131,7 @@ from impodo.domain.workspace.transfer_identity_aliases import (
     DestinationIdentityAliasEvidence,
     DestinationIdentityAliasEvidenceValue,
     TransferIdentityAliasBinding,
+    is_composite_identity_alias_field,
     resolve_transfer_identity_aliases,
 )
 from impodo.domain.workspace.workbench import (
@@ -134,8 +145,22 @@ DESTINATION_MATCH_RECORD_LIMIT = MAX_KEYS_PER_RECORD_REQUEST + 1
 _TEXT_KEY_TYPES = frozenset({"char", "text", "selection"})
 
 
+
+class MatchingSourceSchema(Protocol):
+    """Read-only, verified source metadata needed by the shared matcher."""
+
+    @property
+    def models(self) -> tuple[SchemaModel, ...]: ...
+
+    @property
+    def odoo_version(self) -> str: ...
+
+    @property
+    def content_hash(self) -> str: ...
+
+
 def selected_governed_transfer_problems(
-    selection: SourceSelection, schema: OdooSchemaCatalog,
+    selection: SourceSelection, schema: MatchingSourceSchema,
 ) -> dict[str, str]:
     """Report each mandatory reviewed identity's capture prerequisites."""
 
@@ -167,13 +192,13 @@ def selected_governed_transfer_problems(
     return problems
 
 
-def selected_governed_transfer_problem(selection: SourceSelection, schema: OdooSchemaCatalog) -> str | None:
+def selected_governed_transfer_problem(selection: SourceSelection, schema: MatchingSourceSchema) -> str | None:
     """Keep unqualified mandatory identities out of new destination checks."""
 
     return next(iter(selected_governed_transfer_problems(selection, schema).values()), None)
 
 
-def _requests_hierarchy(selection: SourceSelection, schema: OdooSchemaCatalog, choices: Sequence[DestinationMatchKeyChoice]) -> bool:
+def _requests_hierarchy(selection: SourceSelection, schema: MatchingSourceSchema, choices: Sequence[DestinationMatchKeyChoice]) -> bool:
     """Identify an explicit or mandatory recursive identity before loading restore policies."""
 
     models = {model.name: model for model in schema.models}
@@ -322,6 +347,7 @@ class _PreparedModel:
     source_identity_values: tuple[tuple[bool | int | float | str, ...], ...]
     source_fields: tuple[SchemaField, ...]
     destination_managed_fields: tuple[str, ...]
+    identity_source_rows: tuple[tuple[str | None, ...], ...] | None = dataclass_field(default=None, repr=False)
     minimum_identity_fields: tuple[str, ...] = ()
     minimum_identity_relationship_fields: tuple[str, ...] = ()
     excluded_source_row_numbers: tuple[int, ...] = ()
@@ -337,6 +363,7 @@ class _PreparedModel:
     destination_scope_references: Mapping[int, BusinessReference] = dataclass_field(default_factory=dict)
     source_query_keys: tuple[str, ...] = ()
     identity_aliases: tuple[ValueMapping, ...] = ()
+    composite_alias_key_types: tuple[str, ...] = ()
     identity_alias_binding: TransferIdentityAliasBinding | None = None
     destination_identity_by_source: Mapping[str, tuple[str, ...]] = dataclass_field(default_factory=dict)
     source_token_by_destination: Mapping[str, str] = dataclass_field(default_factory=dict)
@@ -386,35 +413,67 @@ def _prepared_record_identity(item: _PreparedModel, row: TargetRecord) -> str:
     return item.source_token_by_destination.get(key, "") if item.identity_aliases else key
 
 
-_ODOO_DESTINATION_MANAGED_SCALAR_FIELDS = frozenset({"parent_path"})
-
-
-def _is_transferable_relationship_field(
-    field: SchemaField,
-    selected_model_names: set[str],
-) -> bool:
-    """Return whether captured relationship provenance may become a write.
-
-    Odoo-source capture deliberately retains read-only and computed links as
-    provenance. Destination matching must not reinterpret those Odoo-managed
-    links as fields that a generic transfer should write.
-    """
-
-    writable_related_many2one = is_writable_related_many2one(field)
-    return bool(
-        field.type in {"many2one", "many2many"}
-        and field.relation in selected_model_names
-        and field.stored is not False
-        and (field.related is not True or writable_related_many2one)
-        and field.company_dependent is False
-        and field.exportable is True
-        and not (
-            field.computed is True
-            and field.has_inverse is not True
-            and not writable_related_many2one
+def _identity_row_evidence(
+    ordinal: int,
+    token: str,
+    omitted: bool,
+    source_counts: Mapping[str, int],
+    destination_counts: Mapping[str, int],
+    identity_targets: Mapping[str, int],
+    destination_unresolved: bool,
+) -> DestinationIdentityRowEvidence:
+    """Select a target only when both sides have one complete reviewed match."""
+    if omitted:
+        return DestinationIdentityRowEvidence(ordinal, DestinationIdentityStatus.OMITTED, "", None)
+    if not token:
+        return DestinationIdentityRowEvidence(ordinal, DestinationIdentityStatus.SOURCE_BLANK, "", None)
+    if source_counts[token] != 1:
+        status = DestinationIdentityStatus.SOURCE_DUPLICATE
+    elif destination_unresolved:
+        status = DestinationIdentityStatus.TARGET_UNRESOLVED
+    elif destination_counts.get(token, 0) > 1:
+        status = DestinationIdentityStatus.TARGET_AMBIGUOUS
+    elif not destination_counts.get(token, 0):
+        status = DestinationIdentityStatus.TARGET_MISSING
+    else:
+        return DestinationIdentityRowEvidence(
+            ordinal, DestinationIdentityStatus.TARGET_UNIQUE, token, identity_targets[token],
         )
-        and not (field.readonly and field.has_inverse is not True)
+    return DestinationIdentityRowEvidence(ordinal, status, token, None)
+
+
+def _protected_identity_read_unresolved(
+    item: _PreparedModel,
+    result: DestinationModelMatch,
+    source: SchemaModel,
+    metadata: MetadataSnapshot,
+    records: RecordSnapshot,
+) -> bool:
+    """Do not select protected IDs from incomplete key or scope evidence."""
+    if not item.source_counts:
+        return False
+    destination = metadata.models.get(item.model)
+    required = set(item.key_fields) | set(item.scope_fields)
+    source_fields = {field.name: field for field in source.fields}
+    return (
+        result.destination_limit_reached
+        or destination is None
+        or not required.issubset(records.requested_fields.get(item.model, ()))
+        or item.model not in records.records
+        or any(
+            (target := destination.fields.get(name)) is None
+            or target.type != source_fields[name].type
+            or target.relation != source_fields[name].relation
+            for name in required
+        )
+        or any(
+            record.model != item.model or not required.issubset(record.values)
+            for record in records.records[item.model]
+        )
     )
+
+
+_ODOO_DESTINATION_MANAGED_SCALAR_FIELDS = frozenset({"parent_path"})
 
 
 def _reviewed_relationship(
@@ -641,7 +700,7 @@ class DestinationMatchingService:
         self,
         workspace: WorkspaceState,
         selection: SourceSelection,
-        source_schema: OdooSchemaCatalog,
+        source_schema: MatchingSourceSchema,
         choices: Sequence[DestinationMatchKeyChoice],
         *,
         api_key: str,
@@ -655,11 +714,32 @@ class DestinationMatchingService:
         row_inclusion_confirmation_hash: str | None = None,
         restore_plans: Mapping[str, OdooRestorePlan] | None = None,
         record_snapshot_sink: Callable[[RecordSnapshot], None] | None = None,
+        identity_evidence_sink: Callable[[DestinationMatchIdentityEvidence], None] | None = None,
+        allow_hierarchy_updates: bool = False,
+        allow_composite_identity_aliases: bool = False,
     ) -> DestinationMatchPlan:
-        """Return a current plan from one bounded metadata/record read."""
+        """Return a current plan from one bounded metadata/record read.
+
+        The optional protected identity sink receives complete row decisions
+        only after the normal plan and relationship validations succeed. Its
+        transient data must not be published as ordinary match evidence.
+        Composite reference aliases require the ordinary or saved workflow's
+        explicit capability; grouped matching remains outside that extension.
+        """
 
         if not workspace.destination_verified:
             raise WorkspaceError("Verify the destination Odoo connection first")
+        if identity_evidence_sink is not None:
+            # Copy only the narrow mapping; typed pages are immutable. The
+            # digest must describe the same origin input used throughout this
+            # matching check, even if a caller later changes its dictionary.
+            source_origins = dict(source_origins or {})
+        destination_binding_hash = ""
+        if identity_evidence_sink is not None:
+            binding = workspace.destination_database_binding
+            if binding is None:
+                raise WorkspaceError("Review the current destination database before checking protected identities")
+            destination_binding_hash = binding.content_hash
         if (
             workspace.saved_restore_generation_id is not None
             and _requests_hierarchy(selection, source_schema, choices)
@@ -771,7 +851,8 @@ class DestinationMatchingService:
                     if (field := fields_by_name.get(column.source_name)) is not None
                 )
                 if (
-                    len(key_fields) != len(source_columns)
+                    not key_fields
+                    or len(key_fields) != len(source_columns)
                     or any(
                         field.type not in _TEXT_KEY_TYPES | {"integer"}
                         for field in key_fields
@@ -780,6 +861,13 @@ class DestinationMatchingService:
                     raise WorkspaceError(
                         f"Choose a text first matching field and scalar components for {dataset.name}"
                     )
+                key_field = key_fields[0]
+                composite_alias = len(key_fields) > 1 and bool(chosen_aliases[dataset.dataset_id])
+                if composite_alias:
+                    if not allow_composite_identity_aliases:
+                        raise WorkspaceError("Composite reference mappings require an ordinary or saved transfer workflow.")
+                    if not all(is_composite_identity_alias_field(field) for field in key_fields):
+                        raise WorkspaceError("Composite reference mappings need verified stored, searchable text or selection key fields.")
                 hierarchy_spec = governed.hierarchy_spec if governed is not None else None
                 selected_scopes = chosen_scopes[dataset.dataset_id]
                 if hierarchy_spec is not None:
@@ -809,7 +897,7 @@ class DestinationMatchingService:
                         )
                     except ValueError as error:
                         raise WorkspaceError(str(error)) from error
-                if hierarchy_spec is None and key_fields[0].type not in _TEXT_KEY_TYPES:
+                if hierarchy_spec is None and key_field.type not in _TEXT_KEY_TYPES:
                     raise WorkspaceError(f"Choose a text first matching field for {dataset.name}")
                 if hierarchy_spec is None and governed is not None and selected_scopes:
                     raise WorkspaceError(f"Keep the required identity for {source_model.label}")
@@ -823,12 +911,21 @@ class DestinationMatchingService:
                     hierarchy_datasets = tuple(datasets_by_model[name] for name in hierarchy_spec.scope_models)
                     if any(destination_handlings[item.dataset_id] not in DESTINATION_NO_WRITE_HANDLINGS for item in hierarchy_datasets[1:]):
                         raise WorkspaceError(f"The additional hierarchy scope for {source_model.label} must use existing destination records")
-                    if destination_handlings[dataset.dataset_id] not in DESTINATION_NO_WRITE_HANDLINGS | DESTINATION_CREATE_ONLY_HANDLINGS:
-                        raise WorkspaceError(f"Choose reuse or create missing records for {source_model.label}. Existing hierarchy records must stay unchanged.")
+                    handling = destination_handlings[dataset.dataset_id]
+                    if handling == DESTINATION_HIERARCHY_UPDATE_HANDLING:
+                        if not allow_hierarchy_updates or restore_plans is not None or workspace.saved_restore_generation_id is not None:
+                            raise WorkspaceError("Hierarchy updates require an ordinary transfer.")
+                    elif handling not in DESTINATION_NO_WRITE_HANDLINGS | DESTINATION_CREATE_ONLY_HANDLINGS:
+                        raise WorkspaceError(
+                            f"Choose the hierarchy policy explicitly for {source_model.label}. "
+                            "Existing hierarchy records must stay unchanged without the update policy."
+                        )
                     if row_policies[dataset.dataset_id].mode is not RowInclusionMode.ALL_ROWS:
                         raise WorkspaceError(f"Keep every captured record and parent in the hierarchy of {source_model.label}")
                     hierarchy_dataset_ids = tuple(item.dataset_id for item in hierarchy_datasets)
                     chosen_scopes[dataset.dataset_id] = selected_scopes
+                if hierarchy_spec is None and destination_handlings[dataset.dataset_id] == DESTINATION_HIERARCHY_UPDATE_HANDLING:
+                    raise WorkspaceError("Choose a reviewed hierarchy identity before allowing existing hierarchy updates.")
                 if (
                     governed is None
                     and recommended_identity is not None
@@ -844,7 +941,6 @@ class DestinationMatchingService:
                         "prove that portable scoped match; choose a supported "
                         "identity before creating or reusing destination records."
                     )
-                key_field = key_fields[0]
                 if restore_plan is not None:
                     restored_keys = {field.source.name: field for field in restore_plan.fields}
                     if any(
@@ -855,6 +951,7 @@ class DestinationMatchingService:
                         raise WorkspaceError("Restore field mappings cannot change the selected matching identity")
                 source_counts: Counter[str] = Counter()
                 identity_by_key: dict[str, tuple[bool | int | float | str, ...]] = {}
+                identity_source_rows: tuple[tuple[str | None, ...], ...] | None = None
                 raw_exclusions = exclusions_by_dataset.get(dataset.dataset_id, ())
                 if any(
                     not isinstance(number, int)
@@ -890,6 +987,8 @@ class DestinationMatchingService:
                         raise WorkspaceError(
                             f"The frozen matching rows for {dataset.name} are inconsistent"
                         )
+                    if identity_evidence_sink is not None or composite_alias:
+                        identity_source_rows = rows
                     full_keys = tuple(portable_identity(row) for row in rows)
                     full_counts = Counter(value for value in full_keys if value)
                     issue_rows = {
@@ -910,7 +1009,7 @@ class DestinationMatchingService:
                             identity = portable_components(row)
                             if len(identity) == len(key_fields):
                                 identity_by_key[value] = identity
-                elif len(key_fields) == 1:
+                elif len(key_fields) == 1 and identity_evidence_sink is None:
                     raw_choices = self._source_values.source_identity_counts(
                         workspace.workspace_id,
                         dataset.dataset_id,
@@ -933,6 +1032,9 @@ class DestinationMatchingService:
                         if len(identity) == 1:
                             identity_by_key[value] = identity
                 else:
+                    # Protected evidence needs the exact source order. Derive
+                    # its counts and row tokens from one authoritative read
+                    # instead of rescanning the frozen snapshot after transport.
                     rows = self._source_values.source_key_tuples(
                         workspace.workspace_id,
                         dataset.dataset_id,
@@ -942,6 +1044,8 @@ class DestinationMatchingService:
                         raise WorkspaceError(
                             f"The frozen matching rows for {dataset.name} are inconsistent"
                         )
+                    if identity_evidence_sink is not None or composite_alias:
+                        identity_source_rows = rows
                     for row in rows:
                         if len(row) != len(key_fields):
                             raise WorkspaceError(
@@ -977,6 +1081,7 @@ class DestinationMatchingService:
                         key_field_label=key_field.label,
                         source_row_count=dataset.row_count,
                         source_counts=source_counts,
+                        identity_source_rows=identity_source_rows,
                         source_query_values=tuple(
                             identity_by_key[key] for key in sorted(identity_by_key)
                         ),
@@ -992,7 +1097,7 @@ class DestinationMatchingService:
                             and (
                                 _is_transferable_scalar_field(field, selected_source_names)
                                 or (
-                                    _is_transferable_relationship_field(field, selected_model_names)
+                                    is_transferable_relationship_field(field, selected_model_names)
                                     and _reviewed_relationship(source_model.name, field, source_models, reviewed_decisions)[0]
                                 )
                             )
@@ -1036,6 +1141,7 @@ class DestinationMatchingService:
                         scope_fields=chosen_scopes[dataset.dataset_id],
                         scope_dataset_ids=hierarchy_dataset_ids,
                         identity_aliases=chosen_aliases[dataset.dataset_id],
+                        composite_alias_key_types=tuple(field.type for field in key_fields) if composite_alias else (),
                         hierarchy_spec=hierarchy_spec,
                         hierarchy_key_types=tuple(field.type for field in key_fields) if hierarchy_spec is not None else (),
                     )
@@ -1184,22 +1290,46 @@ class DestinationMatchingService:
         create_field_decisions: list[DestinationCreateFieldDecision] = []
         create_field_values: list[DestinationCreateFieldEvidenceValue] = []
         destination_counts: dict[str, Counter[str]] = {}
+        identity_targets: dict[str, dict[str, int]] | None = (
+            {} if identity_evidence_sink is not None else None
+        )
+        identity_unresolved: dict[str, bool] = {}
         for item in sorted(prepared, key=lambda current: current.model):
+            targets = (
+                identity_targets.setdefault(item.dataset_id, {})
+                if identity_targets is not None else None
+            )
             result, counts, decisions, values = self._result(
-                item, metadata, records, tuple(prepared)
+                item, metadata, records, tuple(prepared), identity_targets=targets,
             )
             model_results.append(result)
             create_field_decisions.extend(decisions)
             create_field_values.extend(values)
             destination_counts[item.model] = counts
-        relationships = self._run_local(lambda: self._relationship_results(
-            workspace.workspace_id,
-            tuple(prepared),
-            source_schema,
-            source_origins or {},
-            destination_counts,
-            relationship_scope,
-        ))
+            if identity_targets is not None:
+                identity_unresolved[item.dataset_id] = _protected_identity_read_unresolved(
+                    item, result, source_models[item.model], metadata, records,
+                )
+        def finish_local():
+            # Use the already authenticated identity rows when requested.
+            # No database owner is retained across remote I/O.
+            relationships = self._relationship_results(
+                workspace.workspace_id, tuple(prepared), source_schema,
+                source_origins or {}, destination_counts, relationship_scope,
+            )
+            if identity_targets is None:
+                return relationships, ()
+            identity_models = tuple(
+                self._identity_model_evidence(
+                    item,
+                    destination_counts[item.model], identity_targets[item.dataset_id],
+                    destination_unresolved=identity_unresolved[item.dataset_id],
+                )
+                for item in sorted(prepared, key=lambda current: current.model)
+            )
+            return relationships, identity_models
+
+        relationships, identity_models = self._run_local(finish_local)
         recorded_at = datetime.now(UTC)
         schema_snapshot_hash = content_hash(metadata_snapshot_payload(metadata))
         record_snapshot_hash = content_hash(record_snapshot_payload(records))
@@ -1283,6 +1413,12 @@ class DestinationMatchingService:
             raise WorkspaceError(str(error)) from error
         if record_snapshot_sink is not None:
             record_snapshot_sink(records)
+        if identity_evidence_sink is not None:
+            identity_evidence_sink(DestinationMatchIdentityEvidence(
+                plan.content_hash, destination_binding_hash, identity_models,
+                protected_matching_origins_hash(source_origins or {}),
+                relationship_scope.content_hash if relationship_scope is not None else None,
+            ))
         return plan
 
     def _prepare_identity_aliases(
@@ -1297,7 +1433,7 @@ class DestinationMatchingService:
                 continue
             if item.scope_fields:
                 raise WorkspaceError("Identity aliases currently require an unscoped reference record type")
-            rows = self._source_values.source_key_tuples(workspace_id, item.dataset_id, item.source_column_keys)
+            rows = self._identity_source_rows(workspace_id, item)
             if len(rows) != item.source_row_count:
                 raise WorkspaceError("The source rows for the reviewed identity aliases changed")
             omitted = set(item.omitted_source_row_numbers)
@@ -1388,7 +1524,7 @@ class DestinationMatchingService:
 
         def source_values(item: _PreparedModel) -> tuple[tuple[str | None, ...], ...]:
             if item.dataset_id not in values:
-                rows = self._source_values.source_key_tuples(workspace_id, item.dataset_id, item.source_column_keys)
+                rows = self._identity_source_rows(workspace_id, item)
                 if len(rows) != item.source_row_count or any(len(row) != len(item.key_fields) for row in rows):
                     raise WorkspaceError("The captured matching-scope values are incomplete")
                 values[item.dataset_id] = rows
@@ -1452,7 +1588,7 @@ class DestinationMatchingService:
         self,
         workspace_id: str,
         prepared: tuple[_PreparedModel, ...],
-        source_schema: OdooSchemaCatalog,
+        source_schema: MatchingSourceSchema,
         source_origins: Mapping[str, tuple[OdooOriginBatch, ...]],
         relationship_scope: OdooRelationshipScope | None,
     ) -> tuple[_PreparedModel, ...]:
@@ -1542,11 +1678,7 @@ class DestinationMatchingService:
             if item.dataset_id not in reference_dataset_ids:
                 scoped.append(item)
                 continue
-            rows = self._source_values.source_key_tuples(
-                workspace_id,
-                item.dataset_id,
-                item.source_column_keys,
-            )
+            rows = self._identity_source_rows(workspace_id, item)
             if len(rows) != item.source_row_count or any(
                 len(row) != len(item.key_fields) for row in rows
             ):
@@ -1595,6 +1727,8 @@ class DestinationMatchingService:
         metadata: MetadataSnapshot,
         records: RecordSnapshot,
         prepared: tuple[_PreparedModel, ...],
+        *,
+        identity_targets: dict[str, int] | None = None,
     ) -> tuple[
         DestinationModelMatch,
         Counter[str],
@@ -1619,13 +1753,27 @@ class DestinationMatchingService:
                 raise WorkspaceError(f"{item.model_label}: {problem}")
             if tuple(destination_fields[name].type for name in item.key_fields) != item.hierarchy_key_types:
                 raise WorkspaceError(f"The destination hierarchy key field types changed for {item.model_label}")
+        if item.composite_alias_key_types and any(
+            (field := destination_fields.get(name)) is None
+            or field.type != kind
+            or not is_composite_identity_alias_field(field)
+            for name, kind in zip(item.key_fields, item.composite_alias_key_types, strict=True)
+        ):
+            raise WorkspaceError("The destination composite reference key fields or their capabilities changed.")
         restore_fields = (
             {field.source.name: field for field in item.restore_plan.fields}
             if item.restore_plan is not None else {}
         )
         if item.restore_plan is not None:
             _validate_restore_destination(item.restore_plan, destination_fields)
+        hierarchy_update = item.hierarchical_identity and item.destination_handling == DESTINATION_HIERARCHY_UPDATE_HANDLING
         for source_field in item.source_fields:
+            if hierarchy_update and (
+                source_field.name in {*item.key_fields, *item.scope_fields}
+                or source_field.relation is not None
+                or source_field.type in {"many2one", "many2many", "one2many"}
+            ):
+                continue
             restored = restore_fields.get(source_field.name)
             target_name = restored.destination.name if restored is not None else source_field.name
             destination_field = destination_fields.get(target_name)
@@ -1640,6 +1788,10 @@ class DestinationMatchingService:
                     and not is_editable_scalar_field(destination_field)
                 )
                 or (destination_field.required and not source_field.required and restored is None)
+                or (hierarchy_update and (
+                    not is_hierarchy_update_scalar_field(source_field)
+                    or not is_hierarchy_update_scalar_field(destination_field)
+                ))
             ):
                 incompatible.append(source_field.name)
             else:
@@ -1652,9 +1804,21 @@ class DestinationMatchingService:
             value = _prepared_record_identity(item, row)
             if value in source_keys:
                 destination_counts[value] += 1
+                if identity_targets is not None:
+                    identity_targets.setdefault(value, row.odoo_id)
         matched_keys = set(destination_counts)
         source_value_rows = sum(item.source_counts.values())
         create_count = len(source_keys - matched_keys)
+        if hierarchy_update:
+            if create_count:
+                raise WorkspaceError(
+                    f"{item.model_label} must already exist in the destination hierarchy before updating values. "
+                    "Choose create missing records separately."
+                )
+            if not (compatible or missing or incompatible):
+                raise WorkspaceError(
+                    f"Choose at least one editable non-identity scalar field for {item.model_label}."
+                )
         create_hierarchy = (
             item.hierarchy_spec is not None and create_count > 0
             and item.destination_handling in DESTINATION_CREATE_ONLY_HANDLINGS
@@ -1789,18 +1953,75 @@ class DestinationMatchingService:
             row_inclusion=item.row_inclusion,
             rule_excluded_source_row_numbers=item.rule_excluded_source_row_numbers,
             rule_blocked_source_row_numbers=item.rule_blocked_source_row_numbers,
-            minimum_create_fields=minimum_create_fields,
-            minimum_create_relationship_fields=tuple(
-                sorted(minimum_create_relationship_fields)
+            minimum_create_fields=() if hierarchy_update else minimum_create_fields,
+            minimum_create_relationship_fields=(
+                () if hierarchy_update else tuple(sorted(minimum_create_relationship_fields))
             ),
         )
         return result, destination_counts, decisions, values
+
+    def _identity_source_rows(
+        self, workspace_id: str, item: _PreparedModel,
+    ) -> tuple[tuple[str | None, ...], ...]:
+        """Reuse checked opt-in keys; keep ordinary reads on their current path."""
+        if item.identity_source_rows is not None:
+            return item.identity_source_rows
+        return self._source_values.source_key_tuples(
+            workspace_id, item.dataset_id, item.source_column_keys,
+        )
+
+    def _identity_model_evidence(
+        self,
+        item: _PreparedModel,
+        destination_counts: Mapping[str, int],
+        identity_targets: Mapping[str, int],
+        *,
+        destination_unresolved: bool,
+    ) -> DestinationModelIdentityEvidence:
+        """Rejoin exact prepared identities to context-local source positions."""
+        omitted = set(item.omitted_source_row_numbers)
+        if item.hierarchical_identity:
+            tokens = item.hierarchy_source_tokens
+        else:
+            rows = item.identity_source_rows
+            if rows is None or len(rows) != item.source_row_count or any(
+                len(row) != len(item.key_fields) for row in rows
+            ):
+                raise WorkspaceError("The protected source identity rows changed")
+            if item.scope_fields:
+                scopes = item.source_scope_values
+                if len(scopes) != len(rows) or any(
+                    len(scope) != len(item.scope_fields)
+                    for ordinal, scope in enumerate(scopes, 1)
+                    if ordinal not in omitted
+                ):
+                    raise WorkspaceError("The protected source identity scopes changed")
+                tokens = tuple(
+                    scoped_identity(row, scope) if ordinal not in omitted else ""
+                    for ordinal, (row, scope) in enumerate(zip(rows, scopes, strict=True), 1)
+                )
+            else:
+                tokens = tuple(portable_identity(row) for row in rows)
+        if len(tokens) != item.source_row_count or Counter(
+            token for ordinal, token in enumerate(tokens, 1) if token and ordinal not in omitted
+        ) != item.source_counts:
+            raise WorkspaceError("The protected source identity rows differ from matching")
+        return DestinationModelIdentityEvidence(
+            item.dataset_id, item.model,
+            tuple(
+                _identity_row_evidence(
+                    ordinal, token, ordinal in omitted, item.source_counts,
+                    destination_counts, identity_targets, destination_unresolved,
+                )
+                for ordinal, token in enumerate(tokens, 1)
+            ),
+        )
 
     def _relationship_results(
         self,
         workspace_id: str,
         prepared: tuple[_PreparedModel, ...],
-        source_schema: OdooSchemaCatalog,
+        source_schema: MatchingSourceSchema,
         source_origins: Mapping[str, tuple[OdooOriginBatch, ...]],
         destination_counts: Mapping[str, Counter[str]],
         relationship_scope: OdooRelationshipScope | None,
@@ -1814,6 +2035,11 @@ class DestinationMatchingService:
         for item in prepared:
             if item.hierarchical_identity:
                 rows = item.hierarchy_source_tokens
+            elif item.identity_source_rows is not None:
+                rows = tuple(
+                    (row[0] if len(item.key_fields) == 1 else portable_identity(row))
+                    for row in item.identity_source_rows
+                )
             elif len(item.key_fields) == 1:
                 rows = self._source_values.source_key_rows(
                     workspace_id,
@@ -2438,7 +2664,7 @@ def _usable_create_default(
 
 def _prepare_relationships(
     prepared: tuple[_PreparedModel, ...],
-    source_schema: OdooSchemaCatalog,
+    source_schema: MatchingSourceSchema,
     relationship_scope: OdooRelationshipScope | None,
 ) -> tuple[_PreparedRelationship, ...]:
     """Normalize many2one/many2many and inverse one2many metadata."""
@@ -2557,7 +2783,7 @@ def _unavailable_relationship_result(
 
 def destination_match_key_candidates(
     selection: SourceSelection,
-    source_schema: OdooSchemaCatalog,
+    source_schema: MatchingSourceSchema,
 ) -> dict[str, tuple[tuple[str, str, str], ...]]:
     """Return dataset -> (stable key, technical field, label) choices."""
 
@@ -2588,7 +2814,7 @@ def destination_match_key_candidates(
 
 
 def destination_match_scope_candidates(
-    selection: SourceSelection, source_schema: OdooSchemaCatalog,
+    selection: SourceSelection, source_schema: MatchingSourceSchema,
     relationship_scope: OdooRelationshipScope | None = None,
 ) -> dict[str, tuple[tuple[str, str], ...]]:
     """Offer captured direct scopes and metadata-qualified recursive parents."""
@@ -2610,7 +2836,7 @@ def destination_match_scope_candidates(
             if field.relation == model_name:
                 if field.required or field.searchable is not True or field.exportable is not True or field.company_dependent is not False:
                     continue
-            elif field.readonly or not _is_transferable_relationship_field(field, selected):
+            elif field.readonly or not is_transferable_relationship_field(field, selected):
                 continue
             if not _reviewed_relationship(model_name, field, models, decisions)[0]:
                 continue
@@ -2621,7 +2847,7 @@ def destination_match_scope_candidates(
 
 def destination_governed_key_choices(
     selection: SourceSelection,
-    source_schema: OdooSchemaCatalog,
+    source_schema: MatchingSourceSchema,
 ) -> dict[str, DestinationGovernedKeyChoice]:
     """Project mandatory identity profiles through the captured fields."""
 

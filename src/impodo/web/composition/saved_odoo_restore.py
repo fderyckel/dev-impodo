@@ -674,6 +674,7 @@ def restore_saved_odoo_data(
             ),
             reader=context.destination_match_reader,
             record_snapshot_sink=records.append,
+            allow_composite_identity_aliases=True,
             recorded_by=actor.identity.display_name,
             source_origins=origins,
             relationship_scope=relationship_scope,

@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import date, datetime
+from hashlib import sha256
 from uuid import UUID, uuid5
 
 from impodo.domain.odoo.company import odoo_company_context_hash
@@ -13,6 +14,7 @@ from impodo.domain.odoo.company_capture_rules import (
     company_rule_metadata_fields,
     select_company_value_scope,
 )
+from impodo.domain.odoo.company_capture_schema import CompanyCaptureModelSchema
 from impodo.domain.odoo.company_transfer import (
     OdooCompanyValueScope,
     qualified_company_transfer_major,
@@ -37,7 +39,7 @@ from impodo.domain.project.foundation import (
     require_revision,
     require_uuid,
 )
-from impodo.domain.serialization import content_hash
+from impodo.domain.serialization import canonical_json, content_hash
 from impodo.domain.shared.models import (
     FieldMetadata,
     OdooReadIdentity,
@@ -49,6 +51,40 @@ _MODEL = re.compile(r"[a-z_][a-z0-9_.]{0,127}")
 _FIELD = re.compile(r"[a-z_][a-z0-9_]{0,127}")
 CompanyScalarValues = tuple[tuple[str, CaptureScalar], ...]
 CompanyRelationshipValues = tuple[tuple[str, tuple[int, ...]], ...]
+
+
+class CompanyContextDigest:
+    """Hash the exact retained facts of a company context in origin order."""
+
+    def __init__(self) -> None:
+        self._digest = sha256()
+
+    def add(
+        self,
+        identifier: int,
+        write_date: datetime | None,
+        values: CompanyScalarValues,
+        relationships: CompanyRelationshipValues,
+    ) -> None:
+        """Canonicalize typed scalars identically on capture and acceptance."""
+        self._digest.update(
+            canonical_json(
+                (
+                    identifier,
+                    write_date,
+                    tuple(
+                        (name, value.isoformat() if isinstance(value, date) else value)
+                        for name, value in values
+                    ),
+                    relationships,
+                )
+            ).encode("utf-8")
+            + b"\n"
+        )
+
+    def hexdigest(self) -> str:
+        """Return the canonical context digest, including an empty context."""
+        return "sha256:" + self._digest.hexdigest()
 
 
 def company_capture_contexts(
@@ -173,6 +209,17 @@ class OdooCompanyModelSpec:
         # selected value is scoped, read one anchor without treating it as shared.
         return shared or (self.scalars[0].projection,)
 
+    def digest_fields(self, context: ProtectedOdooReadContext) -> tuple[str, ...]:
+        """Only hash facts that enter the retained snapshot or observations.
+
+        An all-scoped model uses a technical scalar anchor on a broad read.
+        Its broad value is not a shared observation; its actual singleton
+        values are retained and hashed in their own contexts instead.
+        """
+        if len(context.allowed_company_ids) == 1:
+            return tuple(rule.projection.name for rule in self.scalars)
+        return self.shared_fields
+
 
 def _membership_field(
     selection: OdooCompanyCaptureSelection, fields: Mapping[str, FieldMetadata]
@@ -206,28 +253,32 @@ def _membership_field(
             )
         return None
     name = names[0]
-    value = fields.get(name)
-    if (
-        value is None
-        or value.relation != "res.company"
-        or value.type not in ("many2one", "many2many")
-        or value.stored is not True
-        or value.related is True
-        or value.company_dependent is not False
-        or value.exportable is not True
-    ):
+    if not is_company_membership_field(fields.get(name)):
         raise OdooSourceCaptureConfigurationError(
             "The company membership field is not supported."
         )
     return name
 
 
+def is_company_membership_field(value: FieldMetadata | None) -> bool:
+    """Require a qualified direct company assignment or membership list."""
+    return (
+        value is not None
+        and value.relation == "res.company"
+        and value.type in ("many2one", "many2many")
+        and value.stored is True
+        and value.related is not True
+        and value.company_dependent is False
+        and value.exportable is True
+    )
+
+
 def qualify_company_model(
     scope: OdooSourceCompanyScope,
     selection: OdooCompanyCaptureSelection,
     metadata: MetadataSnapshot,
-) -> OdooCompanyModelSpec:
-    """Derive a capture contract using the existing bounded field policy."""
+) -> tuple[OdooCompanyModelSpec, CompanyCaptureModelSchema]:
+    """Qualify the complete actual source metadata and reviewed capture contract."""
     major = scope.choice.selected.odoo_major
     if (
         not metadata.complete
@@ -239,11 +290,28 @@ def qualify_company_model(
         raise OdooSourceCaptureConsistencyError(
             "The source model or company access changed."
         )
-    fields = metadata.models[selection.model].fields
-    if any(key != value.name for key, value in fields.items()):
+    if "Odoo unique-constraint access unavailable" in metadata.limitations:
         raise OdooSourceCaptureConfigurationError(
-            "The model field metadata is invalid."
+            "The complete model constraint metadata is unavailable. Check source access."
         )
+    schema = CompanyCaptureModelSchema.from_model_metadata(
+        major, metadata.models[selection.model]
+    )
+    return qualify_company_schema(scope, selection, schema), schema
+
+
+def qualify_company_schema(
+    scope: OdooSourceCompanyScope,
+    selection: OdooCompanyCaptureSelection,
+    schema: CompanyCaptureModelSchema,
+) -> OdooCompanyModelSpec:
+    """Recompute the capture contract from exact protected reviewed metadata."""
+    major = scope.choice.selected.odoo_major
+    if schema.odoo_major != major or schema.model != selection.model:
+        raise OdooSourceCaptureConsistencyError(
+            "The source model or company access changed."
+        )
+    fields = {value.name: value for value in schema.fields}
     membership = _membership_field(selection, fields)
     relation_names = set(selection.relationship_names)
     if membership is not None:
@@ -293,11 +361,11 @@ def qualify_company_model(
             {
                 "odoo_major": major,
                 "model": selection.model,
-                "field_metadata": [
-                    asdict(fields[name]) for name in sorted(bound_names)
-                ],
+                "contract_version": 2,
+                "reviewed_schema_hash": schema.content_hash,
                 "membership": membership,
                 "scalars": [asdict(rule) for rule in scalars],
+                "relationships": [asdict(rule) for rule in relationships],
             }
         ),
     )
@@ -386,6 +454,7 @@ class OdooCompanyCaptureProbe:
 
     spec: OdooCompanyModelSpec
     proof: OdooCompanyContextProof
+    schema: CompanyCaptureModelSchema = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -556,6 +625,7 @@ class OdooCompanyScopedCapture:
     context_high_water_ids: tuple[int, ...] = field(repr=False)
     response_bytes: int
     normalized_bytes: int
+    schema: CompanyCaptureModelSchema = field(repr=False)
 
     def __post_init__(self) -> None:
         require_hash(self.plan_hash, "company_capture_plan_hash")
@@ -572,6 +642,7 @@ class OdooCompanyScopedCapture:
         ids = tuple(record.record_id for record in self.records)
         if (
             _MODEL.fullmatch(self.model) is None
+            or self.schema.model != self.model
             or any(type(count) is not int or count < 0 for count in counts)
             or broad_count != len(ids)
             or ids != tuple(sorted(set(ids)))

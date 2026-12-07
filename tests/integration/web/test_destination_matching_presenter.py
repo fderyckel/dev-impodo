@@ -36,6 +36,7 @@ from tests.application.workspace.test_destination_matching import (
     _source_schema,
     _workspace,
 )
+from tests.application.workspace.test_hierarchy_update_transfer import _HierarchyUpdates
 from tests.application.workspace.test_transfer_order import _model
 from tests.support.paths import REPOSITORY_ROOT
 
@@ -348,8 +349,42 @@ class DestinationMatchingPresenterTests(unittest.TestCase):
         self.assertIn("Every captured record and its ancestors are included", html)
         self.assertIn("Every captured record must already exist in the same hierarchy", html)
         self.assertIn("Reuse existing; create missing hierarchy records", html)
+        self.assertIn("Update existing hierarchy values only", html)
+        self.assertNotIn(f'value="{fixture.category.dataset_id}::update_existing_hierarchy" selected', html)
         self.assertNotIn("Transfer missing records using selected fields", html)
         self.assertNotIn("Use different destination values", html)
+
+    def test_explicit_existing_hierarchy_update_choice_is_presented_after_check(self) -> None:
+        for major in (19, 20):
+            with self.subTest(major=major):
+                fixture = _HierarchyUpdates(major, optional_scope=False)
+                node = fixture.category.dataset_id
+                form = FormData([
+                    ("match_key", f"{fixture.product.dataset_id}::document-code"),
+                    ("destination_handling", f"{fixture.product.dataset_id}::transfer"),
+                    ("match_key", f"{node}::node-label"),
+                    ("match_key_extra", f"{node}::node-number"),
+                    ("match_scope", f"{node}::x_parent"),
+                    ("destination_handling", f"{node}::update_existing_hierarchy"),
+                ])
+                choices = _parse_choices(form, fixture.selection)
+                plan = fixture.check(choices=choices)
+                workspace = replace(fixture.workspace, destination_match_plan=plan)
+                rows = _matching_rows(workspace, fixture.selection, fixture.schema)
+                hierarchy = next(row for row in rows if row["model"] == "x.node")
+                self.assertTrue(hierarchy["hierarchical_identity"])
+                self.assertEqual(hierarchy["destination_handling"], "update_existing_hierarchy")
+                html = self.templates.get_template("workspace_destination_matching.html").render(
+                    migration_project=SimpleNamespace(display_name="Test project"),
+                    match_plan_create_defaults_pending=False, match_plan_ready=False,
+                    match_plan=None, match_plan_stale=False, matching_rows=(hierarchy,),
+                    destination_credential_status=SimpleNamespace(available=True,label="Available"),
+                    workspace_id="workspace-1", workspace_state=replace(workspace, revision=7),
+                    csrf_token="csrf", matching_can_check=True,
+                )
+                self.assertIn(f'value="{node}::update_existing_hierarchy" selected', html)
+                self.assertIn("Only non-identity scalar fields may change", html)
+                self.assertNotIn("Transfer missing records using selected fields", html)
 
     def test_native_category_recheck_does_not_present_old_scalar_plan_as_checked(self) -> None:
         fixture = SharedCategoryTransferFixture()

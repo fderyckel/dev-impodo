@@ -8,10 +8,25 @@ from datetime import datetime
 from impodo.domain.odoo.company_scoped_capture import (
     CompanyRelationshipValues,
     CompanyScalarValues,
+    OdooCompanyCaptureSelection,
+    OdooCompanyContextProof,
+    OdooCompanyModelSpec,
+    OdooCompanyScalarRule,
+    OdooCompanyScopedCapturePlan,
 )
 from impodo.domain.odoo.company_transfer import OdooCompanyValueScope
-from impodo.domain.odoo_capture import MAX_ODOO_CAPTURE_ROOT_DATASETS
-from impodo.domain.odoo_source_policy import odoo_source_policy
+from impodo.domain.odoo_capture import (
+    MAX_ODOO_CAPTURE_ROOT_DATASETS,
+    odoo_capture_candidate_type,
+    odoo_column_stable_key,
+)
+from impodo.domain.odoo_source_capture import (
+    OdooCaptureFieldProjection,
+    OdooCaptureRelationshipProjection,
+    OdooSourceCaptureConfigurationError,
+    OdooSourceCaptureConsistencyError,
+)
+from impodo.domain.odoo_source_policy import odoo_source_policy, odoo_source_policy_hash
 from impodo.domain.project.foundation import (
     MigrationFoundationError,
     require_hash,
@@ -19,8 +34,12 @@ from impodo.domain.project.foundation import (
     require_uuid,
 )
 from impodo.domain.serialization import canonical_json, content_hash
+from impodo.domain.source_binding import OdooSourceBinding
+from impodo.domain.workspace.contracts import SourceDatasetColumn
 
 COMPANY_CAPTURE_MANIFEST_KEY = "company_capture"
+COMPANY_CAPTURE_MANIFEST_VERSION = 3
+COMPANY_CAPTURE_INTERNAL_ANCHOR = "__impodo_company_capture_row"
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +58,21 @@ class CompanyCapturePageReference:
             raise MigrationFoundationError("Company observation page count is invalid")
         if type(self.size_bytes) is not int or self.size_bytes < 1:
             raise MigrationFoundationError("Company observation page size is invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class CompanyCaptureSchemaReference:
+    """Authenticated reference to one protected reviewed model schema."""
+
+    logical_hash: str
+    artifact_hash: str
+    size_bytes: int
+
+    def __post_init__(self) -> None:
+        require_hash(self.logical_hash, "company_capture_schema_hash")
+        require_hash(self.artifact_hash, "company_capture_schema_artifact_hash")
+        if type(self.size_bytes) is not int or self.size_bytes < 1:
+            raise MigrationFoundationError("Company schema artifact size is invalid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +97,8 @@ class OdooCompanyCaptureManifest:
     context_hashes: tuple[str, ...]
     context_row_counts: tuple[int, ...]
     context_digests: tuple[str, ...]
+    context_high_water_hash: str
+    reviewed_selection: OdooCompanyCaptureSelection
     scoped_fields: tuple[str, ...]
     relationship_fields: tuple[str, ...]
     scalar_rules: tuple[tuple[str, str, str], ...]
@@ -70,6 +106,7 @@ class OdooCompanyCaptureManifest:
     membership_field: str | None
     snapshot_hash: str
     snapshot_artifact_hash: str
+    schema: CompanyCaptureSchemaReference
     pages: tuple[CompanyCapturePageReference, ...]
     internal_anchor: bool
 
@@ -83,6 +120,7 @@ class OdooCompanyCaptureManifest:
             self.plan_hash,
             self.snapshot_hash,
             self.snapshot_artifact_hash,
+            self.context_high_water_hash,
             *self.set_plan_hashes,
             *self.context_hashes,
             *self.context_digests,
@@ -104,6 +142,26 @@ class OdooCompanyCaptureManifest:
             )
             or sum(self.context_row_counts) > policy.max_rows
             or any(value > self.row_count for value in self.context_row_counts)
+            or self.reviewed_selection.model != self.model
+            or tuple(name for name, _, _ in self.scalar_rules)
+            != self.reviewed_selection.field_names
+            or set(self.relationship_fields)
+            != (
+                set(self.reviewed_selection.relationship_names)
+                | (
+                    {self.membership_field}
+                    if self.membership_field is not None
+                    else set()
+                )
+            )
+            or (
+                self.reviewed_selection.membership_field is not None
+                and self.reviewed_selection.membership_field != self.membership_field
+            )
+            or (
+                self.reviewed_selection.no_direct_membership
+                and self.membership_field is not None
+            )
             or len({name for name, _, _ in self.scalar_rules}) != len(self.scalar_rules)
             or any(
                 field_type not in policy.capture_field_types
@@ -135,7 +193,7 @@ class OdooCompanyCaptureManifest:
             or type(self.internal_anchor) is not bool
             or sum(page.row_count for page in self.pages) != self.protected_row_count
             or any(page.row_count > policy.page_size for page in self.pages)
-            or sum(page.size_bytes for page in self.pages) > policy.max_snapshot_bytes
+            or self.protected_size_bytes > policy.max_snapshot_bytes
         ):
             raise MigrationFoundationError("Company capture manifest is incomplete")
 
@@ -154,6 +212,11 @@ class OdooCompanyCaptureManifest:
         )
 
     @property
+    def protected_size_bytes(self) -> int:
+        """Count encrypted schema and observation artifacts in the model budget."""
+        return self.schema.size_bytes + sum(page.size_bytes for page in self.pages)
+
+    @property
     def capture_set_hash(self) -> str:
         """Bind every reviewed model plan to this draft and company authority."""
         return company_capture_set_hash(
@@ -165,17 +228,72 @@ class OdooCompanyCaptureManifest:
 
     def to_dict(self) -> dict[str, object]:
         """Encode the public current manifest contract."""
-        return {"contract_version": 1, **asdict(self)}
+        return {"contract_version": COMPANY_CAPTURE_MANIFEST_VERSION, **asdict(self)}
+
+    def reconstruct_plan(
+        self, source: OdooSourceBinding
+    ) -> OdooCompanyScopedCapturePlan:
+        """Reconstruct the exact reviewed plan, not a new inferred selection."""
+        if (
+            source.model != self.model
+            or source.capture_selection_hash != self.plan_hash
+            or source.context_hash != self.context_hashes[0]
+            or source.policy_hash != odoo_source_policy_hash(self.odoo_major)
+        ):
+            raise MigrationFoundationError(
+                "Company capture source proof changed; capture again"
+            )
+        plan = OdooCompanyScopedCapturePlan(
+            self.data_version_id,
+            self.scope_hash,
+            self.plan_revision,
+            self.odoo_major,
+            self.reviewed_selection,
+            OdooCompanyModelSpec(
+                self.model,
+                tuple(
+                    OdooCompanyScalarRule(
+                        OdooCaptureFieldProjection(name, field_type),
+                        OdooCompanyValueScope(scope),
+                    )
+                    for name, field_type, scope in self.scalar_rules
+                ),
+                tuple(
+                    OdooCaptureRelationshipProjection(name, kind, model, inverse)
+                    for name, kind, model, inverse in self.relationship_rules
+                ),
+                self.membership_field,
+                source.schema_scope_hash,
+            ),
+            tuple(
+                OdooCompanyContextProof(
+                    source.connection_target_hash,
+                    source.read_principal_hash,
+                    source.read_permission_hash,
+                    context_hash,
+                    source.schema_scope_hash,
+                )
+                for context_hash in self.context_hashes
+            ),
+        )
+        if plan.content_hash != self.plan_hash:
+            raise MigrationFoundationError(
+                "Company capture reviewed plan changed; capture again"
+            )
+        return plan
 
     @classmethod
     def from_dict(cls, raw: object) -> OdooCompanyCaptureManifest:
         """Restore exact portable fields, rejecting incomplete or retired shapes."""
         if not isinstance(raw, dict):
             raise MigrationFoundationError("Company capture manifest is invalid")
+        if raw.get("contract_version") != COMPANY_CAPTURE_MANIFEST_VERSION:
+            raise MigrationFoundationError(
+                "Company capture evidence uses a retired contract. Create a fresh Data version, reselect the companies and capture again."
+            )
         try:
             payload = dict(raw)
-            if payload.pop("contract_version") != 1:
-                raise ValueError("Invalid contract version")
+            del payload["contract_version"]
             for name in (
                 "set_plan_hashes",
                 "context_hashes",
@@ -187,6 +305,11 @@ class OdooCompanyCaptureManifest:
                 payload[name] = tuple(payload[name])
             for name in ("scalar_rules", "relationship_rules"):
                 payload[name] = tuple(tuple(rule) for rule in payload[name])
+            selection = dict(payload["reviewed_selection"])
+            for name in ("field_names", "relationship_names", "company_scoped_fields"):
+                selection[name] = tuple(selection[name])
+            payload["reviewed_selection"] = OdooCompanyCaptureSelection(**selection)
+            payload["schema"] = CompanyCaptureSchemaReference(**payload["schema"])
             payload["pages"] = tuple(
                 CompanyCapturePageReference(**item) for item in payload["pages"]
             )
@@ -194,10 +317,48 @@ class OdooCompanyCaptureManifest:
             if canonical_json(result.to_dict()) != canonical_json(raw):
                 raise ValueError("Invalid manifest shape")
             return result
-        except (TypeError, ValueError, KeyError, IndexError) as error:
+        except (
+            TypeError,
+            ValueError,
+            KeyError,
+            IndexError,
+            OdooSourceCaptureConfigurationError,
+            OdooSourceCaptureConsistencyError,
+        ) as error:
             raise MigrationFoundationError(
                 "Company capture manifest is invalid"
             ) from error
+
+
+def company_capture_columns(
+    plan: OdooCompanyScopedCapturePlan,
+) -> tuple[SourceDatasetColumn, ...]:
+    """Derive exact shared snapshot columns from the reviewed plan."""
+    shared = frozenset(plan.spec.shared_fields)
+    if not shared:
+        # The standard snapshot contract needs a column. The internal ordinal
+        # anchor supplies no Odoo identity or mapping value.
+        return (
+            SourceDatasetColumn(
+                1, COMPANY_CAPTURE_INTERNAL_ANCHOR, "internal-company-row", "integer"
+            ),
+        )
+    return tuple(
+        SourceDatasetColumn(
+            index,
+            field.name,
+            odoo_column_stable_key(plan.spec.model, field.name),
+            odoo_capture_candidate_type(field.field_type),
+        )
+        for index, field in enumerate(
+            (
+                rule.projection
+                for rule in plan.spec.scalars
+                if rule.projection.name in shared
+            ),
+            1,
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True, repr=False)

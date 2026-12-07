@@ -44,6 +44,7 @@ from impodo.domain.workspace.workbench import (
 
 from ..composition.identity_aliases import read_destination_identity_aliases
 from ..composition.page_reads import run_local_operation, run_local_operation_sync
+from ..composition.transfer_protected_values import protected_transfer_create_values
 from ..context import WebContext
 from ..forms import _revision, _secure_form, _text
 from ..presenters.common import _flash, _render
@@ -197,7 +198,7 @@ def _verify_transfer_result(
             actor=actor,
             write_identity=verification_identity,
             write_credential_binding_hash=credential.binding_hash,
-            protected_values=_protected_create_values(
+            protected_values=protected_transfer_create_values(
                 context,
                 context.queries.get(workspace_id),
                 actor=actor,
@@ -214,46 +215,6 @@ def _verify_transfer_result(
         record_load_failure(error, stage="verification")
         return False
     return not (verification.unknown_count or verification.fallout_count)
-
-
-def _protected_create_values(
-    context: WebContext,
-    workspace,
-    *,
-    actor: Actor,
-) -> dict[str, object]:
-    """Open exact create-only values only at the write/read-back boundary."""
-
-    plan = workspace.destination_match_plan
-    if plan is None or plan.create_field_evidence_id is None:
-        return {}
-    access = context.workspace_access.resolve(
-        workspace.workspace_id,
-        actor=actor,
-        capability=Capability.PROTECTED_EVIDENCE_READ,
-    )
-    evidence = context.destination_create_fields.read(access.project_id, plan)
-    if evidence is None:
-        return {}
-    values: dict[str, object] = {}
-    for item in evidence.values:
-        if item.provider_kind not in {
-            "odoo_default", "fixed_value", "existing_reference"
-        }:
-            continue
-        if item.value is None:
-            raise WorkspaceError(
-                f"Protected create-only value is missing for {item.model}.{item.field_name}",
-                load_failure_code="LOAD_PROTECTED_CREATE_ONLY_VALUE_IS_MISSING_FOR_CONTEXT_CONTEXT",
-            )
-        previous = values.get(item.value_hash, item.value)
-        if previous != item.value:
-            raise WorkspaceError(
-                "Protected create-only values are inconsistent",
-                load_failure_code="LOAD_PROTECTED_CREATE_ONLY_VALUES_ARE_INCONSISTENT",
-            )
-        values[item.value_hash] = item.value
-    return values
 
 
 def _render_transfer(
@@ -473,6 +434,8 @@ def build_transfer_load_router(context: WebContext) -> APIRouter:
                 credential_binding_hash=credential.binding_hash,
                 read_identity=identity,
                 reader=context.destination_match_reader,
+                allow_hierarchy_updates=True,
+                allow_composite_identity_aliases=True,
                 record_snapshot_sink=captured_records.append,
                 recorded_by=actor.identity.display_name,
                 source_origins=source_origins,
@@ -733,7 +696,7 @@ def build_transfer_load_router(context: WebContext) -> APIRouter:
                     read_identity=read_identity,
                     credential_binding_hash=credential.binding_hash,
                     write_identity=write_identity,
-                    protected_values=_protected_create_values(
+                    protected_values=protected_transfer_create_values(
                         context, current, actor=actor,
                     ),
                     progress=report_writing,
@@ -997,7 +960,7 @@ def build_transfer_load_router(context: WebContext) -> APIRouter:
                     actor=actor,
                     write_identity=write_identity,
                     write_credential_binding_hash=credential.binding_hash,
-                    protected_values=_protected_create_values(
+                    protected_values=protected_transfer_create_values(
                         context, current, actor=actor,
                     ),
                 )
@@ -1017,7 +980,7 @@ def build_transfer_load_router(context: WebContext) -> APIRouter:
                     read_identity=read_identity,
                     credential_binding_hash=credential.binding_hash,
                     write_identity=write_identity,
-                    protected_values=_protected_create_values(
+                    protected_values=protected_transfer_create_values(
                         context, current, actor=actor,
                     ),
                     progress=report_writing,
@@ -1134,7 +1097,7 @@ def build_transfer_load_router(context: WebContext) -> APIRouter:
                 actor=actor,
                 write_identity=identity,
                 write_credential_binding_hash=credential.binding_hash,
-                protected_values=_protected_create_values(
+                protected_values=protected_transfer_create_values(
                     context, workspace, actor=actor,
                 ),
             )

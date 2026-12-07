@@ -5,6 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
+from impodo.application.data_version.company_acceptance_receipt import (
+    CompanySourceAcceptanceReceipt,
+)
+from impodo.application.data_version.company_capture_evidence import (
+    CompanyCaptureEvidenceVerifier,
+)
 from impodo.application.data_version.source_packages import (
     DataVersionSourcePackage,
     DataVersionSourcePackageService,
@@ -34,10 +40,13 @@ from impodo.domain.odoo_database_binding import (
     OdooDatabaseBinding,
     OdooDatabaseBindingRole,
 )
+from impodo.domain.odoo_source_capture import CancellationProbe, require_not_cancelled
 from impodo.domain.project.foundation import (
+    FaultInjector,
     MigrationConflictError,
     MigrationFoundationError,
     require_revision,
+    require_uuid,
     utc_now,
 )
 from impodo.domain.shared.access import Actor, Capability
@@ -73,7 +82,8 @@ class DataVersionOdooCompanyScopeService:
     """Own the protected draft choice and exact internal capture admission.
 
     Remote verification and reads happen outside these bounded local commands.
-    This service does not publish datasets or admit an Odoo write.
+    This service promotes captured model sets and accepts authenticated
+    immutable company evidence. It never admits an Odoo write.
     """
 
     def __init__(
@@ -285,6 +295,128 @@ class DataVersionOdooCompanyScopeService:
             )
 
         return self._run_local(publish)
+
+    def accept_capture_set(
+        self,
+        binding: OdooDatabaseBinding,
+        verifier: CompanyCaptureEvidenceVerifier,
+        *,
+        expected_data_version_revision: int,
+        expected_package_revision: int,
+        operation_id: str,
+        actor: Actor,
+        cancellation: CancellationProbe | None = None,
+        fault: FaultInjector | None = None,
+    ) -> DataVersionSourcePackage:
+        """Accept complete company evidence without opening an Odoo connection.
+
+        Authenticate immutable bytes outside the local database owner. Recheck
+        authorization and the exact revision before reserving the durable
+        freeze. A retry uses the captured generation, not a new source review.
+        """
+        require_revision(expected_data_version_revision, "expected_data_version_revision")
+        require_revision(expected_package_revision, "expected_package_revision")
+        require_uuid(operation_id, "operation_id")
+        require_not_cancelled(cancellation)
+
+        def admit() -> tuple[DataVersionSourcePackage, CompanySourceAcceptanceReceipt]:
+            return self._acceptance_inputs(
+                binding,
+                expected_data_version_revision=expected_data_version_revision,
+                expected_package_revision=expected_package_revision,
+                operation_id=operation_id,
+                actor=actor,
+            )
+
+        package, receipt = self._run_local(admit)
+        reference = package.odoo_company_scope
+        if reference is None:
+            raise MigrationFoundationError("Choose and capture the source companies before acceptance.")
+        scope = self.protected.read(package.project_id, package.data_version_id, reference)
+        self._require_capture_package(
+            binding,
+            OdooCompanyCaptureAdmission(scope, reference, expected_package_revision),
+            package,
+        )
+        verifier.verify(package, scope, cancellation=cancellation)
+        require_not_cancelled(cancellation)
+
+        def accept() -> DataVersionSourcePackage:
+            current, current_receipt = admit()
+            if current_receipt != receipt or current.content_hash != package.content_hash:
+                raise MigrationConflictError("Company capture changed; reload and review before accepting it.")
+            require_not_cancelled(cancellation)
+            return self.packages.repository.freeze_company_source_package(
+                receipt.data_version_id,
+                receipt=receipt,
+                expected_data_version_revision=expected_data_version_revision,
+                expected_package_revision=expected_package_revision,
+                operation_id=operation_id,
+                request_hash=receipt.request_hash,
+                actor=actor,
+                fault=fault,
+            )
+
+        return self._run_local(accept)
+
+    def _acceptance_inputs(
+        self,
+        binding: OdooDatabaseBinding,
+        *,
+        expected_data_version_revision: int,
+        expected_package_revision: int,
+        operation_id: str,
+        actor: Actor,
+    ) -> tuple[DataVersionSourcePackage, CompanySourceAcceptanceReceipt]:
+        owner = self.access.require(
+            actor, Capability.SOURCE_CAPTURE, workspace_id=binding.workspace_id,
+        )
+        with bind_workspace_access_context(owner):
+            for capability in (
+                Capability.DATA_VERSION_EDIT,
+                Capability.PROTECTED_EVIDENCE_READ,
+                Capability.PROTECTED_EVIDENCE_MANAGE,
+            ):
+                self.access.require(actor, capability, workspace_id=owner.workspace_id)
+            if binding.role is not OdooDatabaseBindingRole.SOURCE or binding.project_id != owner.project_id:
+                raise MigrationFoundationError("The company choice belongs to another Odoo source.")
+            # A completed or interrupted acceptance can refer to an historical
+            # generation. Authenticate the recorded review here; persistence
+            # fences new acceptance against the current generation atomically.
+            self.bindings.assert_recorded(binding, actor=actor, capability=Capability.SOURCE_CAPTURE)
+            package = self.packages.repository.get_source_package(owner.data_version_id)
+            if (
+                package is None or package.project_id != owner.project_id
+                or package.data_version_id != owner.data_version_id
+                or package.odoo_company_scope is None
+                or package.origin is not SourcePackageOrigin.ODOO
+            ):
+                raise MigrationFoundationError("Capture all reviewed source companies before acceptance.")
+            if package.state is SourcePackageState.DRAFT and package.revision != expected_package_revision:
+                raise MigrationConflictError("Company capture changed; reload and review before accepting it.")
+            if not package.datasets:
+                raise MigrationFoundationError("Capture all reviewed source companies before acceptance.")
+            receipt = CompanySourceAcceptanceReceipt(
+                project_id=owner.project_id,
+                data_version_id=owner.data_version_id,
+                package_revision=expected_package_revision,
+                package_hash=package.content_hash,
+                scope_hash=package.odoo_company_scope.logical_hash,
+                generation_hash=binding.generation_hash,
+                database_scope_hash=binding.scope_hash,
+                source_binding_hash=binding.content_hash,
+                source_workspace_id=binding.workspace_id,
+                organization_id=binding.organization_id,
+                expected_data_version_revision=expected_data_version_revision,
+                operation_id=operation_id,
+            )
+            try:
+                package.require_company_acceptance(receipt)
+            except MigrationFoundationError as error:
+                raise MigrationConflictError(
+                    "Company capture changed or belongs to another acceptance; reload and review it."
+                ) from error
+        return package, receipt
 
     def confirm_unpublished_attempt(
         self, binding: OdooDatabaseBinding, admission: OdooCompanyCaptureAdmission,

@@ -97,6 +97,7 @@ class OdooSavedDataProjectionRepository(DuckDbRepository):
             raise MigrationFoundationError(
                 "Restore source projection has different lineage"
             )
+        self.foundation.require_ordinary_data_version(source.data_version_id, source.project_id)
         self._assert_workspace_mutable(workspace_id)
         selection = self.sources.get_source_selection(source_workspace_id)
         schema = self.schemas.get_odoo_schema_catalog(source_workspace_id)

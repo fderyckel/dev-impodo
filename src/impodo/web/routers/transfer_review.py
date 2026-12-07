@@ -201,6 +201,8 @@ def build_transfer_review_router(context: WebContext) -> APIRouter:
                     if item.destination_handling in DESTINATION_NO_WRITE_HANDLINGS
                     else "create_if_missing"
                     if item.destination_handling in DESTINATION_CREATE_ONLY_HANDLINGS
+                    else "upsert"
+                    if item.hierarchy_update_only
                     else _text(form, f"policy_{item.dataset_id}")
                     or "create_if_missing"
                 )

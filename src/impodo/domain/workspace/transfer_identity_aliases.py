@@ -19,7 +19,9 @@ from impodo.domain.mapping.contracts import (
     ResolverOrigin,
     ValueMapping,
 )
+from impodo.domain.odoo.field_capabilities import OdooScalarFieldShape
 from impodo.domain.serialization import canonical_json, content_hash
+from impodo.domain.workspace.portable_key import portable_identity
 
 TRANSFER_IDENTITY_ALIAS_CONTRACT_VERSION = 1
 _HASH = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -44,7 +46,7 @@ class TransferIdentityAliasBinding:
         if (
             type(self.contract_version) is not int
             or self.contract_version != TRANSFER_IDENTITY_ALIAS_CONTRACT_VERSION
-            or not self.key_fields
+            or not 1 <= len(self.key_fields) <= 3
             or len(set(self.key_fields)) != len(self.key_fields)
             or any(not field.strip() for field in self.key_fields)
             or type(self.alias_count) is not int
@@ -57,13 +59,7 @@ class TransferIdentityAliasBinding:
                     self.destination_population_hash,
                 )
             )
-            or (
-                self.alias_count
-                and (
-                    len(self.key_fields) != 1
-                    or self.destination_handling not in _NO_WRITE_HANDLINGS
-                )
-            )
+            or (self.alias_count and self.destination_handling not in _NO_WRITE_HANDLINGS)
         ):
             raise ValueError("Transfer identity alias binding is invalid")
 
@@ -174,7 +170,7 @@ class DestinationIdentityAliasEvidenceValue:
 
     def __post_init__(self) -> None:
         _ = self.public_binding
-        if self.aliases != normalize_transfer_identity_aliases(self.aliases) or (
+        if self.aliases != normalize_transfer_identity_aliases(self.aliases, key_count=len(self.binding.key_fields)) or (
             self.binding.alias_count != len(self.aliases)
             or self.binding.aliases_hash
             != content_hash(transfer_identity_aliases_to_dict(self.aliases))
@@ -345,17 +341,13 @@ def _mapping(value: object) -> Mapping[str, object]:
 def aliased_identity(
     values: PortableIdentity, aliases: Sequence[ValueMapping]
 ) -> PortableIdentity:
-    """Apply already validated single-key aliases inside a protected operation."""
+    """Apply already validated complete aliases inside a protected operation."""
 
     if not aliases:
         return values
-    if len(values) != 1:
-        raise ValueError("Identity aliases require one scalar business-key field")
-    return (
-        {item.source_value: item.target_value for item in aliases}.get(
-            values[0], values[0]
-        ),
-    )
+    key = portable_identity(values)
+    replacement = {item.source_value: item.target_value for item in aliases}.get(key)
+    return identity_alias_components(replacement, key_count=len(values)) if replacement is not None else values
 
 
 @dataclass(frozen=True, slots=True)
@@ -369,15 +361,16 @@ class DestinationIdentityAliasRule:
     def __post_init__(self) -> None:
         if (
             _MODEL.fullmatch(self.model) is None
-            or len(self.key_fields) != 1
-            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.key_fields[0]) is None
+            or not 1 <= len(self.key_fields) <= 3
+            or len(set(self.key_fields)) != len(self.key_fields)
+            or any(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", field) is None for field in self.key_fields)
             or not self.aliases
         ):
             raise ValueError(
-                "Saved identity alias rule requires one scalar business key"
+                "Saved identity alias rule requires one to three distinct business key fields"
             )
         object.__setattr__(
-            self, "aliases", normalize_transfer_identity_aliases(self.aliases)
+            self, "aliases", normalize_transfer_identity_aliases(self.aliases, key_count=len(self.key_fields))
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -442,8 +435,58 @@ class ProtectedIdentityAliasRulesReference:
         )
 
 
+def is_composite_identity_alias_field(field: OdooScalarFieldShape | None) -> bool:
+    """Qualify stored searchable context-independent text key components."""
+
+    return bool(
+        field is not None
+        and field.type in {"char", "text", "selection"}
+        and field.relation is None
+        and field.stored is True
+        and field.searchable is True
+        and field.company_dependent is False
+        and field.related is not True
+    )
+
+
+def identity_alias_components(
+    token: str, *, key_count: int
+) -> PortableIdentity:
+    """Read an exact ordered protected text key; single-field spelling stays literal."""
+
+    if key_count == 1:
+        parts = (token,)
+    elif 2 <= key_count <= 3:
+        try:
+            decoded = json.loads(token)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Enter every component of the reviewed composite reference") from error
+        if (
+            not isinstance(decoded, list)
+            or len(decoded) != key_count
+            or any(not isinstance(item, str) for item in decoded)
+        ):
+            raise ValueError("Enter every component of the reviewed composite reference")
+        parts = tuple(decoded)
+        if portable_identity(parts) != token.strip():
+            raise ValueError("Composite reference values must use the reviewed exact component order and spelling")
+    else:
+        raise ValueError("Choose one to three reference key fields")
+    if not all(part and part.strip() == part for part in parts):
+        raise ValueError("Enter nonblank values for every reviewed reference key field")
+    return parts
+
+
+def identity_alias_token(components: Sequence[str]) -> str:
+    """Build a canonical protected token from complete ordered text components."""
+
+    if not 1 <= len(components) <= 3 or any(not isinstance(item, str) or not item.strip() for item in components):
+        raise ValueError("Enter nonblank values for every reviewed reference key field")
+    return portable_identity(components)
+
+
 def normalize_transfer_identity_aliases(
-    aliases: Sequence[ValueMapping],
+    aliases: Sequence[ValueMapping], *, key_count: int | None = None,
 ) -> tuple[ValueMapping, ...]:
     """Reuse canonical relationship choice limits, ordering and uniqueness.
 
@@ -455,9 +498,14 @@ def normalize_transfer_identity_aliases(
         ValueMapping(item.source_value.strip(), item.target_value.strip())
         for item in aliases
     )
-    return RelationshipResolver(
+    result = RelationshipResolver(
         origin=ResolverOrigin.TARGET_CATALOG, value_mappings=normalized
     ).value_mappings
+    if key_count is not None:
+        for item in result:
+            identity_alias_components(item.source_value, key_count=key_count)
+            identity_alias_components(item.target_value, key_count=key_count)
+    return result
 
 
 def resolve_transfer_identity_aliases(
@@ -467,7 +515,7 @@ def resolve_transfer_identity_aliases(
     destination_handling: str,
     aliases: Sequence[ValueMapping] = (),
 ) -> TransferIdentityAliasResolution:
-    """Map one scalar reference identity after included-row scope is finalized.
+    """Map complete reference identities after included-row scope is finalized.
 
     Callers supply canonical portable string components, never source Odoo IDs.
     Unmapped rows retain their ordinary identity. A mapped row must resolve to
@@ -480,15 +528,13 @@ def resolve_transfer_identity_aliases(
     """
 
     source = tuple(tuple(identity) for identity in source_identities)
-    normalized = normalize_transfer_identity_aliases(aliases)
-    if not key_fields or any(len(identity) != len(key_fields) for identity in source):
+    if not 1 <= len(key_fields) <= 3 or any(len(identity) != len(key_fields) for identity in source):
         raise ValueError("Transfer identity components do not match their key fields")
+    normalized = normalize_transfer_identity_aliases(aliases, key_count=len(key_fields))
     destination = source
     if normalized:
-        if destination_handling not in _NO_WRITE_HANDLINGS or len(key_fields) != 1:
-            raise ValueError(
-                "Identity aliases require one scalar key and existing-record-only handling"
-            )
+        if destination_handling not in _NO_WRITE_HANDLINGS:
+            raise ValueError("Identity aliases require existing-record-only handling")
         if any(
             not isinstance(part, str) or not part or part.strip() != part
             for identity in source
@@ -499,13 +545,14 @@ def resolve_transfer_identity_aliases(
             )
         if len(set(source)) != len(source):
             raise ValueError("Aliased source identities must identify unique records")
-        translations = {item.source_value: item.target_value for item in normalized}
-        present = {identity[0] for identity in source}
-        if translations.keys() - present:
+        translations = {
+            identity_alias_components(item.source_value, key_count=len(key_fields)):
+            identity_alias_components(item.target_value, key_count=len(key_fields))
+            for item in normalized
+        }
+        if translations.keys() - set(source):
             raise ValueError("An identity alias is outside the included source scope")
-        destination = tuple(
-            (translations.get(identity[0], identity[0]),) for identity in source
-        )
+        destination = tuple(translations.get(identity, identity) for identity in source)
         if len(set(destination)) != len(destination):
             raise ValueError("Identity aliases cannot merge distinct source records")
     binding = TransferIdentityAliasBinding(

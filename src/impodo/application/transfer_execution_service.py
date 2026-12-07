@@ -84,6 +84,7 @@ from impodo.domain.workspace.hierarchical_transfer_identity import (
     hierarchy_identity_schema_problem,
     hierarchy_identity_token,
     hierarchy_record_references,
+    is_hierarchy_update_scalar_field,
 )
 from impodo.domain.workspace.portable_identity import (
     captured_scope_references,
@@ -94,6 +95,7 @@ from impodo.domain.workspace.portable_identity import (
     scoped_record_identity,
 )
 from impodo.domain.workspace.transfer_identity_aliases import (
+    is_composite_identity_alias_field,
     resolve_transfer_identity_aliases,
 )
 from impodo.domain.workspace.transfer_preflight import TransferPreflightReport
@@ -492,8 +494,14 @@ def _snapshot_identity_problem(
             return "The reviewed transfer identity changed"
         if not reviewed.hierarchical_identity:
             continue
-        if dataset.existing_policy != "reference":
-            return "Hierarchical identities require existing unchanged records"
+        expected_policy = "update" if reviewed.hierarchy_update_only else "reference"
+        if dataset.existing_policy != expected_policy:
+            return "The reviewed hierarchy write policy changed"
+        if reviewed.hierarchy_update_only and (
+            tuple(sorted(field for field, _kind in dataset.field_types)) != reviewed.scalar_write_fields
+            or any(kind in {"many2one", "many2many", "one2many"} for _field, kind in dataset.field_types)
+        ):
+            return "The reviewed hierarchy scalar write fields changed"
         try:
             hierarchy_by_name[dataset.dataset] = _reviewed_hierarchy_spec(reviewed, reviews)
         except WorkspaceError:
@@ -508,7 +516,20 @@ def _snapshot_identity_problem(
         if spec is None:
             continue
         hierarchy_row_counts[row.dataset] += 1
-        if row.target_model != spec.model or row.disposition not in {"CREATE", "UNCHANGED"}:
+        reviewed = reviewed_by_name[row.dataset]
+        if row.target_model != spec.model:
+            return "The reviewed hierarchy model changed"
+        if reviewed.hierarchy_update_only:
+            if (
+                row.disposition != "UPDATE"
+                or not row.target_binding_hash
+                or row.target_match_count != 1
+                or row.proposed_external_id
+                or tuple(sorted(intent.field for intent in row.fields)) != reviewed.scalar_write_fields
+                or any(intent.kind != "scalar" or intent.action not in {"SET_VALUE", "SET_NULL"} for intent in row.fields)
+            ):
+                return "Hierarchy updates require the exact reviewed scalar changes to existing records"
+        elif row.disposition not in {"CREATE", "UNCHANGED"}:
             return "Hierarchical identities require existing unchanged records"
         if row.disposition == "UNCHANGED" and (
             row.fields or not row.target_binding_hash or row.target_match_count != 1
@@ -725,6 +746,10 @@ def compile_transfer_execution_snapshot(
         match = match_by_id[reviewed.dataset_id]
         if reviewed.model_policy != "reuse_only" or reviewed.scope_fields or evidence.model != reviewed.model:
             raise WorkspaceError("Identity aliases cannot authorize writes or scoped reference identities")
+        if len(reviewed.key_fields) > 1:
+            fields = {field.name: field for field in schema_by_model[reviewed.model].fields}
+            if any(not is_composite_identity_alias_field(fields.get(name)) for name in reviewed.key_fields):
+                raise WorkspaceError("The reviewed composite reference key capability changed")
         omitted = set(match.omitted_source_row_numbers)
         included = tuple(portable_components(tuple(row.values.get(field) for field in reviewed.key_fields)) for row in source_rows[reviewed.dataset_id] if row.number not in omitted)
         try:
@@ -763,14 +788,29 @@ def compile_transfer_execution_snapshot(
             external_scopes = tuple(reviewed_by_id[identifier] for identifier in reviewed.scope_dataset_ids[1:])
             if (
                 any(item.scope_fields or item.model_policy != "reuse_only" or item.destination_create_record_count for item in external_scopes)
-                or reviewed.model_policy == "upsert"
                 or reviewed.excluded_source_record_count
                 or reviewed.identity_alias_count
                 or match_by_id[reviewed.dataset_id].omitted_source_row_numbers
                 or restore_plans is not None
             ):
-                raise WorkspaceError("Hierarchical identities require unchanged existing records and create-only review in an ordinary transfer")
+                raise WorkspaceError("Hierarchical identities require an ordinary transfer with complete reviewed scope")
+            match = match_by_id[reviewed.dataset_id]
+            if reviewed.hierarchy_update_only != match.hierarchy_update_only:
+                raise WorkspaceError("The reviewed hierarchy write policy changed")
+            if reviewed.hierarchy_update_only and (
+                reviewed.scalar_write_fields != match.compatible_fields
+                or reviewed.relationship_write_fields
+                or match.destination_create_key_count
+            ):
+                raise WorkspaceError("The reviewed hierarchy scalar write fields changed")
             _require_hierarchy_schema(spec, schema_by_model)
+            if reviewed.hierarchy_update_only:
+                fields = {field.name: field for field in schema_by_model[reviewed.model].fields}
+                if any(
+                    not is_hierarchy_update_scalar_field(fields.get(name))
+                    for name in reviewed.scalar_write_fields
+                ):
+                    raise WorkspaceError("The reviewed hierarchy update field capability changed")
             try:
                 references = captured_hierarchy_references(
                     spec,
@@ -1100,6 +1140,10 @@ def compile_transfer_execution_snapshot(
             strict=True,
         ):
             target_id = target_ids_by_dataset[dataset_id].get(key)
+            if target_id is None and reviewed.hierarchy_update_only:
+                raise WorkspaceError(
+                    f"An existing hierarchy record is missing for {reviewed.model_label}. Check the destination again."
+                )
             if target_id is None and reviewed.model_policy == "reuse_only":
                 raise WorkspaceError(
                     f"A destination record is missing for reuse-only {reviewed.model_label}"
@@ -1110,6 +1154,8 @@ def compile_transfer_execution_snapshot(
                 disposition = "UPDATE"
             else:
                 disposition = "UNCHANGED"
+            if reviewed.hierarchy_update_only and not set(reviewed.scalar_write_fields).issubset(source_row.values):
+                raise WorkspaceError("The frozen hierarchy update values are incomplete. Freeze the source again.")
             intents = []
             if disposition != "UNCHANGED":
                 intents.extend(

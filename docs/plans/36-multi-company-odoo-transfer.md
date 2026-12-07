@@ -33,9 +33,22 @@ rather than merely verifying that Odoo returned a successful write.
 **Status (7 December 2026):** Implementation has started. The initial local qualification and
 read-only company-selection foundation are verified on Odoo 19 and Odoo 20.
 The internal draft company choice also has protected storage and revision
-checks. The internal model-set publication now retains a complete draft capture.
-The multi-company operator journey, accepted group projection and coordinated
-loads remain planned. This plan extends
+checks. Internal model-set publication and acceptance now retain a complete,
+authenticated and frozen company capture. Internal group-aware source
+projection retains logical origins and observed context-specific values.
+The shared matcher now provides protected row evidence for internal scalar,
+directly scoped and hierarchical identity reconciliation across reviewed
+company contexts. Exact captured metadata and context-bound matching inputs
+are retained and prepared without ordinary workspace materialization. An
+internal read-only destination admission and matching coordinator now binds
+the actual verified destination, current database authority and each company
+context. It also produces protected scalar comparisons grouped by shared,
+company and root effects, and partial source membership candidates. The group now also reads exact destination membership observations and
+retains known outside-company effects separately from unknown global scope.
+The existing dependency scheduler produces internal per-company order
+candidates without ordinary workspace approval. Complete impact proof (or
+explicit keep decisions), the multi-company operator journey, consolidated
+approvals and coordinated loads remain planned. This plan extends
 [ordinary Odoo transfer](05-odoo-to-odoo-migration.md) and its
 [shared qualification checklist](32-odoo-transfer-and-restore-checklist.md).
 It does not activate a new writer, increase a limit, change current
@@ -235,13 +248,71 @@ publication and a lost response. The single-model publication fixture caps
 local work at 16 database opens, 16 schema checks and 220 SQL statements.
 These are structural fixture ceilings, not live or Windows latency evidence.
 
-The published set remains a draft. A dedicated group acceptance operation
-must authenticate the complete immutable set and persist its generation-bound
-intent before accepting it and enabling group-specific projection. Ordinary
-single-context acceptance, projection and writing remain closed. Real remote
-and Enterprise qualification, destination record matching, group writes,
-recovery and platform measurements remain open. Do not expose an incomplete
-multi-company browser workflow.
+### Internal source acceptance — 7 December 2026
+
+The [company scope service](../../src/impodo/application/data_version/odoo_company_scope.py)
+now accepts a complete published capture offline. The
+[evidence verifier](../../src/impodo/application/data_version/company_capture_evidence.py)
+reconstructs every reviewed plan from the current manifest, authenticates
+the unique shared snapshots and protected observation pages, and checks
+the exact typed values, context visibility, membership, counts, digests and
+high-water evidence. It performs this work without retaining a DuckDB owner
+or opening an Odoo connection. Manifest contract 3 retains the reviewed
+selection, high-water hash and authenticated protected metadata reference.
+Earlier internal manifests require a fresh Data version and capture; their
+original evidence is not rewritten.
+
+The [acceptance receipt](../../src/impodo/application/data_version/company_acceptance_receipt.py)
+binds the exact capture, package revision, Data version revision, source
+authority and operation identity. The persistence path uses the existing
+freeze journal and source-store event. It fences new acceptance against a
+declared reset and a changed revision, and can finish the original registry
+receipt after an interruption without replacing the historical source
+generation. Acceptance does not authorize an Odoo write.
+
+The [acceptance regressions](../../tests/integration/odoo/test_company_capture_acceptance.py),
+[persistence regressions](../../tests/integration/odoo/test_company_acceptance_persistence.py),
+[evidence regressions](../../tests/integration/odoo/test_company_capture_evidence.py)
+and [ordinary-path guard tests](../../tests/integration/odoo/test_company_acceptance_projection_guards.py)
+exercise both majors and both connection modes using controlled sources and
+real temporary stores. The single-model acceptance fixture allows at most
+four physical database opens, four schema checks and 80 SQL statements across
+the two local phases. This is structural fixture evidence, not a platform
+latency claim.
+
+### Internal group-aware source projection — 7 December 2026
+
+The [projection admission service](../../src/impodo/application/data_version/company_projection_admission.py)
+requires the frozen Data version, exact source-store acceptance receipt,
+committed registry intent, historical source binding and current protected
+evidence access. It reads the retained scope outside the local database
+operation. An accepted historical generation remains usable after a reset.
+It checks the same control facts again after the full scan.
+
+The [projection service](../../src/impodo/application/data_version/company_source_projection.py)
+streams every accepted logical record through the existing authenticated
+capture verifier. Its [projection contract](../../src/impodo/domain/odoo/company_source_projection.py)
+preserves one protected origin per model record, direct observed membership
+separately from visibility, and each actually observed company context.
+An unobserved context is unavailable, whereas an observed blank remains
+blank. Each context receives contiguous deterministic row positions and
+scalar-only shared preparation rows; relationship evidence remains tied to
+the protected origin. Consumers receive provisional records and must not
+publish results until the complete scan returns its value-free receipt.
+No ordinary source projection or write authority is created.
+
+The [admission regressions](../../tests/integration/odoo/test_company_projection_admission.py),
+[stream regressions](../../tests/integration/odoo/test_company_capture_projection_stream.py),
+[domain regressions](../../tests/domain/odoo/test_company_source_projection.py)
+and [projection regressions](../../tests/integration/odoo/test_company_source_projection.py)
+exercise both Odoo majors and connection modes, including a synthetic
+custom model. The scan itself retains no DuckDB owner or Odoo connection;
+the complete single-model admission and control recheck use at most four
+opens, four schema checks and 44 SQL statements in the controlled fixture.
+This is a structural budget, not a platform latency claim.
+
+The accepted group remains internal. Ordinary source projection, Recipe
+activation and writing reject a selected-company group.
 
 ### Internal company mapping — 7 December 2026
 
@@ -263,6 +334,293 @@ and stale generations, using controlled JSON-2 transport on both majors and
 both connection modes. This is a transient prerequisite. It does not persist
 a transfer group, approve any business record, establish complete membership,
 or authorize writes. Those responsibilities still belong to Packages 3 and 4.
+
+### Internal group identity reconciliation — 7 December 2026
+
+The [projected company mapping](../../src/impodo/domain/odoo/company_projection_mapping.py)
+binds each source view to the exact reviewed destination singleton, company
+hierarchy, database generation and accepted package. Roots are retained as
+effect-scope evidence, not as authorization to widen a branch's read context.
+The model read identities must retain the reviewed target, principal,
+singleton company, exact model set and unchanged observed permissions.
+
+The [shared destination matcher](../../src/impodo/application/destination_matching_service.py)
+can now emit optional [protected row evidence](../../src/impodo/domain/workspace/destination_identity_evidence.py)
+after a complete matching check. It uses the existing portable identity,
+scope, hierarchy and alias decisions, preserving the ordinary persisted plan
+and avoiding additional Odoo reads or local operation phases. Each row
+distinguishes a blank, omitted or duplicate source, a missing, ambiguous or
+unresolved destination and a unique destination match. Protected evidence is
+bound to the exact match plan and verified destination database binding.
+
+The [group identity service](../../src/impodo/application/data_version/company_group_identity_service.py)
+rejoins these checked scalar identity tokens to the authenticated logical
+origins, verifying context, model, exact row coverage, accepted source receipt
+and matching binding. The [reconciler](../../src/impodo/domain/odoo/company_group_identity.py)
+blocks inconsistent per-context matches, incomplete or ambiguous identities,
+and different source origins collapsing to a single destination record. It
+keeps unobserved contexts unavailable. It retains protected candidate identity
+decisions rather than captured business rows; no approval or write authority
+is created. A reconciliation scan uses the same bounded local admission and
+control recheck as projection, with no source Odoo calls.
+
+[Mapping regressions](../../tests/domain/odoo/test_company_projection_mapping.py),
+[reconciliation regressions](../../tests/domain/odoo/test_company_group_identity.py)
+and [shared matcher integration](../../tests/integration/odoo/test_company_group_identity_service.py)
+cover both Odoo majors, including a synthetic custom model with company-specific
+keys. The original scalar bridge is extended by the protected relationship
+adapter below, without a new matching algorithm.
+
+### Internal authenticated context matching inputs — 7 December 2026
+
+The [captured model schema](../../src/impodo/domain/odoo/company_capture_schema.py)
+retains the exact qualified field descriptors and declared uniqueness rules
+from the existing metadata probes, without inventing runtime defaults or
+credentials. The source qualification includes the bounded connector's
+constraint metadata reads; unavailable constraint evidence or differing
+model schemas require renewed qualification. The encrypted schema artifact
+is bound to the reviewed plan and snapshot, contributes to existing model
+and project byte quotas, and is compensated with the unpublished candidate.
+Acceptance and projection authenticate it and rebuild the exact reviewed
+model spec before emitting any rows. Older internal captures require fresh
+capture in a new Data version; there is no legacy format adapter.
+
+The [context matching source adapter](../../src/impodo/application/data_version/company_context_matching_source.py)
+uses one authenticated scan to build transient singleton selections, exact
+source schema views and a bounded operation-local value reader. It retains
+only requested scalar matching and row-condition columns, preserving typed
+values and deterministic row positions. Each matching plan's source selection
+and schema hash must match its actual context input before reconciliation.
+The shared matcher consumes the narrow matching schema contract, without
+fabricating a live source catalog or publishing ordinary selections. The
+final reconciliation separately authenticates the source and rechecks the
+accepted control facts after matching. No DuckDB connection is retained
+during Odoo I/O.
+
+The [physical matching budget regression](../../tests/integration/web/test_destination_identity_database_budget.py)
+compares the ordinary and protected identity evidence paths on the same
+frozen DuckDB source. The optional path now derives counts and row evidence
+from one ordered source read, retaining the ordinary aggregate path unchanged.
+On the controlled scalar fixture the optional path changed from eight
+physical opens, six schema checks and 84 SQL statements to four, three and
+42 respectively, matching the ordinary path. The same caps and exact Odoo
+request behavior are tested on both majors and both destination modes. The
+context matching input and reconciliation fixtures each bound all selected
+companies to four opens, four schema checks and 44 SQL statements;
+per-context matching on prepared inputs performs no local database reads.
+These are structural fixture budgets, not production or Windows timings.
+
+### Internal protected relationship and hierarchy inputs — 7 December 2026
+
+The [context origin collector](../../src/impodo/application/data_version/company_context_origins.py)
+retains observed singleton IDs, write dates and explicitly requested captured
+relationship columns in the existing bounded protected origin batches. It
+never substitutes broad membership or visibility for a singleton reference.
+An empty observed link remains empty; an unseen row has no origin entry.
+The value and origin candidates share one aggregate memory budget, with no
+additional source or local database read per company or record.
+
+The [relationship restriction](../../src/impodo/application/data_version/company_context_relationship_scope.py)
+requires exact explicitly reviewed direct edges that were captured, retained
+and have a selected related model. It suppresses implicit self or inverse
+approval and requires explicit nonroot supporting intent for reference-only
+matching. Company membership and the company mapping are not relationship
+matching or write authority. A context's selection and schema hashes bind
+the exact restriction and retained fields.
+
+The shared matcher uses its existing scalar, scoped and hierarchical identity
+functions and returns protected row decisions bound to the exact origin page
+and relationship scope hashes. The [source token verifier](../../src/impodo/application/data_version/company_context_identity_tokens.py)
+rederives the exact existing portable tokens, checks reviewed scopes and
+source counts, and rejects missing parents or differing identities. The final
+group reconciliation verifies every retained typed operand, origin and link
+against a single authenticated post-matching source scan before returning
+candidate decisions. No new ordinary persisted matching-plan format or write
+authority is introduced.
+
+The [origin regressions](../../tests/integration/odoo/test_company_context_origins.py),
+[relationship restriction regressions](../../tests/application/data_version/test_company_context_relationship_scope.py),
+[token regressions](../../tests/application/data_version/test_company_context_identity_tokens.py)
+and [accepted capture relationship matching regressions](../../tests/integration/odoo/test_company_context_relationship_matching.py)
+prove generic custom multi-model scopes and recursive hierarchies on both
+Odoo majors and both modes, including missing parents, conflicting targets,
+tampers, and a multi-page origin capture. Preparation and reconciliation each
+remain bounded to four physical opens, four schema checks and 44 SQL statements
+on the controlled fixtures, with zero local database reads while matching each
+prepared company context. This is structural evidence, not platform timings.
+
+### Internal destination admission and group matching — 7 December 2026
+
+The [destination admission service](../../src/impodo/application/data_version/company_destination_admission.py)
+authorizes the accepted source and actual destination workspace, requires the
+exact committed source acceptance and current destination database binding,
+and checks the persisted destination verification and destination transfer
+credential. The dedicated group state read does not relax ordinary source
+projection, initialization, Recipe or load guards. This increment reuses an
+existing configured and verified destination workbench on the accepted
+DataVersion. The group-specific destination setup UI remains pending.
+
+The [destination matching gateway](../../src/impodo/adapters/odoo/company_destination_matching.py)
+rechecks the reviewed company choice around the group and supplies the
+existing matcher with one bounded read session per exact singleton company.
+It uses the shared JSON-2 reader, checks the verified target and Odoo major,
+and fences each session with fresh model metadata and model-read access.
+Company-specific create defaults are checked in their own context; model
+descriptors must agree across the group. No destination write or source
+credential is admitted by these reads.
+
+The [group matching coordinator](../../src/impodo/application/data_version/company_group_matching_service.py)
+performs each matching check on the authenticated prepared inputs with the
+existing `DestinationMatchingService`. It reauthenticates the source and
+reconciles protected row and relationship evidence, then repeats the reviewed
+destination company and local authority checks. No partial candidate is
+returned after a changed binding, credential, permission, metadata or
+cancellation. Nothing publishes an ordinary matching plan, child run or
+approval. The destination transfer-key [composition](../../src/impodo/web/composition/company_group_matching.py)
+uses the existing role-qualified credential envelope without reusing the
+source key. All local owners close before Odoo transport.
+
+The [admission regressions](../../tests/integration/odoo/test_company_destination_admission.py),
+[gateway regressions](../../tests/integration/odoo/test_company_destination_matching.py)
+and [coordinator integration](../../tests/integration/odoo/test_company_group_matching_service.py)
+use actual persisted temporary stores and controlled JSON-2 transport on
+both supported majors and both modes. They preserve the exact company
+contexts and demonstrate unchanged workspace state after matching, access
+drift or cancellation. Local admission and final fences are bounded for the
+complete group, rather than repeated per company. On the three-context
+scalar fixture (Odoo 20 remote-mode controlled transport), the full group
+check has 12 physical local opens, 12 schema checks, 118 SQL statements and
+zero lock retries, including final source reconciliation; preparation of the
+source inputs is separate. Destination admission and revalidation account
+for 8 opens, 8 schema checks and 74 SQL statements. The group regression
+bounds the local budget and requires one business-record read and two
+metadata field probes per context. The measured transport also includes
+mandatory target, authorization and context probes (91 calls total); review
+probe reuse when extending group orchestration without weakening these fences.
+These are structural fixture counts, not production latency or Windows
+measurements. This is read candidate evidence, not a database-wide
+point-in-time snapshot or live write qualification.
+
+### Internal value and membership review candidates — 7 December 2026
+
+The [source value review](../../src/impodo/domain/odoo/company_group_source_review.py)
+folds authenticated observations by their captured scalar rules: shared,
+exact mapped company, or mapped root. It retains the proposed shared value
+once, distinguishes observed blanks from unobserved companies, and blocks
+conflicting or blank root identity intent. That root rule comes from the
+existing version-qualified capability, not a business-model name in the
+review engine. Independent source branches can map to branches of one
+destination root; differing proposed root values are not assigned an
+arbitrary winner. A branch is never promoted to an operation on its root.
+
+The [source membership review](../../src/impodo/domain/odoo/company_group_membership_review.py)
+retains checked direct membership separately from visibility. Only selected,
+observed and explicitly mapped company memberships become review candidates;
+unmapped source memberships remain identified. A Many2one is not a
+Many2many addition, and an observed empty membership is not absence of a
+declared field. No removal, reassignment or global coverage is inferred
+from restricted observations.
+
+The [destination scalar reader](../../src/impodo/adapters/odoo/company_destination_scalar_reads.py)
+reuses the shared matcher's actual observed values when their fields already
+cover the captured scalar rule. Additional comparison fields use bounded
+exact matched-ID batches on the same singleton read session. The destination
+uses the shared capture normalization and metadata-qualified value scopes;
+missing or incompatible fields remain unavailable, never an observed blank.
+Overlapping values are checked again when an extra exact-ID read is necessary.
+The same closing metadata, access, choice and local authority fences remain
+in place. This is not a database-wide transaction or write authorization.
+
+The [logical value comparison](../../src/impodo/domain/odoo/company_group_value_review.py)
+is built during the existing group reconciliation, with no additional
+source scan, destination metadata request or local database owner. It
+combines partial membership candidates, actual matched scalar observations,
+and root/shared effects on one logical record. It flags inconsistent current
+values, unavailable evidence and shared/root changes for which complete
+outside-scope impact evidence is missing. Source identity issues still block
+the affected logical record; unresolved membership remains a separate check.
+No comparison enables a write or persists a review/approval.
+
+The [group integration regression](../../tests/integration/odoo/test_company_group_matching_service.py)
+uses real temporary persisted workspaces and controlled Odoo transports. The
+three-context fixture on Odoo 20 remote mode measured the same 12 opens,
+12 schema checks, 118 SQL statements and zero lock retries for identity-only
+fields and for one additional shared scalar. The first still used 91 total
+Odoo calls, including three business reads and six field-metadata probes;
+the extra scalar used 94 calls, including six business reads and the same
+six metadata probes. Both variants retain the earlier structural local
+budget, not a production latency or Windows capacity claim. Destination
+comparison evidence remains within the existing capture limits.
+
+### Destination membership and dependency candidates — 7 December 2026
+
+The [destination scalar and membership reader](../../src/impodo/adapters/odoo/company_destination_scalar_reads.py)
+adds a declared, metadata-qualified direct membership field to the same
+exact-ID comparison batches. It reuses captured matcher fields if present,
+shares the existing capture relationship decoder and cumulative evidence
+limits, and distinguishes missing/incompatible metadata from an observed
+blank assignment. The selected singleton, destination target, credential
+and closing metadata/access fences are unchanged. The reader never enables
+additional companies or asserts completeness of global membership.
+
+The [impact reviewer](../../src/impodo/domain/odoo/company_destination_impact_review.py)
+indexes the reviewed company mapping and discovery hierarchy once. It retains
+observed selected and outside memberships, observed versus unobserved
+requested additions, and possible outside-root/branch impacts. A stored
+Many2one direct assignment is not a list addition. A returned member is
+positive evidence only; a filtered recordset cannot prove absence. The
+current JSON-2 access identity establishes model permission and enabled
+company context, not absence of record rules or hidden/archived companies.
+Neither choosing every accessible active company nor matching restricted
+observations supplies the missing global coverage. Shared/root changes
+therefore remain blocked without separate complete scope proof or an
+explicit keep-destination decision; removals and reassignments are not
+proposed. Existing-only changes to independently qualified company fields
+need not infer a global membership set. New records have no existing
+shared-field impact but still need complete reviewed creation intent.
+
+The shared [transfer order service](../../src/impodo/application/transfer_order_service.py)
+now supplies a pure dependency candidate. Its ordinary persisted-workspace
+readiness guard and stamped order plan remain intact. The internal
+[group order candidate](../../src/impodo/application/data_version/company_group_order_review.py)
+uses that same scheduler for each exact authenticated singleton, retaining
+unready matching and dependency blockers without publishing ordinary plans,
+a synthetic workspace, or child-run approval. This is dataset ordering,
+not yet logical shared-record ownership or an execution schedule. It adds
+no DuckDB or Odoo I/O.
+
+The [group integration regression](../../tests/integration/odoo/test_company_group_matching_service.py)
+checks a generic custom model with explicit direct company membership,
+three selected destination companies and an observed unselected branch.
+On the Odoo 20 remote-mode controlled fixture the existing local budget is
+unchanged at 12 opens, 12 schema checks, 118 SQL statements and zero lock
+retries. The 94 controlled Odoo calls include six business-record reads
+and six metadata probes: the additional scalar and membership fields are
+fetched in the same exact-ID request. No remote or live database-wide
+completeness claim is made.
+
+The [logical review decision](../../src/impodo/domain/odoo/company_group_review_decisions.py)
+binds explicit keep-destination choices to the exact protected comparison
+and reviewed model handling. An identity conflict cannot be overridden.
+Unproved shared or root changes stay blocked unless the affected field is
+explicitly kept; a kept field is omitted, not claimed equal. Requested
+membership additions/reassignments remain unsupported on existing targets;
+keeping membership preserves all observed and unseen assignments. Source
+creation intent needs explicit membership and internally consistent root
+values. The [consolidated group review](../../src/impodo/application/data_version/company_group_review_service.py)
+folds these decisions and the shared per-context order into a bounded
+protected candidate. Counts distinguish logical create/update candidates,
+observed unchanged, reused/kept records and blocked records. Rebuilding a
+review with exact keep choices requires no additional local database or
+Odoo I/O; stale comparison hashes are rejected. It creates no persisted
+review, child run, approval, write payload or native operation.
+
+The next increment is durable group review ownership and group-bound
+logical ownership/dependency decisions. Connect those reviewed effects to
+the existing review and preflight contracts on actual admitted child runs.
+Consolidated approvals, qualified group writes and recovery, real remote
+and Enterprise qualification, the browser journey and platform measurements
+remain open.
 
 ## 1. Establish the business meaning
 
