@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
 import unittest
@@ -92,6 +93,20 @@ class TargetNumericPrecisionTests(unittest.TestCase):
             selection=(), digits=(16, 10),
         )
         self.assertFalse(_same_write_field(captured, live))
+
+    def test_write_field_selection_options_ignore_order_keep_actual_choices(self) -> None:
+        captured = SchemaField(
+            name="x_choice", label="Choice", type="selection",
+            required=False, readonly=False, relation=None, relation_field=None,
+            selection=(("first", "First"), ("second", "Second")),
+        )
+        live = FieldMetadata(
+            name="x_choice", label="Choice", type="selection",
+            selection=tuple(reversed(captured.selection)),
+        )
+        self.assertTrue(_same_write_field(captured, live))
+        self.assertFalse(_same_write_field(captured, replace(live, selection=(("first", "Changed"), ("second", "Second")))))
+        self.assertFalse(_same_write_field(captured, replace(live, selection=(*live.selection, live.selection[0]))))
 
     def test_early_check_respects_exclusions_and_write_fields(self) -> None:
         row = lambda row_id, values: SimpleNamespace(

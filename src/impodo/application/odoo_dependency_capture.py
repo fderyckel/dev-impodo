@@ -7,11 +7,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 
-from ..domain.odoo_capture import OdooCaptureRole
+from ..domain.odoo_capture import OdooCaptureRole, OdooDiscoveryLink
 from ..domain.odoo_provenance import OdooOriginBatch
 from ..domain.odoo_source_capture import (
     OdooSourceCaptureConsistencyError,
     OdooSourceCaptureLimitError,
+    OdooSourceCaptureLinkedRecordsUnavailable,
     OdooSourceCaptureRequest,
     OdooSourceCaptureRowLimitExceeded,
 )
@@ -30,6 +31,40 @@ class ProtectedDependencyClosure:
     ids_by_model: dict[str, tuple[int, ...]]
     facts_by_model: dict[str, dict[int, OriginFact]]
     discovery_facts_by_model: dict[str, dict[int, OriginFact]]
+
+
+def _attribute_unavailable_links(
+    error: OdooSourceCaptureLinkedRecordsUnavailable,
+    requests: dict[str, OdooSourceCaptureRequest],
+    discovery_facts: dict[str, dict[int, OriginFact]],
+) -> OdooSourceCaptureLinkedRecordsUnavailable:
+    """Identify the reviewed source fields referencing unreadable members."""
+    missing = frozenset(error.missing_members)
+    references: dict[tuple[str, str], int] = defaultdict(int)
+    links: set[OdooDiscoveryLink] = set()
+    for source_model, facts in discovery_facts.items():
+        request = requests[source_model]
+        related_fields = {
+            projection.name
+            for projection in (*request.relationship_projection, *request.discovery_relationship_projection)
+            if projection.relation_model == error.model
+        }
+        if not related_fields:
+            continue
+        for source_id, (_, relations) in facts.items():
+            for field, members in relations:
+                if field in related_fields and not missing.isdisjoint(members):
+                    references[(source_model, field)] += 1
+                    links.update(
+                        OdooDiscoveryLink(source_model, source_id, field, error.model, member)
+                        for member in missing.intersection(members)
+                    )
+    return OdooSourceCaptureLinkedRecordsUnavailable(
+        model=error.model,
+        missing_members=error.missing_members,
+        references=tuple(sorted((model, field, rows) for (model, field), rows in references.items())),
+        links=tuple(sorted(links)),
+    )
 
 
 def discover_dependency_closure(
@@ -59,8 +94,20 @@ def discover_dependency_closure(
     pending_members: dict[tuple[int, str], list[int]] = {}
     enqueued: dict[str, set[int]] = defaultdict(set)
     root_references: dict[str, set[int]] = defaultdict(set)
+    approved = frozenset(link for request in requests for link in request.approved_discovery_omissions)
+    unavailable: dict[str, set[int]] = defaultdict(set)
     total_rows = 0
     total_edges = 0
+
+    def accept_unavailable(error: OdooSourceCaptureLinkedRecordsUnavailable) -> None:
+        attributed = _attribute_unavailable_links(error, by_model, discovery_facts)
+        if (
+            not attributed.links
+            or {link.member_id for link in attributed.links} != set(error.missing_members)
+            or not set(attributed.links).issubset(approved)
+        ):
+            raise attributed from error
+        unavailable[error.model].update(error.missing_members)
 
     def record(
         request: OdooSourceCaptureRequest,
@@ -117,6 +164,15 @@ def discover_dependency_closure(
                         and target.capture_role is OdooCaptureRole.ROOT
                     ):
                         continue
+                    previously_unavailable = unavailable[target.model].intersection(members)
+                    if previously_unavailable and any(
+                        OdooDiscoveryLink(request.model, identifier, field_name, target.model, member) not in approved
+                        for member in previously_unavailable
+                    ):
+                        failure = OdooSourceCaptureLinkedRecordsUnavailable(
+                            model=target.model, missing_members=tuple(sorted(previously_unavailable)),
+                        )
+                        raise _attribute_unavailable_links(failure, by_model, discovery_facts)
                     total_edges += len(members)
                     if total_edges > MAX_DEPENDENCY_EDGES:
                         raise OdooSourceCaptureLimitError(
@@ -167,12 +223,29 @@ def discover_dependency_closure(
         for start in range(0, len(members), 100):
             chunk = members[start:start + 100]
             segment = replace(request, member_ids=chunk)
-            found = record(segment, scan(segment), depth)
-            if set(found) != set(chunk):
-                raise OdooSourceCaptureConsistencyError(
-                    f"A linked {model} record is missing or inaccessible. "
-                    "Review the source user's access and selected company scope."
-                )
+            while segment.member_ids:
+                try:
+                    batches = scan(segment)
+                except OdooSourceCaptureLinkedRecordsUnavailable as error:
+                    if error.model != model or not set(error.missing_members).issubset(segment.member_ids) or not error.missing_members:
+                        raise OdooSourceCaptureConsistencyError("Odoo returned invalid missing linked membership") from error
+                    accept_unavailable(error)
+                    segment = replace(segment, member_ids=tuple(
+                        member for member in segment.member_ids if member not in unavailable[model]
+                    ))
+                    continue
+                found = {identifier for batch in batches for identifier in batch.odoo_ids}
+                if found - set(segment.member_ids):
+                    raise OdooSourceCaptureConsistencyError(
+                        f"Odoo returned records outside the selected linked {model} records"
+                    )
+                missing = tuple(sorted(set(segment.member_ids) - found))
+                if missing:
+                    accept_unavailable(OdooSourceCaptureLinkedRecordsUnavailable(
+                        model=model, missing_members=missing,
+                    ))
+                record(segment, batches, depth)
+                break
     for model, members in root_references.items():
         if not members.issubset(facts[model]):
             raise OdooSourceCaptureConsistencyError(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,7 +9,9 @@ import unittest
 from impodo.adapters.protected_odoo_capture_filters import ProtectedOdooCaptureFilterStore
 from impodo.adapters.protected_project_evidence_store import ProtectedProjectEvidenceStore
 from impodo.domain.odoo_capture import (
+    DISCOVERY_OMISSION_CONTRACT_VERSION,
     OdooCaptureFilterClause,
+    OdooDiscoveryLink,
     OdooCaptureFilterOperator,
     OdooCaptureFilterPolicy,
     OdooCaptureSelection,
@@ -37,6 +40,37 @@ class _Secrets:
 
 
 class ProtectedOdooCaptureFilterTests(unittest.TestCase):
+    def test_discovery_omission_is_encrypted_and_bound_to_exact_plan_revision(self):
+        with TemporaryDirectory() as root:
+            store = ProtectedOdooCaptureFilterStore(ProtectedProjectEvidenceStore(root, _Secrets()))
+            link = OdooDiscoveryLink("x.root", 987654321, "child_ids", "x.member", 123456789)
+            artifact_hash = store.put_discovery_omissions(
+                PROJECT, selection_id=SELECTION, version=1, data_version_id=DATA_VERSION, links=(link,),
+            )
+            base = OdooCaptureSelection.create(
+                selection_id=SELECTION, version=1, data_version_id=DATA_VERSION, dataset_name="root",
+                model="x.root", field_names=("name",), filter_policy=OdooCaptureFilterPolicy.ALL_MATCHING_RECORDS,
+                max_rows=10_000, connection_target_hash=HASH, schema_scope_hash=HASH,
+                read_principal_hash=HASH, read_permission_hash=HASH, context_hash=HASH,
+                created_at=datetime.now(timezone.utc), created_by="Manager",
+            )
+            selected = replace(base, contract_version=DISCOVERY_OMISSION_CONTRACT_VERSION,
+                protected_discovery_omission_hash=artifact_hash, discovery_omission_count=1,
+                content_hash="", _calculate_content_hash=True)
+            reopened = OdooCaptureSelection.from_json(selected.to_json())
+            self.assertEqual(reopened, selected)
+            self.assertEqual(store.read_discovery_omissions(PROJECT, reopened), (link,))
+            self.assertNotIn("987654321", selected.to_json())
+            self.assertNotIn("123456789", selected.to_json())
+            self.assertNotIn("987654321", repr(link))
+            file = next(Path(root).rglob("*.ipe"))
+            self.assertNotIn(b"987654321", file.read_bytes())
+            with self.assertRaises(WorkspaceError):
+                store.read_discovery_omissions(PROJECT, replace(reopened, version=2, content_hash="", _calculate_content_hash=True))
+            file.write_bytes(file.read_bytes() + b"changed")
+            with self.assertRaises(WorkspaceError):
+                store.read_discovery_omissions(PROJECT, reopened)
+
     def test_encrypts_root_value_and_fails_closed_on_changed_artifact(self) -> None:
         with TemporaryDirectory() as root:
             evidence = ProtectedProjectEvidenceStore(root, _Secrets())

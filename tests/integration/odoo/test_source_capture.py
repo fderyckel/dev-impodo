@@ -25,6 +25,7 @@ from impodo.adapters.odoo.connectors import Json2Config
 from impodo.domain.odoo.contracts import MetadataSnapshot
 from impodo.domain.odoo_capture import (
     OdooCaptureConsistency,
+    OdooDiscoveryLink,
     OdooCaptureFilterClause,
     OdooCaptureFilterOperator,
     OdooCaptureFilterPolicy,
@@ -44,6 +45,7 @@ from impodo.domain.odoo_source_capture import (
     OdooSourceCaptureConfigurationError,
     OdooSourceCaptureConsistencyError,
     OdooSourceCaptureLimitError,
+    OdooSourceCaptureLinkedRecordsUnavailable,
     OdooSourceCaptureRowLimitExceeded,
     OdooSourceCaptureResponseLimitError,
     OdooSourceCaptureRequest,
@@ -240,6 +242,33 @@ class OdooSourceCaptureAdapterTests(unittest.TestCase):
         self.assertEqual(transport.calls[0]["limit"], 2)
         self.assertEqual(batches[0].odoo_ids, (1, 2))
         self.assertEqual(observed, [(2, 2)])
+
+    def test_missing_linked_members_are_reported_without_disclosing_ids(self) -> None:
+        for major in (19, 20):
+            for mode in OdooConnectionMode:
+                with self.subTest(major=major, mode=mode):
+                    model = "x.linked.support"
+                    requested = (101, 202, 303)
+                    transport = DatasetTransport([{
+                        "id": identifier, "write_date": False, "name": "Synthetic",
+                    } for identifier in (101, 303)])
+                    adapter = Json2OdooSourceCapture(Json2Config(
+                        base_url=("http://127.0.0.1:8069" if mode is OdooConnectionMode.LOCAL else "https://odoo.example.test"),
+                        database="production",
+                        api_key="secret", connection_mode=mode.value, retries=0,
+                    ), transport=transport)
+                    request = _request(
+                        model=model, schema_model_names=(model,),
+                        policy_hash=odoo_source_policy_hash(major),
+                        capture_role=OdooCaptureRole.LINKED_ONLY, member_ids=requested,
+                    )
+                    with self.assertRaises(OdooSourceCaptureLinkedRecordsUnavailable) as raised:
+                        adapter.scan_origins(request, _context())
+                    self.assertEqual(raised.exception.model, model)
+                    self.assertEqual(raised.exception.missing_members, (202,))
+                    self.assertIn("1 linked x.linked.support record is missing or inaccessible", str(raised.exception))
+                    self.assertNotIn("202", str(raised.exception))
+                    self.assertEqual(len(transport.calls), 2)
 
     def test_linked_request_without_members_cannot_read_all_records(self) -> None:
         request = _request(capture_role=OdooCaptureRole.LINKED_ONLY)
@@ -807,6 +836,51 @@ class OdooSourceCaptureAdapterTests(unittest.TestCase):
 
 
 class OdooDependencyClosureTests(unittest.TestCase):
+    def test_reviewed_inverse_link_omission_keeps_readable_members_and_raw_discovery_facts(self):
+        root_model, member_model = "x.root", "x.member"
+        for major in (19, 20):
+            with self.subTest(major=major):
+                missing_id = 987654321
+                approved = OdooDiscoveryLink(root_model, 41, "child_ids", member_model, missing_id)
+                shared = dict(schema_model_names=tuple(sorted((root_model, member_model))), policy_hash=odoo_source_policy_hash(major))
+                root = _request(model=root_model, **shared,
+                    relationship_projection=(OdooCaptureRelationshipProjection("owner_id", "many2one", member_model),),
+                    discovery_relationship_projection=(OdooCaptureRelationshipProjection("child_ids", "one2many", member_model, "parent_id"),),
+                    approved_discovery_omissions=(approved,),
+                )
+                member = _request(model=member_model, **shared, capture_role=OdooCaptureRole.LINKED_ONLY)
+                readable = False
+                extra_reference = False
+                direct_unavailable = False
+                def scan(request):
+                    if request.model == root_model:
+                        ids = (41, 42) if extra_reference else (41,)
+                        return (OdooOriginBatch(1, ids, (None,) * len(ids), (
+                            OdooRelationshipOriginColumn("child_ids", "one2many", member_model,
+                                ((7, missing_id),) * len(ids)),
+                            OdooRelationshipOriginColumn("owner_id", "many2one", member_model,
+                                ((missing_id if direct_unavailable else 7,),) * len(ids)),
+                        )),)
+                    if missing_id in request.member_ids and not readable:
+                        raise OdooSourceCaptureLinkedRecordsUnavailable(model=member_model, missing_members=(missing_id,))
+                    return (OdooOriginBatch(1, request.member_ids, (None,) * len(request.member_ids)),)
+                closure = discover_dependency_closure((root, member), scan)
+                self.assertEqual(closure.ids_by_model[member_model], (7,))
+                self.assertEqual(closure.facts_by_model[root_model][41][1], (("owner_id", (7,)),))
+                self.assertEqual(closure.discovery_facts_by_model[root_model][41][1], (("child_ids", (7, missing_id)), ("owner_id", (7,))))
+                readable = True
+                restored = discover_dependency_closure((root, member), scan)
+                self.assertEqual(restored.ids_by_model[member_model], (7, missing_id))
+                self.assertNotEqual(restored, closure)
+                readable = False
+                extra_reference = True
+                with self.assertRaises(OdooSourceCaptureLinkedRecordsUnavailable):
+                    discover_dependency_closure((root, member), scan)
+                extra_reference = False
+                direct_unavailable = True
+                with self.assertRaises(OdooSourceCaptureLinkedRecordsUnavailable):
+                    discover_dependency_closure((root, member), scan)
+
     def test_linked_model_row_limit_names_the_offending_model(self) -> None:
         related_name = "res.partner.category"
         root = _request(
@@ -888,9 +962,22 @@ class OdooDependencyClosureTests(unittest.TestCase):
         )
         missing = True
         with self.assertRaisesRegex(
-            OdooSourceCaptureConsistencyError, "missing or inaccessible"
-        ):
+            OdooSourceCaptureLinkedRecordsUnavailable, "missing or inaccessible"
+        ) as raised:
             discover_dependency_closure(requests, scan)
+        self.assertEqual(raised.exception.references, ((models[0], "categ_id", 1),))
+        self.assertNotIn("100", str(raised.exception))
+
+        def missing_adapter(request):
+            if request.model == models[1]:
+                raise OdooSourceCaptureLinkedRecordsUnavailable(
+                    model=request.model, missing_members=(request.member_ids[-1],),
+                )
+            return scan(request)
+
+        with self.assertRaises(OdooSourceCaptureLinkedRecordsUnavailable) as raised:
+            discover_dependency_closure(requests, missing_adapter)
+        self.assertEqual(raised.exception.references, ((models[0], "categ_id", 1),))
 
     def test_planner_reads_one2many_only_for_linked_supporting_models(self) -> None:
         workspace_id = "00000000-0000-0000-0000-000000000001"
@@ -1522,6 +1609,65 @@ class OdooSourceCaptureServiceTests(unittest.TestCase):
         self.assertEqual(gateway.count_calls, 1)
         self.assertEqual(gateway.open_calls, 0)
 
+    def test_selection_option_order_does_not_block_counts_or_capture(self) -> None:
+        options = tuple((f"choice_{index}", f"Choice {index}") for index in range(597))
+        for major in (19, 20):
+            for mode in OdooConnectionMode:
+                with self.subTest(major=major, mode=mode):
+                    model = self.schema.models[0]
+                    choice = replace(
+                        model.fields[0], name="x_choice", type="selection",
+                        label="Choice", selection=options,
+                    )
+                    model = replace(model, name="x.capture.config", fields=(*model.fields, choice))
+                    schema = replace(
+                        self.schema, odoo_version=f"{major}.0", connection_mode=mode.value,
+                        policy_hash=odoo_source_policy_hash(major), models=(model,),
+                    )
+                    selection = _selection(self.workspace_id, schema, model=model.name)
+                    service = OdooSourceCaptureService(
+                        _WorkspaceStateReader(replace(
+                            self.workspace_state, intended_models=(model.name,), odoo_connection_mode=mode,
+                        )),
+                        _SelectionReader(selection), _SchemaReader(schema), workspace_access_service(),
+                    )
+                    reordered = replace(choice, selection=tuple(reversed(options)))
+                    reordered_schema = replace(schema, models=(replace(
+                        model, fields=(*model.fields[:-1], reordered),
+                    ),))
+                    gateway = _Gateway(reordered_schema, matching_rows=205)
+                    assessment = service.assess_all(self.workspace_id, gateway, actor=LOCAL_ACTOR)
+                    self.assertEqual(assessment.matching_rows, 205)
+                    self.assertEqual(gateway.count_calls, 1)
+                    self.assertEqual(gateway.open_calls, 0)
+                    capture_gateway = _Gateway(reordered_schema)
+                    captured = service.capture_all(
+                        self.workspace_id, capture_gateway, actor=LOCAL_ACTOR,
+                        consume_page_factory=lambda request, selection: lambda page: None,
+                    )
+                    self.assertEqual(len(captured), 1)
+                    self.assertEqual(capture_gateway.schema_calls, 2)
+                    self.assertEqual(capture_gateway.open_calls, 1)
+
+                    for changed in (
+                        replace(choice, selection=options[:-1]),
+                        replace(choice, selection=(*options, options[0])),
+                        replace(choice, selection=(("different_code", options[0][1]), *options[1:])),
+                        replace(choice, selection=((options[0][0], "Different label"), *options[1:])),
+                        replace(choice, readonly=True),
+                    ):
+                        with self.subTest(changed=changed.selection[:1], readonly=changed.readonly):
+                            changed_schema = replace(schema, models=(replace(
+                                model, fields=(*model.fields[:-1], changed),
+                            ),))
+                            rejected = _Gateway(changed_schema)
+                            with self.assertRaisesRegex(
+                                OdooSourceCaptureConsistencyError, r"x\.capture\.config\.x_choice",
+                            ):
+                                service.assess_all(self.workspace_id, rejected, actor=LOCAL_ACTOR)
+                            self.assertEqual(rejected.count_calls, 0)
+                            self.assertEqual(rejected.open_calls, 0)
+
     def test_set_assessment_shares_identity_and_schema_verification(self) -> None:
         service, schema = self._multi_model_service()
         gateway = _Gateway(schema, matching_rows=205)
@@ -2085,9 +2231,9 @@ class _Gateway:
         return MetadataSnapshot(
             fingerprint=TargetFingerprint(
                 target_hash=self.schema.connection_target_hash,
-                connection_mode="REMOTE",
-                database="production",
-                odoo_version="19.0",
+                connection_mode=self.schema.connection_mode,
+                database=self.schema.database,
+                odoo_version=self.schema.odoo_version,
                 snapshot_timestamp="2026-08-12T10:00:00Z",
             ),
             models={
@@ -2240,6 +2386,7 @@ def _selection(
         capture_role=capture_role,
         filter_policy=OdooCaptureFilterPolicy.ALL_MATCHING_RECORDS,
         max_rows=10_000,
+        policy_hash=schema.policy_hash,
         connection_target_hash=schema.connection_target_hash,
         schema_scope_hash=schema.content_hash,
         read_principal_hash=schema.read_principal_hash,

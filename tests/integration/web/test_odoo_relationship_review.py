@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict, fields
 from itertools import product
+
+import duckdb
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -15,8 +18,10 @@ from impodo.domain.guided_odoo_capture import (
 )
 from impodo.domain.odoo.contracts import (
     ConnectorTransportError,
+    MetadataSnapshot,
+    RecordSnapshot,
 )
-from impodo.domain.odoo_capture import odoo_capture_selection_set_hash
+from impodo.domain.odoo_capture import OdooDiscoveryLink, odoo_capture_selection_set_hash
 from impodo.domain.odoo_relationship_scope import (
     OdooRelationshipCaptureAction,
     OdooRelationshipScope,
@@ -27,13 +32,18 @@ from impodo.domain.odoo_source_policy import odoo_source_policy_hash
 from impodo.domain.odoo_source_capture import (
     OdooCaptureAssessment,
     OdooSourceCaptureConfigurationError,
+    OdooSourceCaptureLinkedRecordsUnavailable,
     plan_odoo_source_capture,
 )
+from impodo.domain.odoo_database_binding import OdooDatabaseBinding, OdooDatabaseBindingRole, database_scope_hash
+from impodo.domain.shared.access import Capability
+from impodo.domain.shared.models import FieldMetadata, ModelMetadata, TargetFingerprint, TargetRecord
 from impodo.domain.workspace.contracts import (
     OdooModelCatalog,
     OdooModelSummary,
     SchemaField,
 )
+from impodo.domain.workspace.errors import OdooModelCatalogRefreshRequired
 from impodo.domain.workspace.workbench import OdooConnectionMode
 from impodo.web.target_credentials import (
     TargetCredentialRole,
@@ -409,6 +419,233 @@ class OdooRelationshipReviewBrowserTests(ProjectSetupBrowserTestCase):
                 workspace_state.workspace_id
             ),
             (),
+        )
+
+    def test_optional_discovery_omission_is_approved_once_saved_and_reused(self):
+        for major, mode in product((19, 20), OdooConnectionMode):
+            with self.subTest(major=major, mode=mode):
+                workspace, schema, catalog = self._guided_relationship_capture_workspace(
+                    odoo_major=major, connection_mode=mode,
+                )
+                ctx = self.app.state.context
+                actor = resolve_local_actor(ctx)
+                credential = store_target_credential(ctx.secret_store, workspace, TargetCredentialRole.READ,
+                    "test-read-key", persistent=False)
+                root = next(model for model in schema.models if model.name == "x.root")
+                company = next(model for model in schema.models if model.name == "res.company")
+                owner_field = next(field for field in root.fields if field.name == "company_id")
+                child = replace(owner_field, name="child_ids", label="Linked children", type="one2many",
+                    relation="x.member", relation_field="parent_id", required=False)
+                root = replace(root, fields=tuple(replace(field, name="owner_id", label="Owner", relation="x.member", required=False)
+                    if field.name == "company_id" else field for field in root.fields) + (child,))
+                parent = replace(owner_field, name="parent_id", label="Parent", relation="x.root", required=False)
+                member = replace(company, name="x.member", label="Linked member", fields=(*company.fields, parent))
+                schema = replace(schema, models=(member, root), read_credential_binding_hash=credential.binding_hash)
+                catalog = replace(catalog, models=tuple(replace(model, name="x.member", label="Linked member")
+                    if model.name == "res.company" else model for model in catalog.models),
+                    read_credential_binding_hash=credential.binding_hash)
+                decisions = relationship_scope_decisions(
+                    propose_related_odoo_data(schema.models, include_selected=True),
+                    actions_by_model={"x.member": OdooRelationshipCaptureAction.CAPTURE_LINKED,
+                                      "x.root": OdooRelationshipCaptureAction.CAPTURE_LINKED},
+                )
+                workspace = ctx.workspace_states.update_schema_scope(workspace.workspace_id, actor=actor,
+                    expected_revision=workspace.revision, permitted_models=("x.member", "x.root"),
+                    relationship_decisions=decisions, relationship_root_models=("x.root",),
+                    relationship_explicit_actions=(("x.member", OdooRelationshipCaptureAction.CAPTURE_LINKED),))
+                ctx.schema_workspace.schemas.save_odoo_model_catalog(workspace.workspace_id, catalog, actor=actor)
+                ctx.schema_workspace.schemas.save_odoo_schema_catalog(workspace.workspace_id, schema, actor=actor)
+                for model in ("x.member", "x.root"):
+                    ctx.sources.define_odoo_capture_selection(workspace.workspace_id,
+                        dataset_name=model.replace(".", "_"), model=model, field_names=("name",),
+                        include_archived=False, page_size=100, actor=actor)
+                plans = ctx.queries.get_current_odoo_capture_selections(workspace.workspace_id)
+                root_plan = next(plan for plan in plans if plan.model == "x.root")
+                link = OdooDiscoveryLink("x.root", 987654321, "child_ids", "x.member", 123456789)
+                failure = OdooSourceCaptureLinkedRecordsUnavailable(model="x.member", missing_members=(123456789,),
+                    references=(("x.root", "child_ids", 1),), links=(link,))
+                path = f"/workspaces/{workspace.workspace_id}/sources"
+                form = {"csrf_token": self.csrf, "selection_id": plans[0].selection_id,
+                        "selection_hash": odoo_capture_selection_set_hash(plans), "confirm_linked_relationships": "1"}
+                calls = []
+                def assess(prepared, _gateway):
+                    calls.append(prepared)
+                    if len(calls) == 1:
+                        raise failure
+                    requests = {req.model: req for req, _, _ in prepared.contexts}
+                    self.assertEqual(requests["x.root"].approved_discovery_omissions, (link,))
+                    return OdooCaptureSetAssessment(selection_hash=odoo_capture_selection_set_hash(prepared.selections),
+                        items=tuple((selection, OdooCaptureAssessment(selection_hash=selection.content_hash,
+                            matching_rows=1, maximum_rows=selection.max_rows, page_size=selection.page_size,
+                            observed_at=datetime.now(timezone.utc))) for selection in prepared.selections))
+                with (patch.object(ctx, "source_capture_factory", return_value=object()),
+                      patch.object(ctx.odoo_source_capture, "assess_prepared", side_effect=assess)):
+                    rejected = self._post(path + "/odoo-assessment", form)
+                    self.assertEqual(rejected.status_code, 422, getattr(rejected, "context", {}).get("support_error"))
+                    self.assertIn("Omit unavailable optional link and count again", rejected.text)
+                    self.assertNotIn("987654321", rejected.text)
+                    token = rejected.context["omission_review_token"]
+                    accepted = self._post(path + "/odoo-omit-unavailable", {"csrf_token": self.csrf, "omission_review_token": token})
+                    self.assertEqual(accepted.status_code, 200, getattr(accepted, "context", {}).get("support_error"))
+                    self.assertIn("data-odoo-capture-assessment-dialog", accepted.text)
+                    replay = self._post(path + "/odoo-omit-unavailable", {"csrf_token": self.csrf, "omission_review_token": token})
+                    self.assertEqual(replay.status_code, 422)
+                saved = ctx.queries.get_current_odoo_capture_selections(workspace.workspace_id)
+                saved_root = next(plan for plan in saved if plan.model == "x.root")
+                self.assertEqual(saved_root.version, root_plan.version + 1)
+                self.assertEqual(saved_root.discovery_omission_count, 1)
+                self.assertEqual(next(plan for plan in saved if plan.model == "x.member"), next(plan for plan in plans if plan.model == "x.member"))
+                reopened = self.client.get(path)
+                self.assertIn("1 reviewed optional link exception saved", reopened.text)
+                self.assertEqual(ctx.odoo_source_capture.prepare_assessment(workspace.workspace_id, actor=actor).contexts[-1][0].approved_discovery_omissions, (link,))
+
+    def test_stale_capture_policy_resumes_submitted_selection_and_keeps_filter(self):
+        old_policies = {
+            19: "sha256:0d9b5c80888cc22f40f6089a28e9da446735e75960d9f4d4879e5cc54dda94b0",
+            20: "sha256:5ced3bda9d45d3afe8d359b763f9156273788a85289a2d59a5c56b8ef7bc9ad9",
+        }
+        for major, mode in product((19, 20), OdooConnectionMode):
+            with self.subTest(major=major, mode=mode):
+                workspace, schema, catalog = self._guided_relationship_capture_workspace(
+                    odoo_major=major, connection_mode=mode,
+                )
+                ctx = self.app.state.context
+                actor = resolve_local_actor(ctx)
+                credential = store_target_credential(
+                    ctx.secret_store, workspace, TargetCredentialRole.READ,
+                    "test-read-key", persistent=False,
+                )
+                workspace, _ = self._save_company_relationship_scope(workspace, schema)
+                owner = ctx.migration_workspaces.get(workspace.workspace_id, actor=actor)
+                scope_hash = database_scope_hash(workspace.odoo_base_url, workspace.odoo_database)
+                bindings = ctx.odoo_database_bindings.repository
+                generation = bindings.current("impodo-local", scope_hash)
+                bindings.bind(OdooDatabaseBinding(
+                    workspace_id=workspace.workspace_id, project_id=owner.project_id,
+                    organization_id=generation.organization_id, role=OdooDatabaseBindingRole.SOURCE,
+                    scope_hash=scope_hash, generation_hash=generation.generation_hash,
+                    actor=actor.identity, bound_at=datetime.now(timezone.utc), operation_id=str(uuid4()),
+                ), expected_generation_hash=generation.generation_hash)
+                root = next(model for model in schema.models if model.name == "x.root")
+                choice = replace(root.fields[0], name="x_choice", label="Choice", type="selection",
+                                 required=False, selection=(("first", "First"), ("second", "Second")))
+                schema = replace(schema, read_credential_binding_hash=credential.binding_hash,
+                    models=tuple(replace(model, fields=(*model.fields, choice)) if model.name == root.name else model
+                                 for model in schema.models))
+                catalog = replace(catalog, read_credential_binding_hash=credential.binding_hash)
+                ctx.schema_workspace.schemas.save_odoo_schema_catalog(workspace.workspace_id, schema, actor=actor)
+                plan = ctx.sources.define_odoo_capture_selection(
+                    workspace.workspace_id, dataset_name="main_records", model="x.root",
+                    field_names=("name", "x_choice"), include_archived=False, page_size=100,
+                    filter_field="name", filter_value="test-filter", actor=actor,
+                )
+                stale_schema = replace(schema, policy_hash=old_policies[major], content_hash="sha256:" + "a" * 64)
+                stale_catalog = replace(catalog, policy_hash=old_policies[major], content_hash="sha256:" + "b" * 64)
+                stale_plan = replace(plan, policy_hash=stale_schema.policy_hash,
+                    schema_scope_hash=stale_schema.content_hash, content_hash="", _calculate_content_hash=True)
+                database = ctx.workspace_states.repository.workspace_directory(workspace.workspace_id) / "workspace-engine.duckdb"
+                with duckdb.connect(str(database)) as connection:
+                    connection.execute("UPDATE odoo_schema_catalog SET catalog_json = ?", [stale_schema.to_json()])
+                    connection.execute("UPDATE odoo_model_catalog SET catalog_json = ?", [stale_catalog.to_json()])
+                    connection.execute("UPDATE odoo_capture_selection_revision SET selection_json = ?, content_hash = ?", [stale_plan.to_json(), stale_plan.content_hash])
+                url = f"/workspaces/{workspace.workspace_id}/sources"
+                page = self.client.get(url)
+                self.assertEqual(page.status_code, 200)
+                self.assertIn("Continue selecting data", page.text)
+                self.assertNotIn("Review the remaining capture-plan exceptions", page.text)
+                self.assertNotIn("Save fields and continue", page.text)
+
+                fingerprint = TargetFingerprint(
+                    target_hash=schema.connection_target_hash,
+                    connection_mode=mode.value, database=schema.database,
+                    odoo_version=schema.odoo_version,
+                    snapshot_timestamp="2026-12-04T12:00:00Z", module_versions={},
+                )
+                metadata_names = {field.name for field in fields(FieldMetadata)}
+                metadata = MetadataSnapshot(fingerprint=fingerprint, models={
+                    model.name: ModelMetadata(model=model.name, description=model.label, fields={
+                        field.name: FieldMetadata(**{name: value for name, value in asdict(replace(field, selection=tuple(reversed(field.selection)))).items()
+                                                    if name in metadata_names})
+                        for field in model.fields
+                    }) for model in schema.models
+                })
+                discovery = RecordSnapshot(
+                    fingerprint=fingerprint,
+                    records={"ir.model": tuple(TargetRecord(
+                        model="ir.model", odoo_id=index,
+                        values={"model": model.name, "name": model.label},
+                    ) for index, model in enumerate(catalog.models, start=1))},
+                    requested_fields={"ir.model": ("model", "name")},
+                )
+                with (
+                    patch.object(ctx, "model_catalog_reader", return_value=discovery) as refresh_catalog,
+                    patch.object(ctx, "schema_reader", return_value=metadata) as capture_schema,
+                ):
+                    if mode is OdooConnectionMode.LOCAL:
+                        continued = self._post(f"{url}/odoo-continue", {"csrf_token": self.csrf})
+                        self.assertEqual(continued.status_code, 303, getattr(continued, "context", {}).get("support_error") or getattr(continued, "context", {}).get("error"))
+                    response = self._post(f"{url}/odoo-selection", {
+                        "csrf_token": self.csrf, "dataset_name": "renamed_main_records",
+                        "model": "x.root", "field_names": ["name", "x_choice"], "page_size": "10",
+                    })
+                self.assertEqual(response.status_code, 303, getattr(response, "context", {}).get("support_error") or getattr(response, "context", {}).get("error"))
+                refresh_catalog.assert_called_once()
+                capture_schema.assert_called_once()
+                refreshed_schema = ctx.queries.get_odoo_schema_catalog(workspace.workspace_id)
+                self.assertEqual(refreshed_schema.policy_hash, odoo_source_policy_hash(major))
+                plans = ctx.queries.get_current_odoo_capture_selections(workspace.workspace_id)
+                self.assertEqual({item.model for item in plans}, {"res.company", "x.root"})
+                root = next(item for item in plans if item.model == "x.root")
+                self.assertEqual(root.dataset_name, "renamed_main_records")
+                self.assertEqual(root.page_size, 10)
+                self.assertEqual(root.field_names, ("name", "x_choice"))
+                self.assertEqual(root.policy_hash, odoo_source_policy_hash(major))
+                self.assertEqual(root.schema_scope_hash, refreshed_schema.content_hash)
+                self.assertEqual(root.selection_id, plan.selection_id)
+                self.assertEqual(root.version, plan.version + 2)
+                project = ctx.workspace_access.resolve(workspace.workspace_id, actor=actor, capability=Capability.SOURCE_SELECT)
+                self.assertEqual(ctx.sources.capture_filters.read(project.project_id, root)[0].values, ("test-filter",))
+                reopened = self.client.get(response.headers["location"])
+                self.assertEqual(reopened.status_code, 200)
+                self.assertIn("Count selected source records and continue", reopened.text)
+                self.assertNotIn("Review the remaining capture-plan exceptions", reopened.text)
+
+    def test_linked_data_retries_once_after_model_catalog_becomes_stale(self):
+        workspace, schema, catalog = self._guided_relationship_capture_workspace(odoo_major=20)
+        ctx = self.app.state.context
+        actor = resolve_local_actor(ctx)
+        stale = replace(catalog, content_hash="sha256:" + "b" * 64)
+        ctx.schema_workspace.schemas.save_odoo_model_catalog(workspace.workspace_id, stale, actor=actor)
+
+        async def prepare(_context, staged, discovered, *, actor):
+            if discovered == stale:
+                raise OdooModelCatalogRefreshRequired("Saved discovery is out of date")
+            return replace(schema, models=tuple(
+                model for model in schema.models if model.name in staged.intended_models
+            ))
+
+        async def refresh(_context, _workspace, *, actor):
+            ctx.schema_workspace.schemas.save_odoo_model_catalog(workspace.workspace_id, catalog, actor=actor)
+            return catalog
+
+        capture = AsyncMock(side_effect=prepare)
+        refresh_catalog = AsyncMock(side_effect=refresh)
+        with (
+            patch("impodo.web.routers.sources._open_incremental_related_schema_session", return_value=None),
+            patch("impodo.web.routers.sources._prepare_related_schema_candidate", capture),
+            patch("impodo.web.routers.sources.refresh_model_catalog", refresh_catalog),
+        ):
+            response = self._post(
+                f"/workspaces/{workspace.workspace_id}/sources/odoo-related-data",
+                {"csrf_token": self.csrf, "revision": str(workspace.revision)},
+            )
+        self.assertEqual(response.status_code, 303, getattr(response, "context", {}).get("support_error"))
+        refresh_catalog.assert_awaited_once()
+        self.assertEqual(capture.await_args_list[0].args[2], stale)
+        self.assertTrue(all(call.args[2] == catalog for call in capture.await_args_list[1:]))
+        self.assertEqual(
+            {item.model for item in ctx.queries.get_current_odoo_capture_selections(workspace.workspace_id)},
+            {"x.root", "res.company"},
         )
 
     def test_related_data_remote_read_failure_keeps_current_workspace_evidence(
@@ -926,6 +1163,19 @@ class OdooRelationshipReviewBrowserTests(ProjectSetupBrowserTestCase):
             patch.object(context.odoo_source_capture, "assess_prepared", side_effect=assess),
             patch.object(context.odoo_capture_jobs, "enqueue", side_effect=enqueue) as queued,
         ):
+            with patch.object(context.odoo_source_capture, "assess_prepared", side_effect=OdooSourceCaptureLinkedRecordsUnavailable(
+                model="res.company", missing_members=(9876543,),
+                references=(("x.root", "company_id", 1),),
+            )):
+                unavailable = self._post(f"{path}/odoo-assessment", {**form, "confirm_linked_relationships": "1"})
+            self.assertEqual(unavailable.status_code, 422)
+            self.assertIn("Impodo could not read 1 linked record from Companies", unavailable.text)
+            self.assertIn("Main records — Company (1 source record)", unavailable.text)
+            self.assertIn('href="#related-data-scope">Review linked-data choices', unavailable.text)
+            self.assertNotIn("9876543", unavailable.text)
+            self.assertNotIn("data-odoo-capture-assessment-dialog", unavailable.text)
+            queued.assert_not_called()
+            self.assertEqual(context.queries.get_current_odoo_capture_selections(workspace_id), selections)
             assessed = self._post(
                 f"{path}/odoo-assessment", {**form, "confirm_linked_relationships": "1"},
             )

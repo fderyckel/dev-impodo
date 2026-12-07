@@ -504,7 +504,18 @@ values. It follows many-to-one and many-to-many links and uses one-to-many
 fields to discover children whose inverse many-to-one field owns the portable
 link. The closure deduplicates cycles and enforces four steps, 50,000 total
 rows, 250,000 links, and the per-model row limit. It rejects missing or
-inaccessible linked records and references outside a selected root set.
+inaccessible linked records and references outside a selected root set, except
+for an explicitly approved unavailable optional discovery-only link.
+`OdooSourceCaptureService.offer_discovery_omission` issues a short-lived opaque
+review token for those exact links. The authenticated
+`POST /workspaces/{workspace_id}/sources/odoo-omit-unavailable` consumes the
+token and publishes revised version-7 selections with protected omission
+references. The encrypted artifact binds the specific links to the selection
+revision. The route counts again without changing the other plan choices.
+Discovery retries the readable membership and rejects any additional
+unapproved reference to an unavailable record. The raw discovery facts remain
+part of the final consistency recheck; if a previously unavailable record is
+readable, Impodo includes it. Both Odoo majors use the same rule.
 Membership is kept in memory inside the protected capture path. Linked value
 reads use chunks of at most 100 IDs, and an empty linked set creates an empty
 dataset without an unbounded model read. Capture compares IDs, write dates,

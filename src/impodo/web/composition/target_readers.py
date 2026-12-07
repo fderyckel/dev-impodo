@@ -369,7 +369,7 @@ def _model_catalog_requests() -> tuple[RecordRequest, ...]:
     )
 
 
-async def _refresh_model_catalog(
+async def refresh_model_catalog(
     context: WebContext,
     workspace_state: WorkspaceState,
     *,

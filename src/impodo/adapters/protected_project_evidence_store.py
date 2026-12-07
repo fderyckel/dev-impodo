@@ -29,6 +29,7 @@ _ARTIFACT_KINDS = frozenset(
         "correction-plans",
         "correction-confirmations",
         "odoo-source-filters",
+        "odoo-discovery-omissions",
         "odoo-source-company-scopes",
         "destination-create-fields",
         "destination-identity-aliases",

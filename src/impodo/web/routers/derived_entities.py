@@ -30,7 +30,7 @@ from impodo.domain.workspace.workbench import WorkspaceStateError
 from impodo.web.composition.hierarchy_parents import resolve_hierarchy_parent
 from impodo.web.composition.target_readers import (
     _existing_catalog_model,
-    _refresh_model_catalog,
+    refresh_model_catalog,
 )
 
 from ..composition.page_reads import run_local_operation, run_page_read
@@ -119,7 +119,7 @@ def build_derived_entities_router(context: WebContext) -> APIRouter:
         actor = request_identity(request, context.identity_resolver).actor
         workspace_state = context.queries.get(workspace_id)
         try:
-            catalog = await _refresh_model_catalog(
+            catalog = await refresh_model_catalog(
                 context,
                 workspace_state,
                 actor=actor,

@@ -37,8 +37,8 @@ from impodo.domain.workspace.workbench import (
 )
 from impodo.web.composition.database_bindings import review_database_binding
 from impodo.web.composition.target_readers import (
-    _refresh_model_catalog,
     _selected_local_profile,
+    refresh_model_catalog,
 )
 
 from ...application.odoo_connection_service import OdooConnectionPurpose
@@ -1175,7 +1175,7 @@ def build_target_router(context: WebContext) -> APIRouter:
         workspace_state = continued
         if source_return_token:
             try:
-                catalog = await _refresh_model_catalog(
+                catalog = await refresh_model_catalog(
                     context,
                     workspace_state,
                     actor=actor,

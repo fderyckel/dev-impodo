@@ -1054,20 +1054,13 @@ class ProjectSetupBrowserTestCase(unittest.TestCase):
         )
 
     def _registered_remote_schema_workspace(self, *, odoo_major: int = 19):
-        return self._registered_odoo_schema_workspace(
-            odoo_major=odoo_major, connection_mode=OdooConnectionMode.REMOTE,
-        )
+        return self._registered_odoo_schema_workspace(odoo_major=odoo_major, connection_mode=OdooConnectionMode.REMOTE)
 
-    def _registered_odoo_schema_workspace(
-        self, *, odoo_major: int, connection_mode: OdooConnectionMode,
-    ):
+    def _registered_odoo_schema_workspace(self, *, odoo_major: int, connection_mode: OdooConnectionMode):
         context = self.app.state.context
+        remote = connection_mode is OdooConnectionMode.REMOTE
         created = self.workspaces.create(
-            name=(
-                "Remote summary recovery"
-                if connection_mode is OdooConnectionMode.REMOTE
-                else "Local schema recovery"
-            ),
+            name="Remote summary recovery" if remote else "Local schema recovery",
             source_system="Odoo",
             source_mode="ODOO",
         )
@@ -1076,11 +1069,7 @@ class ProjectSetupBrowserTestCase(unittest.TestCase):
             context,
             created,
             connection_mode=connection_mode,
-            base_url=(
-                "https://remote.example.test"
-                if connection_mode is OdooConnectionMode.REMOTE
-                else "http://127.0.0.1:18069"
-            ),
+            base_url="https://remote.example.test" if remote else "http://127.0.0.1:18069",
             database="production",
             intended_models=("res.partner",),
         )

@@ -477,6 +477,7 @@ class WorkspaceStateRepository(DuckDbRepository):
         capture_selections: Sequence[OdooCaptureSelection] | None = None,
         verify_relationship_scope: bool = False,
         expected_relationship_scope_content_hash: str | None = None,
+        expected_capture_refresh: tuple[str, tuple[str, ...]] | None = None,
         expected_model_catalog_content_hash: str | None = None,
     ) -> None:
         """Atomically replace Odoo scope and optional prepared capture evidence."""
@@ -552,6 +553,28 @@ class WorkspaceStateRepository(DuckDbRepository):
                     ):
                         raise WorkspaceStateConflictError(
                             "Odoo model discovery changed while capture was prepared"
+                        )
+                if expected_capture_refresh is not None:
+                    schema_row = connection.execute(
+                        "SELECT catalog_json FROM odoo_schema_catalog WHERE singleton_id = 1"
+                    ).fetchone()
+                    schema_hash = (
+                        OdooSchemaCatalog.from_json(str(schema_row[0])).content_hash
+                        if schema_row is not None else None
+                    )
+                    plan_hashes = tuple(str(row[0]) for row in connection.execute(
+                        """
+                        SELECT revision.content_hash
+                          FROM odoo_capture_selection_current AS current_plan
+                          JOIN odoo_capture_selection_revision AS revision
+                            ON revision.selection_id = current_plan.selection_id
+                           AND revision.version = current_plan.version
+                         ORDER BY current_plan.model
+                        """
+                    ).fetchall())
+                    if (schema_hash, plan_hashes) != expected_capture_refresh:
+                        raise WorkspaceStateConflictError(
+                            "Odoo capture choices changed while Impodo refreshed them"
                         )
                 if capture_selections is not None:
                     if schema_catalog is None:

@@ -1,7 +1,8 @@
 """Contracts for bounded Odoo-source selection before live record capture.
 
-These contracts contain no credentials and no numeric Odoo record, user,
-company, or group identifiers. ``OdooCaptureSelection`` is protected project
+The persisted selection contains no credentials or numeric Odoo identifiers.
+Exact discovery links are held only in protected evidence, separate from the
+selection. ``OdooCaptureSelection`` is protected project
 evidence rather than a portable export contract; later capture slices bind its
 hash to row data and a separately authorized protected origin sidecar.
 """
@@ -10,7 +11,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import InitVar, dataclass
+from dataclasses import InitVar, dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
@@ -27,6 +28,8 @@ from .source_binding import OdooSourceBinding, SourceOriginKind
 ODOO_CAPTURE_CONTRACT_VERSION = 4
 PROTECTED_FILTER_CONTRACT_VERSION = 5
 RELATED_CAPTURE_CONTRACT_VERSION = 6
+DISCOVERY_OMISSION_CONTRACT_VERSION = 7
+MAX_APPROVED_DISCOVERY_OMISSIONS = 100
 MAX_ODOO_CAPTURE_ROWS = CURRENT_ODOO_SOURCE_POLICY.max_rows
 # Main record types remain deliberately small for a reviewable migration.
 # Relationship preservation may add internal linked-only support plans without
@@ -135,6 +138,45 @@ class OdooCaptureFilterClause:
         )
 
 
+@dataclass(frozen=True, slots=True, order=True)
+class OdooDiscoveryLink:
+    """Exact protected source edge for an approved read-only discovery omission."""
+
+    source_model: str
+    source_id: int = field(repr=False)
+    field_name: str
+    relation_model: str
+    member_id: int = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            not _TECHNICAL_NAME.fullmatch(self.source_model)
+            or not _TECHNICAL_NAME.fullmatch(self.relation_model)
+            or not _FIELD_NAME.fullmatch(self.field_name)
+            or any(type(value) is not int or not 1 <= value <= 2**63 - 1
+                   for value in (self.source_id, self.member_id))
+        ):
+            raise OdooCaptureContractError("Protected Odoo discovery link is invalid")
+
+    def to_dict(self) -> dict[str, str | int]:
+        return {
+            "source_model": self.source_model, "source_id": self.source_id,
+            "field_name": self.field_name, "relation_model": self.relation_model,
+            "member_id": self.member_id,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: object) -> OdooDiscoveryLink:
+        _require_exact_keys(payload, {"source_model", "source_id", "field_name", "relation_model", "member_id"})
+        if not isinstance(payload, dict):
+            raise OdooCaptureContractError("Protected Odoo discovery link is invalid")
+        return cls(
+            source_model=str(payload["source_model"]), source_id=payload["source_id"],
+            field_name=str(payload["field_name"]), relation_model=str(payload["relation_model"]),
+            member_id=payload["member_id"],
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class OdooCaptureSelection:
     """One immutable, bounded Odoo-source capture plan.
@@ -167,6 +209,8 @@ class OdooCaptureSelection:
     contract_version: int = ODOO_CAPTURE_CONTRACT_VERSION
     protected_filter_artifact_hash: str | None = None
     capture_role: OdooCaptureRole = OdooCaptureRole.ROOT
+    protected_discovery_omission_hash: str | None = None
+    discovery_omission_count: int = 0
     _calculate_content_hash: InitVar[bool] = False
 
     def __post_init__(self, _calculate_content_hash: bool) -> None:
@@ -174,27 +218,37 @@ class OdooCaptureSelection:
             ODOO_CAPTURE_CONTRACT_VERSION,
             PROTECTED_FILTER_CONTRACT_VERSION,
             RELATED_CAPTURE_CONTRACT_VERSION,
+            DISCOVERY_OMISSION_CONTRACT_VERSION,
         }:
             raise OdooCaptureContractError(
                 "Unsupported Odoo capture selection contract version"
             )
         object.__setattr__(self, "capture_role", OdooCaptureRole(self.capture_role))
-        if self.contract_version == RELATED_CAPTURE_CONTRACT_VERSION:
+        omission_contract = self.contract_version == DISCOVERY_OMISSION_CONTRACT_VERSION
+        if self.capture_role is OdooCaptureRole.LINKED_ONLY:
             if (
-                self.capture_role is not OdooCaptureRole.LINKED_ONLY
+                self.contract_version not in {RELATED_CAPTURE_CONTRACT_VERSION, DISCOVERY_OMISSION_CONTRACT_VERSION}
                 or self.filter_clauses
                 or self.protected_filter_artifact_hash is not None
                 or self.filter_policy is OdooCaptureFilterPolicy.ACTIVE_RECORDS
             ):
                 raise OdooCaptureContractError("Linked-only Odoo capture selection is invalid")
-        elif self.capture_role is not OdooCaptureRole.ROOT:
-            raise OdooCaptureContractError("Earlier Odoo selections must capture roots")
-        if self.contract_version == PROTECTED_FILTER_CONTRACT_VERSION:
-            if self.filter_clauses or self.protected_filter_artifact_hash is None:
+        elif self.contract_version == RELATED_CAPTURE_CONTRACT_VERSION:
+            raise OdooCaptureContractError("Linked-only Odoo capture selection is invalid")
+        if self.protected_filter_artifact_hash is not None:
+            if self.filter_clauses or self.contract_version not in {PROTECTED_FILTER_CONTRACT_VERSION, DISCOVERY_OMISSION_CONTRACT_VERSION}:
                 raise OdooCaptureContractError("Protected Odoo filter reference is invalid")
             _require_hash(self.protected_filter_artifact_hash, "protected filter artifact hash")
-        elif self.protected_filter_artifact_hash is not None:
-            raise OdooCaptureContractError("Earlier Odoo selections cannot reference protected filters")
+        elif self.contract_version == PROTECTED_FILTER_CONTRACT_VERSION:
+            raise OdooCaptureContractError("Protected Odoo filter reference is invalid")
+        if omission_contract:
+            if (self.protected_discovery_omission_hash is None
+                or type(self.discovery_omission_count) is not int
+                or not 1 <= self.discovery_omission_count <= MAX_APPROVED_DISCOVERY_OMISSIONS):
+                raise OdooCaptureContractError("Protected Odoo discovery omission reference is invalid")
+            _require_hash(self.protected_discovery_omission_hash, "protected discovery omission hash")
+        elif self.protected_discovery_omission_hash is not None or self.discovery_omission_count:
+            raise OdooCaptureContractError("Odoo discovery omissions require protected evidence")
         for value, label in (
             (self.selection_id, "selection ID"),
             (self.data_version_id, "DataVersion ID"),
@@ -398,8 +452,12 @@ class OdooCaptureSelection:
         }
         if self.contract_version == PROTECTED_FILTER_CONTRACT_VERSION:
             value["protected_filter_artifact_hash"] = self.protected_filter_artifact_hash
-        if self.contract_version == RELATED_CAPTURE_CONTRACT_VERSION:
+        if self.contract_version in {RELATED_CAPTURE_CONTRACT_VERSION, DISCOVERY_OMISSION_CONTRACT_VERSION}:
             value["capture_role"] = self.capture_role.value
+        if self.contract_version == DISCOVERY_OMISSION_CONTRACT_VERSION:
+            value["protected_filter_artifact_hash"] = self.protected_filter_artifact_hash
+            value["protected_discovery_omission_hash"] = self.protected_discovery_omission_hash
+            value["discovery_omission_count"] = self.discovery_omission_count
         return value
 
     def to_json(self) -> str:
@@ -442,8 +500,10 @@ class OdooCaptureSelection:
             }
             if contract_version == PROTECTED_FILTER_CONTRACT_VERSION:
                 required_keys.add("protected_filter_artifact_hash")
-            if contract_version == RELATED_CAPTURE_CONTRACT_VERSION:
+            if contract_version in {RELATED_CAPTURE_CONTRACT_VERSION, DISCOVERY_OMISSION_CONTRACT_VERSION}:
                 required_keys.add("capture_role")
+            if contract_version == DISCOVERY_OMISSION_CONTRACT_VERSION:
+                required_keys.update({"protected_filter_artifact_hash", "protected_discovery_omission_hash", "discovery_omission_count"})
             _require_exact_keys(
                 payload,
                 required_keys,
@@ -475,6 +535,8 @@ class OdooCaptureSelection:
                 contract_version=contract_version,
                 protected_filter_artifact_hash=payload.get("protected_filter_artifact_hash"),
                 capture_role=OdooCaptureRole(payload.get("capture_role", "ROOT")),
+                protected_discovery_omission_hash=payload.get("protected_discovery_omission_hash"),
+                discovery_omission_count=payload.get("discovery_omission_count", 0),
             )
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
             if isinstance(error, OdooCaptureContractError):

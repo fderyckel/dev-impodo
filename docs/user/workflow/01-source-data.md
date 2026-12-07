@@ -320,8 +320,14 @@ link. On a later rebuild, Impodo recalculates automatic results and carries only
 your deliberate named-exception and **Advanced** choices. It finds reached
 supporting records
 from the selected relationship fields. It stops if a referenced record is
-missing, inaccessible, or outside the selected root group. Capture alone does
-not authorize recreating records in another Odoo instance.
+missing, inaccessible, or outside the selected root group. If a record is
+unavailable only through an optional link used to find supporting records,
+Impodo can offer **Omit unavailable optional link and count again**. For
+example, you can omit one unavailable user linked from a contact while keeping
+the readable users and other links. Impodo saves that specific choice and
+includes the record if it becomes readable again. Required links and other
+unreviewed missing records still stop capture. Capture alone does not authorize
+recreating records in another Odoo instance.
 
 The root filter currently matches one direct field by exact value. Editing
 other plan choices keeps a saved filter. Enter a new field and value to replace

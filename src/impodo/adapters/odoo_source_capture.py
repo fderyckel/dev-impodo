@@ -47,6 +47,7 @@ from ..domain.odoo_source_capture import (
     OdooSourceCaptureConfigurationError,
     OdooSourceCaptureConsistencyError,
     OdooSourceCaptureLimitError,
+    OdooSourceCaptureLinkedRecordsUnavailable,
     OdooSourceCaptureRequest,
     OdooSourceCaptureResponseLimitError,
     OdooSourceCaptureRowLimitExceeded,
@@ -320,8 +321,17 @@ class Json2OdooSourceCapture:
                 )
             rows = _require_rows(raw, maximum=limit)
             if not rows:
+                if request.member_ids:
+                    returned = {identifier for batch in batches for identifier in batch.odoo_ids}
+                    raise OdooSourceCaptureLinkedRecordsUnavailable(
+                        model=request.model,
+                        missing_members=tuple(
+                            member for member in request.member_ids if member not in returned
+                        ),
+                    )
                 raise OdooSourceCaptureConsistencyError(
-                    "Odoo relationship membership changed during scan"
+                    f"Odoo {request.model} records changed while counting linked data. "
+                    "Count the source records again."
                 )
             expected = {"id", "write_date", *relation_fields}
             ids: list[int] = []
@@ -337,6 +347,10 @@ class Json2OdooSourceCapture:
                 if not previous < identifier <= high_water_id:
                     raise OdooSourceCaptureConsistencyError(
                         "Odoo relationship scan identifiers are reordered"
+                    )
+                if request.member_ids and identifier not in request.member_ids:
+                    raise OdooSourceCaptureConsistencyError(
+                        f"Odoo returned a record outside the selected linked {request.model} records"
                     )
                 previous = identifier
                 ids.append(identifier)

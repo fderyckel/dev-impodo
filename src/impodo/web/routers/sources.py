@@ -50,7 +50,11 @@ from impodo.application.data_version.inspection import (
 )
 from impodo.application.odoo_dependency_capture import MAX_DEPENDENCY_DEPTH
 from impodo.application.odoo_read_failures import OdooReadCredentialMissingError
+from impodo.application.odoo_source_capture_service import PreparedOdooCaptureAssessment
 from impodo.application.shared.secrets import SecretStoreError
+from impodo.application.source_workspace_service import (
+    odoo_capture_schema_policy_is_current,
+)
 from impodo.application.workspace.odoo_capture_jobs import (
     OdooCaptureJob,
     OdooCaptureJobStatus,
@@ -68,12 +72,17 @@ from impodo.domain.odoo.contracts import (
 )
 from impodo.domain.project.foundation import MigrationFoundationError
 from impodo.domain.shared.access import Actor, Capability
+from impodo.domain.shared.models import same_odoo_selection_options
 from impodo.domain.workspace.contracts import (
     OdooModelCatalog,
     OdooSchemaCatalog,
     SchemaModel,
 )
-from impodo.domain.workspace.errors import WorkspaceError
+from impodo.domain.workspace.errors import (
+    OdooCapturePolicyRefreshRequired,
+    OdooModelCatalogRefreshRequired,
+    WorkspaceError,
+)
 from impodo.domain.workspace.workbench import (
     SourceMode,
     WorkspaceState,
@@ -107,6 +116,7 @@ from ...domain.odoo_source_capture import (
     OdooSourceCaptureAccessRefreshRequired,
     OdooSourceCaptureConfigurationError,
     OdooSourceCaptureError,
+    OdooSourceCaptureLinkedRecordsUnavailable,
     is_odoo_capture_filter_field,
     is_odoo_capture_relationship_field,
     is_odoo_capture_value_field,
@@ -124,12 +134,16 @@ from ..composition.page_reads import run_local_operation, run_page_read
 from ..composition.target_readers import (
     _missing_schema_reader_message,
     _selected_local_profile,
+    refresh_model_catalog,
 )
 from ..context import SchemaReadSession, WebContext
 from ..forms import _revision, _secure_form, _text, _texts
 from ..presenters.common import _flash, _render
 from ..presenters.navigation import build_odoo_capture_workspace_navigation
-from ..presenters.odoo_source_scope import build_related_data_scope_view
+from ..presenters.odoo_source_scope import (
+    build_related_data_scope_view,
+    unavailable_linked_records_message,
+)
 from ..presenters.schema import (
     _dataset_choices,
     _dataset_choices_from,
@@ -460,6 +474,93 @@ def _publish_guided_capture_plans(
     return saved, capture_selections
 
 
+async def _refresh_stale_capture_policy(
+    context: WebContext,
+    workspace_id: str,
+    *,
+    actor: Actor,
+) -> None:
+    """Recheck a saved capture scope and reprepare its choices without row reads."""
+    def read_saved():
+        return (
+            context.queries.get(workspace_id),
+            context.queries.get_odoo_schema_catalog(workspace_id),
+            context.queries.get_current_odoo_relationship_scope(workspace_id),
+            context.queries.get_current_odoo_capture_selections(workspace_id),
+        )
+
+    workspace, previous_schema, scope, previous_plans = await run_local_operation(read_saved)
+    if previous_schema is None or odoo_capture_schema_policy_is_current(previous_schema):
+        return
+    if scope is None or previous_schema.pending_refresh is not None:
+        raise WorkspaceError("Review the linked data for your selected record types first.")
+    catalog = await refresh_model_catalog(context, workspace, actor=actor)
+    schema = await _prepare_related_schema_candidate(context, workspace, catalog, actor=actor)
+    if (
+        schema.connection_target_hash != previous_schema.connection_target_hash
+        or schema.read_principal_hash != previous_schema.read_principal_hash
+        or schema.read_permission_hash != previous_schema.read_permission_hash
+        or schema.read_context_hash != previous_schema.read_context_hash
+    ):
+        raise WorkspaceError("Odoo access has changed. Review the linked data again before continuing.")
+    suggestions = relationship_expansion_suggestions(
+        propose_related_odoo_data(schema.models, include_selected=True), scope,
+    )
+    review = review_relationship_scope(
+        suggestions, scope, available_models={model.name for model in catalog.models},
+    )
+    if not review.complete:
+        raise WorkspaceError("Odoo relationships have changed. Review the linked data again before continuing.")
+
+    def publish():
+        if read_saved() != (workspace, previous_schema, scope, previous_plans):
+            raise WorkspaceStateError("The workspace changed in another request; reload before continuing")
+        old_fields = {model.name: {field.name: field for field in model.fields}
+                      for model in previous_schema.models}
+        new_fields = {model.name: {field.name: field for field in model.fields}
+                      for model in schema.models}
+        for plan in previous_plans:
+            for name in plan.field_names:
+                previous = old_fields.get(plan.model, {}).get(name)
+                observed = new_fields.get(plan.model, {}).get(name)
+                if (
+                    previous is None or observed is None
+                    or not same_odoo_selection_options(previous.selection, observed.selection)
+                    or previous != replace(observed, selection=previous.selection)
+                ):
+                    raise WorkspaceError(
+                        f"Odoo field details changed for {plan.model}.{name}. "
+                        "Review its linked data and fields again."
+                    )
+        retained = context.sources.rebuild_odoo_capture_selections(
+            workspace_id, schema=schema, relationship_scope=scope,
+            previous_selections=previous_plans, actor=actor,
+        )
+        proposal = propose_guided_odoo_capture_plans(schema, scope, current_selections=retained)
+        selections = retained
+        if proposal.drafts:
+            selections = context.sources.build_guided_odoo_capture_selections(
+                workspace_id, drafts=proposal.drafts, schema=schema,
+                relationship_scope=scope, current_selections=retained,
+                actor=actor, allow_partial=True,
+            )
+        context.workspace_states.update_schema_scope(
+            workspace_id, actor=actor, expected_revision=workspace.revision,
+            permitted_models=tuple(sorted(scope.required_capture_models)),
+            relationship_decisions=scope.decisions,
+            relationship_root_models=scope.root_models,
+            relationship_explicit_actions=scope.explicit_actions_by_model,
+            schema_catalog=schema, capture_selections=selections or None,
+            expected_model_catalog_content_hash=catalog.content_hash,
+            expected_capture_refresh=(
+                previous_schema.content_hash,
+                tuple(plan.content_hash for plan in previous_plans),
+            ),
+        )
+
+    await run_local_operation(publish)
+
+
 def build_sources_router(context: WebContext) -> APIRouter:
     """Build file-source and Odoo-source routes from one application context.
 
@@ -714,13 +815,13 @@ def build_sources_router(context: WebContext) -> APIRouter:
             return selection, None, missing_models, 0
 
         try:
-            (
-                selection,
-                next_issue,
-                missing_models,
-                generated_count,
-            ) = await run_local_operation(save_selection)
-        except (WorkspaceError, WorkspaceStateError) as error:
+            try:
+                result = await run_local_operation(save_selection)
+            except OdooCapturePolicyRefreshRequired:
+                await _refresh_stale_capture_policy(context, workspace_id, actor=actor)
+                result = await run_local_operation(save_selection)
+            selection, next_issue, missing_models, generated_count = result
+        except (ConnectorError, SecretStoreError, WorkspaceError, WorkspaceStateError) as error:
             error_message = str(error)
 
             def render_error():
@@ -775,6 +876,23 @@ def build_sources_router(context: WebContext) -> APIRouter:
             status_code=303,
         )
 
+    @router.post("/workspaces/{workspace_id}/sources/odoo-continue")
+    async def continue_odoo_capture(request: Request, workspace_id: str):
+        """Refresh expired capture evidence as part of continuing Source data."""
+        form = await request.form()
+        _secure_form(request, form, {"csrf_token"})
+        actor = request_identity(request, context.identity_resolver).actor
+        try:
+            await _refresh_stale_capture_policy(context, workspace_id, actor=actor)
+        except (ConnectorError, SecretStoreError, WorkspaceError, WorkspaceStateError) as error:
+            error_message = str(error)
+            return await run_page_read(lambda: _render_odoo_capture_selection(
+                request, context, context.queries.get(workspace_id),
+                error=error_message, status_code=422,
+            ))
+        request.session.pop(_ODOO_CAPTURE_ASSESSMENT_SESSION_KEY, None)
+        return RedirectResponse(f"/workspaces/{workspace_id}/sources", status_code=303)
+
     @router.post("/workspaces/{workspace_id}/sources/odoo-related-data")
     async def save_odoo_related_data(request: Request, workspace_id: str):
         """Reject duplicate saves before staging one linked-data plan."""
@@ -791,15 +909,24 @@ def build_sources_router(context: WebContext) -> APIRouter:
                 status_code=409,
             )
         try:
-            return await _save_odoo_related_data(
-                request,
-                workspace_id,
-                form,
-            )
+            try:
+                return await _save_odoo_related_data(request, workspace_id, form, retry_discovery=True)
+            except OdooModelCatalogRefreshRequired:
+                workspace = await run_local_operation(context.queries.get, workspace_id)
+                actor = request_identity(request, context.identity_resolver).actor
+                try:
+                    await refresh_model_catalog(context, workspace, actor=actor)
+                except (ConnectorError, SecretStoreError, WorkspaceError, WorkspaceStateError) as error:
+                    message = str(error)
+                    return await run_page_read(lambda: _render_odoo_capture_selection(
+                        request, context, context.queries.get(workspace_id),
+                        error=message, status_code=422,
+                    ))
+                return await _save_odoo_related_data(request, workspace_id, form)
         finally:
             related_data_checks.finish(workspace_id)
 
-    async def _save_odoo_related_data(request, workspace_id, form):
+    async def _save_odoo_related_data(request, workspace_id, form, *, retry_discovery=False):
         """Stage the complete linked-data plan, then publish it once."""
 
         actor = request_identity(request, context.identity_resolver).actor
@@ -1233,6 +1360,8 @@ def build_sources_router(context: WebContext) -> APIRouter:
             SecretStoreError,
             WorkspaceError,
         ) as error:
+            if retry_discovery and isinstance(error, OdooModelCatalogRefreshRequired):
+                raise
             error_message = str(error)
 
             def render_error():
@@ -1303,6 +1432,74 @@ def build_sources_router(context: WebContext) -> APIRouter:
             status_code=303,
         )
 
+    async def _perform_odoo_assessment(request, workspace_state, credential, prepared):
+        """Count with one immutable local plan and render its checked result."""
+        workspace_id = prepared.workspace_id
+        gateway = context.source_capture_factory(
+            workspace_state,
+            credential.secret,
+        )
+        with _diagnostic_assessment_stage(request, "remote_assessment"):
+            assessment = await run_in_threadpool(
+                context.odoo_source_capture.assess_prepared,
+                prepared,
+                gateway,
+            )
+
+        def finalize_assessment():
+            context.odoo_source_capture.require_current_assessment(prepared)
+            return _render_odoo_capture_selection(
+                request,
+                context,
+                workspace_state,
+                assessment=assessment,
+            )
+
+        with _diagnostic_assessment_stage(request, "local_finalize"):
+            response = await run_page_read(finalize_assessment)
+        request.session[_ODOO_CAPTURE_ASSESSMENT_SESSION_KEY] = {
+            "workspace_id": workspace_id,
+            "selection_hash": assessment.selection_hash,
+            "matching_rows": assessment.matching_rows,
+            "items": [
+                {
+                    "model": selection.model,
+                    "selection_hash": selection.content_hash,
+                    "matching_rows": item.matching_rows,
+                    "page_size": item.page_size,
+                }
+                for selection, item in assessment.items
+            ],
+        }
+        return response
+
+    async def _render_assessment_failure(request, workspace_id, error, actor, prepared):
+        """Offer an exact, ephemeral review only for an eligible absent discovery link."""
+        error_message = str(error)
+        access_refresh_required = isinstance(error, OdooSourceCaptureAccessRefreshRequired)
+        linked_records_unavailable = error if isinstance(error, OdooSourceCaptureLinkedRecordsUnavailable) else None
+        omission_review_token = None
+        if linked_records_unavailable is not None and prepared is not None:
+            try:
+                omission_review_token = await run_local_operation(
+                    context.odoo_source_capture.offer_discovery_omission,
+                    prepared, linked_records_unavailable, actor=actor,
+                )
+            except (WorkspaceError, OdooSourceCaptureError) as changed:
+                error_message = str(changed)
+                linked_records_unavailable = None
+
+        def render_error():
+            return _render_odoo_capture_selection(
+                request, context, context.queries.get(workspace_id),
+                error=error_message, access_refresh_required=access_refresh_required,
+                linked_records_unavailable=linked_records_unavailable,
+                omission_review_token=omission_review_token, status_code=422,
+            )
+
+        with _diagnostic_assessment_stage(request, "local_error_render"):
+            return await run_page_read(render_error)
+
     @router.post("/workspaces/{workspace_id}/sources/odoo-assessment")
     async def assess_odoo_capture(request: Request, workspace_id: str):
         """Count matching records before asking for capture confirmation."""
@@ -1319,6 +1516,8 @@ def build_sources_router(context: WebContext) -> APIRouter:
             },
         )
         actor = request_identity(request, context.identity_resolver).actor
+        prepared: PreparedOdooCaptureAssessment | None = None
+        request.session.pop(_ODOO_CAPTURE_ASSESSMENT_SESSION_KEY, None)
         try:
 
             def prepare_assessment():
@@ -1404,43 +1603,7 @@ def build_sources_router(context: WebContext) -> APIRouter:
                 raise WorkspaceError(
                     "Odoo source assessment preparation is incomplete"
                 )
-            gateway = context.source_capture_factory(
-                workspace_state,
-                credential.secret,
-            )
-            with _diagnostic_assessment_stage(request, "remote_assessment"):
-                assessment = await run_in_threadpool(
-                    context.odoo_source_capture.assess_prepared,
-                    prepared,
-                    gateway,
-                )
-
-            def finalize_assessment():
-                context.odoo_source_capture.require_current_assessment(prepared)
-                return _render_odoo_capture_selection(
-                    request,
-                    context,
-                    workspace_state,
-                    assessment=assessment,
-                )
-
-            with _diagnostic_assessment_stage(request, "local_finalize"):
-                response = await run_page_read(finalize_assessment)
-            request.session[_ODOO_CAPTURE_ASSESSMENT_SESSION_KEY] = {
-                "workspace_id": workspace_id,
-                "selection_hash": assessment.selection_hash,
-                "matching_rows": assessment.matching_rows,
-                "items": [
-                    {
-                        "model": selection.model,
-                        "selection_hash": selection.content_hash,
-                        "matching_rows": item.matching_rows,
-                        "page_size": item.page_size,
-                    }
-                    for selection, item in assessment.items
-                ],
-            }
-            return response
+            return await _perform_odoo_assessment(request, workspace_state, credential, prepared)
         except (
             ConnectorError,
             OdooSourceCaptureError,
@@ -1448,24 +1611,57 @@ def build_sources_router(context: WebContext) -> APIRouter:
             SecretStoreError,
             WorkspaceError,
         ) as error:
-            error_message = str(error)
-            access_refresh_required = isinstance(
-                error,
-                OdooSourceCaptureAccessRefreshRequired,
+            return await _render_assessment_failure(request, workspace_id, error, actor, prepared)
+
+    @router.post("/workspaces/{workspace_id}/sources/odoo-omit-unavailable")
+    async def approve_unavailable_discovery_link(request: Request, workspace_id: str):
+        """Save the explicitly approved exact optional omission, then count again."""
+        form = await request.form()
+        _secure_form(request, form, {"csrf_token", "omission_review_token"})
+        actor = request_identity(request, context.identity_resolver).actor
+        prepared: PreparedOdooCaptureAssessment | None = None
+        request.session.pop(_ODOO_CAPTURE_ASSESSMENT_SESSION_KEY, None)
+
+        def approve():
+            workspace = context.migration_workspaces.get(workspace_id, actor=actor)
+            data_version = context.data_versions.get(workspace.data_version_id, actor=actor)
+            if data_version.state is not DataVersionState.DRAFT:
+                raise WorkspaceError("Start a new Data version before changing its Odoo link choices")
+            workspace_state = context.queries.get(workspace_id)
+            current = context.odoo_source_capture.prepare_assessment(workspace_id, actor=actor)
+            scope = context.queries.get_current_odoo_relationship_scope(workspace_id)
+            model_catalog = context.queries.get_odoo_model_catalog(workspace_id)
+            credential = get_target_credential(context.secret_store, workspace_state, TargetCredentialRole.READ)
+            if (
+                scope is None or model_catalog is None or credential is None
+                or current.schema.pending_refresh is not None
+                or credential.binding_hash != current.schema.read_credential_binding_hash
+            ):
+                raise WorkspaceError("The checked Odoo details changed. Count the source records again.")
+            links = context.odoo_source_capture.take_discovery_omission(
+                current, _text(form, "omission_review_token"), actor=actor,
             )
+            revised = context.sources.build_discovery_omission_selections(
+                workspace_id, selections=current.selections, links=links, actor=actor,
+            )
+            saved = context.workspace_states.update_schema_scope(
+                workspace_id, actor=actor, expected_revision=workspace_state.revision,
+                permitted_models=tuple(sorted(scope.required_capture_models)),
+                relationship_decisions=scope.decisions, relationship_root_models=scope.root_models,
+                relationship_explicit_actions=scope.explicit_actions_by_model,
+                schema_catalog=current.schema, capture_selections=revised,
+                expected_model_catalog_content_hash=model_catalog.content_hash,
+                expected_capture_refresh=(current.schema.content_hash, tuple(plan.content_hash for plan in current.selections)),
+            )
+            return saved, credential, context.odoo_source_capture.prepare_assessment(workspace_id, actor=actor)
 
-            def render_error():
-                return _render_odoo_capture_selection(
-                    request,
-                    context,
-                    context.queries.get(workspace_id),
-                    error=error_message,
-                    access_refresh_required=access_refresh_required,
-                    status_code=422,
-                )
-
-            with _diagnostic_assessment_stage(request, "local_error_render"):
-                return await run_page_read(render_error)
+        try:
+            with _diagnostic_assessment_stage(request, "local_omission_approval"):
+                workspace_state, credential, prepared = await run_local_operation(approve)
+            _flash(request, "Saved the reviewed optional link exception. All readable linked records remain included.")
+            return await _perform_odoo_assessment(request, workspace_state, credential, prepared)
+        except (ConnectorError, OdooSourceCaptureError, WorkspaceStateError, SecretStoreError, WorkspaceError) as error:
+            return await _render_assessment_failure(request, workspace_id, error, actor, prepared)
 
     @router.post("/workspaces/{workspace_id}/sources/odoo-read-credential")
     async def save_odoo_capture_credential(request: Request, workspace_id: str):
@@ -2115,6 +2311,8 @@ def _render_odoo_capture_selection(
     status_code: int = 200,
     assessment=None,
     access_refresh_required: bool = False,
+    linked_records_unavailable: OdooSourceCaptureLinkedRecordsUnavailable | None = None,
+    omission_review_token: str | None = None,
 ):
     """Render current Odoo capture choices, credential state, and history.
 
@@ -2127,6 +2325,9 @@ def _render_odoo_capture_selection(
 
     actor = request_identity(request, context.identity_resolver).actor
     schema = context.queries.get_odoo_schema_catalog(workspace_state.workspace_id)
+    capture_policy_refresh_required = bool(
+        schema is not None and not odoo_capture_schema_policy_is_current(schema)
+    )
     current_selections = context.queries.get_current_odoo_capture_selections(
         workspace_state.workspace_id
     )
@@ -2136,6 +2337,10 @@ def _render_odoo_capture_selection(
     current_by_model = {item.model: item for item in current_selections}
     models = tuple(schema.models) if schema is not None else ()
     model_labels_by_name = {item.name: item.label for item in models}
+    support_error = None
+    if linked_records_unavailable is not None:
+        support_error = str(linked_records_unavailable)
+        error = unavailable_linked_records_message(models, linked_records_unavailable)
     selected_models = {item.name for item in models}
     model_catalog = context.queries.get_odoo_model_catalog(workspace_state.workspace_id)
     model_catalog_labels = {
@@ -2403,6 +2608,7 @@ def _render_odoo_capture_selection(
     capture_ready_to_assess = bool(
         plans_complete
         and related_data_scope.complete
+        and not capture_policy_refresh_required
         and not capture_plan_errors
         and not access_refresh_required
         and schema is not None
@@ -2526,6 +2732,7 @@ def _render_odoo_capture_selection(
         read_credential_present=read_credential_present,
         read_credential_matches_schema=read_credential_matches_schema,
         capture_ready_to_assess=capture_ready_to_assess,
+        capture_policy_refresh_required=capture_policy_refresh_required,
         show_capture_plan_editor=show_capture_plan_editor,
         capture_editor_model_names=capture_editor_model_names,
         capture_editor_root_models=capture_editor_root_models,
@@ -2537,7 +2744,10 @@ def _render_odoo_capture_selection(
         capture_page_sizes=ODOO_CAPTURE_PAGE_SIZES,
         assessment=assessment,
         access_refresh_required=access_refresh_required,
+        linked_records_unavailable=linked_records_unavailable is not None,
+        omission_review_token=omission_review_token,
         error=error,
+        support_error=support_error,
         status_code=status_code,
     )
 

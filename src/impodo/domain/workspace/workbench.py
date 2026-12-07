@@ -612,6 +612,7 @@ class WorkspaceStateRepository(Protocol):
         capture_selections: Sequence[OdooCaptureSelection] | None = None,
         verify_relationship_scope: bool = False,
         expected_relationship_scope_content_hash: str | None = None,
+        expected_capture_refresh: tuple[str, tuple[str, ...]] | None = None,
         expected_model_catalog_content_hash: str | None = None,
     ) -> None:
         """Atomically replace Odoo scope and optional prepared capture evidence."""
@@ -1342,6 +1343,7 @@ class WorkspaceStateService:
         schema_catalog: OdooSchemaCatalog | None = None,
         capture_selections: Sequence[OdooCaptureSelection] | None = None,
         expected_model_catalog_content_hash: str | None = None,
+        expected_capture_refresh: tuple[str, tuple[str, ...]] | None = None,
     ) -> WorkspaceState:
         """Set the exact Odoo models that schema discovery may read and map.
 
@@ -1538,7 +1540,10 @@ class WorkspaceStateService:
                     "Prepared Odoo capture plans require at least one selection"
                 )
             selection_models = tuple(item.model for item in prepared_selections)
-            if selection_models != tuple(sorted(models)):
+            if not set(selection_models).issubset(models) or (
+                expected_capture_refresh is None
+                and selection_models != tuple(sorted(models))
+            ):
                 raise WorkspaceStateError(
                     "Prepared Odoo capture plans do not cover the new model scope"
                 )
@@ -1579,7 +1584,8 @@ class WorkspaceStateService:
             relationship_scope=relationship_scope,
             schema_catalog=schema_catalog,
             capture_selections=prepared_selections,
-            verify_relationship_scope=publishing_capture,
+            verify_relationship_scope=publishing_capture or expected_capture_refresh is not None,
+            expected_capture_refresh=expected_capture_refresh,
             expected_relationship_scope_content_hash=(
                 current_scope.content_hash if current_scope is not None else None
             ),

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
+from secrets import token_urlsafe
+from threading import RLock
+from time import monotonic
 from typing import Protocol
 
 from impodo.application.workspace.access import WorkspaceAccessService
@@ -22,6 +26,7 @@ from impodo.domain.shared.models import (
     FieldMetadata,
     OdooReadIdentity,
     ProtectedOdooReadContext,
+    same_odoo_selection_options,
 )
 from impodo.domain.workspace.contracts import (
     OdooSchemaCatalog,
@@ -36,9 +41,11 @@ from impodo.domain.workspace.workbench import (
 )
 
 from ..domain.odoo_capture import (
+    MAX_APPROVED_DISCOVERY_OMISSIONS,
     OdooCaptureContractError,
     OdooCaptureRole,
     OdooCaptureSelection,
+    OdooDiscoveryLink,
     odoo_capture_selection_set_hash,
     require_consistent_odoo_capture_selection_set,
 )
@@ -52,6 +59,7 @@ from ..domain.odoo_source_capture import (
     OdooSourceCaptureAccessRefreshRequired,
     OdooSourceCaptureConfigurationError,
     OdooSourceCaptureConsistencyError,
+    OdooSourceCaptureLinkedRecordsUnavailable,
     OdooSourceCaptureRequest,
     OdooSourceCaptureRowLimitExceeded,
     plan_odoo_source_capture,
@@ -220,6 +228,37 @@ class PreparedOdooCaptureAssessment:
         return tuple(selection for _, _, selection in self.contexts)
 
 
+@dataclass(frozen=True, slots=True)
+class _DiscoveryOmissionCandidate:
+    workspace_id: str
+    selection_hash: str
+    actor: Actor
+    expires_at: float
+    links: tuple[OdooDiscoveryLink, ...] = dataclass_field(repr=False)
+
+
+def _eligible_discovery_omissions(
+    prepared: PreparedOdooCaptureAssessment, links: tuple[OdooDiscoveryLink, ...],
+) -> bool:
+    """Only optional inverse discovery edges can be omitted without changing value evidence."""
+    requests = {request.model: request for request, _, _ in prepared.contexts}
+    fields = {model.name: {field.name: field for field in model.fields} for model in prepared.schema.models}
+    if not 1 <= len(links) <= MAX_APPROVED_DISCOVERY_OMISSIONS:
+        return False
+    for link in links:
+        source = requests.get(link.source_model)
+        target = requests.get(link.relation_model)
+        schema_field = fields.get(link.source_model, {}).get(link.field_name)
+        if (
+            source is None or target is None or target.capture_role is not OdooCaptureRole.LINKED_ONLY
+            or schema_field is None or schema_field.required or schema_field.type != "one2many"
+            or not any(item.name == link.field_name and item.relation_model == link.relation_model
+                       for item in source.discovery_relationship_projection)
+        ):
+            return False
+    return True
+
+
 class OdooSourceCaptureService:
     """Keep selection/schema/identity stable around one validated page stream."""
 
@@ -238,6 +277,51 @@ class OdooSourceCaptureService:
         self._authorization = authorization
         self._capture_filters = capture_filters
         self._relationship_scopes = relationship_scopes
+        self._omission_candidates: dict[str, _DiscoveryOmissionCandidate] = {}
+        self._omission_lock = RLock()
+
+    def offer_discovery_omission(
+        self, prepared: PreparedOdooCaptureAssessment, failure: OdooSourceCaptureLinkedRecordsUnavailable,
+        *, actor: Actor,
+    ) -> str | None:
+        """Return a short-lived opaque approval token for a currently observed optional link."""
+        self._authorization.require(actor, Capability.SOURCE_CAPTURE, workspace_id=prepared.workspace_id)
+        links = failure.links
+        if (
+            self._capture_filters is None
+            or not _eligible_discovery_omissions(prepared, links)
+            or {link.member_id for link in links} != set(failure.missing_members)
+        ):
+            return None
+        self.require_current_assessment(prepared)
+        token = token_urlsafe(32)
+        with self._omission_lock:
+            now = monotonic()
+            self._omission_candidates = {key: value for key, value in self._omission_candidates.items() if value.expires_at > now}
+            if len(self._omission_candidates) >= 32:
+                self._omission_candidates.pop(next(iter(self._omission_candidates)))
+            self._omission_candidates[token] = _DiscoveryOmissionCandidate(
+                workspace_id=prepared.workspace_id, selection_hash=odoo_capture_selection_set_hash(prepared.selections),
+                actor=actor, expires_at=now + 15 * 60, links=links,
+            )
+        return token
+
+    def take_discovery_omission(
+        self, prepared: PreparedOdooCaptureAssessment, token: str, *, actor: Actor,
+    ) -> tuple[OdooDiscoveryLink, ...]:
+        """Consume an authenticated review token only for the same current capture plans."""
+        self._authorization.require(actor, Capability.SOURCE_SELECT, workspace_id=prepared.workspace_id)
+        with self._omission_lock:
+            candidate = self._omission_candidates.pop(token, None)
+        if (
+            candidate is None or candidate.expires_at <= monotonic()
+            or candidate.actor != actor or candidate.workspace_id != prepared.workspace_id
+            or candidate.selection_hash != odoo_capture_selection_set_hash(prepared.selections)
+            or not _eligible_discovery_omissions(prepared, candidate.links)
+        ):
+            raise WorkspaceError("The unavailable link review changed or expired. Count the source records again.")
+        self.require_current_assessment(prepared)
+        return candidate.links
 
     def capture(
         self,
@@ -1070,20 +1154,12 @@ class OdooSourceCaptureService:
         leaf_models: frozenset[str] = frozenset(),
         create_if_missing_models: frozenset[str] = frozenset(),
     ) -> OdooSourceCaptureRequest:
-        if selection.protected_filter_artifact_hash is None:
-            return plan_odoo_source_capture(
-                selection,
-                schema,
-                linked_models=linked_models,
-                allowed_relationships=allowed_relationships,
-                reference_models=reference_models,
-                leaf_models=leaf_models,
-                create_if_missing_models=create_if_missing_models,
-            )
-        if self._capture_filters is None:
-            raise WorkspaceError("Protected Odoo source filters are not configured")
-        clauses = self._capture_filters.read(project_id, selection)
-        return plan_odoo_source_capture(
+        clauses = None
+        if selection.protected_filter_artifact_hash is not None:
+            if self._capture_filters is None:
+                raise WorkspaceError("Protected Odoo source filters are not configured")
+            clauses = self._capture_filters.read(project_id, selection)
+        request = plan_odoo_source_capture(
             selection, schema, protected_filter_clauses=clauses,
             linked_models=linked_models,
             allowed_relationships=allowed_relationships,
@@ -1091,6 +1167,15 @@ class OdooSourceCaptureService:
             leaf_models=leaf_models,
             create_if_missing_models=create_if_missing_models,
         )
+        if selection.protected_discovery_omission_hash is None:
+            return request
+        if self._capture_filters is None:
+            raise WorkspaceError("Protected Odoo link decisions are not configured")
+        omissions = self._capture_filters.read_discovery_omissions(project_id, selection)
+        fields = {field.name: field for model in schema.models if model.name == selection.model for field in model.fields}
+        if any(link.field_name not in fields or fields[link.field_name].required for link in omissions):
+            raise WorkspaceError("An approved omitted Odoo link is no longer optional. Review the relationship choices.")
+        return replace(request, approved_discovery_omissions=omissions)
 
     def validate_current_plans(
         self,
@@ -1130,6 +1215,7 @@ class OdooSourceCaptureService:
                     Capability.SOURCE_CAPTURE
                     if any(
                         item.protected_filter_artifact_hash is not None
+                        or item.protected_discovery_omission_hash is not None
                         for item in selections
                     )
                     else Capability.PROJECT_VIEW
@@ -1274,13 +1360,12 @@ def _require_live_schema(
         ) != tuple(stored_model.unique_constraints):
             raise OdooSourceCaptureConsistencyError("Odoo capture schema changed")
         stored_fields = {item.name: item for item in stored_model.fields}
-        if any(
-            not _same_field(stored_fields[name], field)
-            for name, field in model.fields.items()
-        ):
-            raise OdooSourceCaptureConsistencyError(
-                "Odoo capture field metadata changed"
-            )
+        for name, field in model.fields.items():
+            if not _same_field(stored_fields[name], field):
+                raise OdooSourceCaptureConsistencyError(
+                    f"Odoo field details changed for {model_name}.{name}. "
+                    "Review the current Odoo details before continuing."
+                )
 
 
 def _same_field(stored: SchemaField, live: FieldMetadata) -> bool:
@@ -1292,7 +1377,7 @@ def _same_field(stored: SchemaField, live: FieldMetadata) -> bool:
         and stored.readonly == live.readonly
         and stored.relation == live.relation
         and stored.relation_field == live.relation_field
-        and stored.selection == live.selection
+        and same_odoo_selection_options(stored.selection, live.selection)
         and stored.stored == live.stored
         and stored.computed == live.computed
         and stored.has_inverse == live.has_inverse

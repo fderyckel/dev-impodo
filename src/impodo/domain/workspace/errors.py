@@ -21,6 +21,10 @@ class OdooModelCatalogRefreshRequired(WorkspaceError):
     """Field capture needs fresh model discovery under the current read access."""
 
 
+class OdooCapturePolicyRefreshRequired(WorkspaceError):
+    """Saved source policy needs a fresh authenticated Odoo check."""
+
+
 class WorkspaceDatabaseBusyError(WorkspaceError):
     """Raised when another Impodo process temporarily owns the project store."""
 

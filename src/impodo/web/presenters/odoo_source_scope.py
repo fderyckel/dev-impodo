@@ -12,11 +12,40 @@ from impodo.domain.odoo_relationship_scope import (
     recommended_relationship_capture_action,
     review_relationship_scope,
 )
+from impodo.domain.odoo_source_capture import OdooSourceCaptureLinkedRecordsUnavailable
 from impodo.domain.odoo_source_scope import (
     RelatedDataHandling,
     RelatedDataSuggestion,
     related_model_can_be_selected,
 )
+from impodo.domain.workspace.contracts import SchemaModel
+
+
+def unavailable_linked_records_message(
+    models: tuple[SchemaModel, ...],
+    failure: OdooSourceCaptureLinkedRecordsUnavailable,
+) -> str:
+    """Describe missing linked records with the already checked business labels."""
+    by_name = {model.name: model for model in models}
+    related = by_name.get(failure.model)
+    count = len(failure.missing_members)
+    message = (
+        f"Impodo could not read {count} linked record{'s' if count != 1 else ''} "
+        f"from {related.label if related is not None else failure.model}."
+    )
+    references = []
+    for source, field_name, rows in failure.references[:5]:
+        model = by_name.get(source)
+        field = next((item for item in model.fields if item.name == field_name), None) if model else None
+        references.append(
+            f"{model.label if model else source} — {field.label if field else field_name} "
+            f"({rows} source record{'s' if rows != 1 else ''})"
+        )
+    if references:
+        message += " Referenced by " + ", ".join(references) + "."
+    if len(failure.references) > 5:
+        message += f" {len(failure.references) - 5} additional fields are affected."
+    return message + " Restore read access in Odoo or review the linked-data choices."
 
 
 @dataclass(frozen=True, slots=True)

@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from uuid import UUID
 
@@ -19,6 +19,7 @@ from impodo.domain.workspace.business_keys import recommend_business_key
 from impodo.domain.workspace.contracts import OdooSchemaCatalog, SchemaField
 
 from .odoo_capture import (
+    MAX_APPROVED_DISCOVERY_OMISSIONS,
     ODOO_CAPTURE_CONTRACT_VERSION,
     ODOO_CAPTURE_FIELD_TYPES,
     ODOO_CAPTURE_PAGE_SIZES,
@@ -28,6 +29,7 @@ from .odoo_capture import (
     OdooCaptureFilterPolicy,
     OdooCaptureRole,
     OdooCaptureSelection,
+    OdooDiscoveryLink,
 )
 from .odoo_provenance import OdooOriginBatch, OdooRelationshipOriginColumn
 from .odoo_source_policy import (
@@ -76,6 +78,41 @@ class OdooSourceCaptureRowLimitExceeded(OdooSourceCaptureLimitError):
 
 class OdooSourceCaptureConsistencyError(OdooSourceCaptureError):
     """A response or end probe no longer matches the bound capture contract."""
+
+
+class OdooSourceCaptureLinkedRecordsUnavailable(OdooSourceCaptureConsistencyError):
+    """An exact linked-record read did not return every reviewed member.
+
+    Member IDs are ephemeral protected evidence, used only to attribute the
+    failure to the source fields. The exception message contains no IDs.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        missing_members: tuple[int, ...],
+        references: tuple[tuple[str, str, int], ...] = (),
+        links: tuple[OdooDiscoveryLink, ...] = (),
+    ) -> None:
+        self.model = model
+        self.missing_members = missing_members
+        self.references = references
+        self.links = links
+        count = len(missing_members)
+        detail = ", ".join(
+            f"{source}.{field} ({rows} source records)"
+            for source, field, rows in references[:5]
+        )
+        if len(references) > 5:
+            detail += f", and {len(references) - 5} more fields"
+        message = (
+            f"{count} linked {model} record{'s are' if count != 1 else ' is'} "
+            "missing or inaccessible in Odoo."
+        )
+        if detail:
+            message += f" Referenced by {detail}."
+        super().__init__(message + " Restore read access or review the linked-data choices.")
 
 
 class OdooSourceCaptureAccessRefreshRequired(
@@ -201,6 +238,7 @@ class OdooSourceCaptureRequest:
     discovery_relationship_projection: tuple[OdooCaptureRelationshipProjection, ...] = ()
     capture_role: OdooCaptureRole = OdooCaptureRole.ROOT
     member_ids: tuple[int, ...] = ()
+    approved_discovery_omissions: tuple[OdooDiscoveryLink, ...] = field(default=(), repr=False)
 
     def __post_init__(self) -> None:
         policy = odoo_source_policy_from_hash(self.policy_hash)
@@ -376,6 +414,15 @@ class OdooSourceCaptureRequest:
         object.__setattr__(self, "projection", projection)
         object.__setattr__(self, "relationship_projection", relationships)
         object.__setattr__(self, "discovery_relationship_projection", discovery)
+        approved = tuple(self.approved_discovery_omissions)
+        discovery_fields = {(item.name, item.relation_model) for item in discovery}
+        if (
+            len(approved) > MAX_APPROVED_DISCOVERY_OMISSIONS
+            or approved != tuple(sorted(set(approved)))
+            or any(link.source_model != self.model or (link.field_name, link.relation_model) not in discovery_fields for link in approved)
+        ):
+            raise OdooSourceCaptureConfigurationError("Approved omissions must be exact discovery-only Odoo links")
+        object.__setattr__(self, "approved_discovery_omissions", approved)
         object.__setattr__(self, "filter_clauses", clauses)
         object.__setattr__(self, "schema_model_names", schema_model_names)
         object.__setattr__(self, "member_ids", members)
@@ -830,6 +877,8 @@ def validate_odoo_capture_selection_reference(
             selection,
             contract_version=ODOO_CAPTURE_CONTRACT_VERSION,
             protected_filter_artifact_hash=None,
+            protected_discovery_omission_hash=None,
+            discovery_omission_count=0,
             content_hash="",
             _calculate_content_hash=True,
         )

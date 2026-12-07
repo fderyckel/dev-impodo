@@ -39,9 +39,9 @@ from impodo.domain.workspace.workbench import (
 from impodo.web.composition.target_readers import (
     _capture_recipe_supporting_values,
     _missing_schema_reader_message,
-    _refresh_model_catalog,
     _refresh_model_catalog_sync,
     _selected_local_profile,
+    refresh_model_catalog,
 )
 
 from ...application.odoo_read_failures import (
@@ -779,7 +779,7 @@ def build_schema_router(context: WebContext) -> APIRouter:
         actor = request_identity(request, context.identity_resolver).actor
         workspace_state = await run_page_read(context.queries.get, workspace_id)
         try:
-            catalog = await _refresh_model_catalog(
+            catalog = await refresh_model_catalog(
                 context,
                 workspace_state,
                 actor=actor,

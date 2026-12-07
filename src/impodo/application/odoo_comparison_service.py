@@ -43,6 +43,7 @@ from impodo.domain.shared.models import (
     TargetRecord,
     assert_no_numeric_odoo_ids,
     canonical_json_bytes,
+    same_odoo_selection_options,
 )
 from impodo.domain.workspace.contracts import (
     OdooSchemaCatalog,
@@ -560,7 +561,7 @@ def _same_write_field(stored: SchemaField | None, live: FieldMetadata | None) ->
         and stored.readonly == live.readonly
         and stored.relation == live.relation
         and stored.relation_field == live.relation_field
-        and tuple(stored.selection) == tuple(live.selection)
+        and same_odoo_selection_options(stored.selection, live.selection)
         and stored.stored == live.stored
         and stored.computed == live.computed
         and stored.related == live.related

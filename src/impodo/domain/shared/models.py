@@ -10,6 +10,7 @@ converted before entering the portable manifest.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import (
     Iterable as IterableABC,
 )
@@ -273,6 +274,14 @@ class OdooWriteIdentity:
     readable_models: tuple[str, ...]
     writable_models: tuple[str, ...]
     observed_at: str
+
+
+def same_odoo_selection_options(
+    previous: tuple[tuple[str, str], ...],
+    observed: tuple[tuple[str, str], ...],
+) -> bool:
+    """Compare choice codes and labels independently of their presentation order."""
+    return Counter(previous) == Counter(observed)
 
 
 @dataclass(frozen=True, slots=True)

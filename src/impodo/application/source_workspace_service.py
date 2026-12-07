@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from threading import RLock
@@ -57,7 +57,10 @@ from impodo.domain.workspace.contracts import (
     SourceDatasetColumn,
     SourceSelection,
 )
-from impodo.domain.workspace.errors import WorkspaceError
+from impodo.domain.workspace.errors import (
+    OdooCapturePolicyRefreshRequired,
+    WorkspaceError,
+)
 from impodo.domain.workspace.workbench import (
     SourceMode,
     WorkspaceState,
@@ -69,6 +72,7 @@ from ..domain.guided_odoo_capture import (
     GuidedOdooCapturePlanDraft,
 )
 from ..domain.odoo_capture import (
+    DISCOVERY_OMISSION_CONTRACT_VERSION,
     MAX_ODOO_CAPTURE_ROWS,
     ODOO_CAPTURE_PAGE_SIZES,
     OdooCaptureContractError,
@@ -77,6 +81,7 @@ from ..domain.odoo_capture import (
     OdooCaptureFilterPolicy,
     OdooCaptureRole,
     OdooCaptureSelection,
+    OdooDiscoveryLink,
     require_consistent_odoo_capture_selection_set,
 )
 from ..domain.odoo_relationship_scope import (
@@ -96,6 +101,16 @@ from ..domain.source_snapshot import (
     SourceSnapshot,
 )
 from .odoo_capture_filters import OdooCaptureFilterStore
+
+
+def odoo_capture_schema_policy_is_current(schema: OdooSchemaCatalog) -> bool:
+    """Resolve the current capture policy from the verified Odoo major."""
+    decision = assess_odoo_operation(schema.odoo_version, OdooOperation.CAPTURE_SOURCE)
+    major = decision.version.major
+    return bool(
+        decision.allowed and major is not None
+        and schema.policy_hash == odoo_source_policy_hash(major)
+    )
 
 
 def _dataset_name_violations(name: str) -> tuple[str, ...]:
@@ -284,6 +299,7 @@ class SourceWorkspaceService:
         actor: Actor,
         page_size: int = 100,
         current_selections: Iterable[OdooCaptureSelection] = (),
+        allow_partial: bool = False,
     ) -> tuple[OdooCaptureSelection, ...]:
         """Build a complete guided capture set without publishing any evidence.
 
@@ -318,20 +334,12 @@ class SourceWorkspaceService:
             raise WorkspaceError(
                 "Review the changed Odoo details before preparing capture plans"
             )
-        version_decision = assess_odoo_operation(
-            schema.odoo_version,
-            OdooOperation.CAPTURE_SOURCE,
-        )
-        odoo_major_version = version_decision.version.major
-        expected_policy_hash = (
-            odoo_source_policy_hash(odoo_major_version)
-            if version_decision.allowed and odoo_major_version is not None
-            else None
-        )
+        if not odoo_capture_schema_policy_is_current(schema):
+            raise OdooCapturePolicyRefreshRequired(
+                "Impodo needs to check the Odoo details for the current capture policy."
+            )
         if not (
-            expected_policy_hash is not None
-            and schema.policy_hash == expected_policy_hash
-            and schema.connection_target_hash
+            schema.connection_target_hash
             and schema.read_principal_hash
             and schema.read_permission_hash
             and schema.read_context_hash
@@ -355,7 +363,8 @@ class SourceWorkspaceService:
             len(draft_models) != len(candidates)
             or len(retained_models) != len(retained)
             or draft_models & retained_models
-            or draft_models | retained_models != target_models
+            or not (draft_models | retained_models).issubset(target_models)
+            or (not allow_partial and draft_models | retained_models != target_models)
             or len(schema_models) != len(schema.models)
             or set(schema_models) != target_models
         ):
@@ -499,6 +508,113 @@ class SourceWorkspaceService:
         except OdooCaptureContractError as error:
             raise WorkspaceError(str(error)) from error
 
+    def rebuild_odoo_capture_selections(
+        self,
+        workspace_id: str,
+        *,
+        schema: OdooSchemaCatalog,
+        relationship_scope: OdooRelationshipScope,
+        previous_selections: tuple[OdooCaptureSelection, ...],
+        actor: Actor,
+    ) -> tuple[OdooCaptureSelection, ...]:
+        """Reprepare saved choices against freshly verified source metadata."""
+        context = self.authorization.require(
+            actor, Capability.SOURCE_SELECT, workspace_id=workspace_id,
+        )
+        rebuilt = []
+        for previous in previous_selections:
+            clauses = previous.filter_clauses
+            artifact_hash = None
+            if previous.protected_filter_artifact_hash is not None:
+                if self.capture_filters is None:
+                    raise WorkspaceError("Protected Odoo source filters are not configured")
+                clauses = self.capture_filters.read(context.project_id, previous)
+            if clauses:
+                if self.capture_filters is None:
+                    raise WorkspaceError("Protected Odoo source filters are not configured")
+                artifact_hash = self.capture_filters.put(
+                    context.project_id,
+                    selection_id=previous.selection_id,
+                    version=previous.version + 1,
+                    data_version_id=previous.data_version_id,
+                    clauses=clauses,
+                )
+            rebuilt.append(OdooCaptureSelection.create(
+                selection_id=previous.selection_id,
+                version=previous.version + 1,
+                data_version_id=previous.data_version_id,
+                dataset_name=previous.dataset_name,
+                model=previous.model,
+                field_names=previous.field_names,
+                protected_filter_artifact_hash=artifact_hash,
+                capture_role=previous.capture_role,
+                filter_policy=previous.filter_policy,
+                max_rows=previous.max_rows,
+                page_size=previous.page_size,
+                policy_hash=schema.policy_hash,
+                connection_target_hash=schema.connection_target_hash,
+                schema_scope_hash=schema.content_hash,
+                read_principal_hash=schema.read_principal_hash,
+                read_permission_hash=schema.read_permission_hash,
+                context_hash=schema.read_context_hash,
+                created_at=datetime.now(UTC),
+                created_by=actor.identity.display_name,
+            ))
+        if not rebuilt:
+            return ()
+        return self.build_guided_odoo_capture_selections(
+            workspace_id, drafts=(), schema=schema,
+            relationship_scope=relationship_scope,
+            current_selections=rebuilt, actor=actor, allow_partial=True,
+        )
+
+    def build_discovery_omission_selections(
+        self,
+        workspace_id: str,
+        *,
+        selections: tuple[OdooCaptureSelection, ...],
+        links: tuple[OdooDiscoveryLink, ...],
+        actor: Actor,
+    ) -> tuple[OdooCaptureSelection, ...]:
+        """Rebind the reviewed exact optional link exceptions to new plan revisions.
+
+        The caller must supply links admitted by the current failed assessment.
+        Only immutable candidates are stored here. The caller atomically
+        publishes the complete set with the original checked schema and scope.
+        """
+        context = self.authorization.require(actor, Capability.SOURCE_SELECT, workspace_id=workspace_id)
+        if self.capture_filters is None:
+            raise WorkspaceError("Protected Odoo link choices are not configured")
+        by_model = {item.model for item in selections}
+        if not links or any(link.source_model not in by_model for link in links):
+            raise WorkspaceError("The reviewed unavailable links do not match the current capture plans")
+        revised = []
+        for selection in selections:
+            additions = tuple(link for link in links if link.source_model == selection.model)
+            if not additions:
+                revised.append(selection)
+                continue
+            prior = self.capture_filters.read_discovery_omissions(context.project_id, selection)
+            omissions = tuple(sorted({*prior, *additions}))
+            filter_hash = selection.protected_filter_artifact_hash
+            version = selection.version + 1
+            if filter_hash is not None:
+                filter_hash = self.capture_filters.put(
+                    context.project_id, selection_id=selection.selection_id, version=version,
+                    data_version_id=selection.data_version_id, clauses=self.capture_filters.read(context.project_id, selection),
+                )
+            omission_hash = self.capture_filters.put_discovery_omissions(
+                context.project_id, selection_id=selection.selection_id, version=version,
+                data_version_id=selection.data_version_id, links=omissions,
+            )
+            revised.append(replace(
+                selection, version=version, contract_version=DISCOVERY_OMISSION_CONTRACT_VERSION,
+                protected_filter_artifact_hash=filter_hash, protected_discovery_omission_hash=omission_hash,
+                discovery_omission_count=len(omissions), content_hash="", _calculate_content_hash=True,
+                created_at=datetime.now(UTC), created_by=actor.identity.display_name,
+            ))
+        return require_consistent_odoo_capture_selection_set(tuple(revised))
+
     def define_odoo_capture_selection(
         self,
         workspace_id: str,
@@ -547,20 +663,12 @@ class SourceWorkspaceService:
             raise WorkspaceError(
                 "Replace the unverified local schema draft with a live capture"
             )
-        version_decision = assess_odoo_operation(
-            schema.odoo_version,
-            OdooOperation.CAPTURE_SOURCE,
-        )
-        odoo_major_version = version_decision.version.major
-        expected_policy_hash = (
-            odoo_source_policy_hash(odoo_major_version)
-            if version_decision.allowed and odoo_major_version is not None
-            else None
-        )
+        if not odoo_capture_schema_policy_is_current(schema):
+            raise OdooCapturePolicyRefreshRequired(
+                "Impodo needs to check the Odoo details for the current capture policy."
+            )
         if not (
-            expected_policy_hash is not None
-            and schema.policy_hash == expected_policy_hash
-            and schema.connection_target_hash
+            schema.connection_target_hash
             and schema.read_principal_hash
             and schema.read_permission_hash
             and schema.read_context_hash
@@ -815,6 +923,19 @@ class SourceWorkspaceService:
                 )
             except (OdooCaptureContractError, WorkspaceError) as error:
                 raise WorkspaceError(str(error)) from error
+        if current is not None and current.protected_discovery_omission_hash is not None and current.schema_scope_hash == selection.schema_scope_hash:
+            if self.capture_filters is None:
+                raise WorkspaceError("Protected Odoo link choices are not configured")
+            omissions = self.capture_filters.read_discovery_omissions(context.project_id, current)
+            omission_hash = self.capture_filters.put_discovery_omissions(
+                context.project_id, selection_id=selection.selection_id, version=selection.version,
+                data_version_id=selection.data_version_id, links=omissions,
+            )
+            selection = replace(
+                selection, contract_version=DISCOVERY_OMISSION_CONTRACT_VERSION,
+                protected_discovery_omission_hash=omission_hash, discovery_omission_count=len(omissions),
+                content_hash="", _calculate_content_hash=True,
+            )
         self.sources.save_odoo_capture_selection(
             workspace_id,
             selection,
