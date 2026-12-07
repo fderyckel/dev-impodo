@@ -12,6 +12,10 @@ from sys import maxsize
 from typing import Protocol, TypeGuard
 from uuid import uuid4
 
+from impodo.application.shared.local_operations import (
+    LocalOperation,
+    direct_local_operation,
+)
 from impodo.application.transfer_row_inclusion import evaluate_transfer_row_inclusion
 from impodo.domain.execution.identity import identity_domain
 from impodo.domain.execution.planner import MAX_KEYS_PER_RECORD_REQUEST
@@ -50,6 +54,7 @@ from impodo.domain.odoo_provenance import OdooOriginBatch
 from impodo.domain.odoo_relationship_scope import (
     OdooRelationshipCaptureAction,
     OdooRelationshipScope,
+    OdooRelationshipScopeDecision,
 )
 from impodo.domain.odoo_restore import OdooRestorePlan, restore_policy_binding
 from impodo.domain.odoo_source_policy import (
@@ -74,6 +79,7 @@ from impodo.domain.workspace.business_keys import (
 from impodo.domain.workspace.contracts import (
     OdooSchemaCatalog,
     SchemaField,
+    SchemaModel,
     SourceSelection,
 )
 from impodo.domain.workspace.destination_matching import (
@@ -411,6 +417,42 @@ def _is_transferable_relationship_field(
     )
 
 
+def _reviewed_relationship(
+    model: str,
+    field: SchemaField,
+    models: Mapping[str, SchemaModel],
+    decisions: Mapping[tuple[str, str], OdooRelationshipScopeDecision] | None,
+) -> tuple[bool, str | None]:
+    """Respect saved direct decisions and reviewed inverse child capture edges."""
+    related = models.get(field.relation or "")
+    inverse_fields = tuple(sorted(
+        candidate.name for candidate in (related.fields if related is not None else ())
+        if field.type == "many2one" and candidate.type == "one2many"
+        and candidate.relation == model and candidate.relation_field == field.name
+    ))
+    inverse = inverse_fields[0] if inverse_fields else None
+    if decisions is None:
+        return True, inverse
+    admitted = {
+        OdooRelationshipCaptureAction.CAPTURE_LINKED,
+        OdooRelationshipCaptureAction.MATCH_EXISTING,
+        OdooRelationshipCaptureAction.PRESERVE_LINKED,
+    }
+    direct = decisions.get((model, field.name))
+    if direct is not None:
+        if direct.relation_model != field.relation:
+            raise WorkspaceError(f"The saved source relationship model changed for {model}.{field.name}")
+        return direct.action in admitted, inverse
+    if field.relation == model:
+        # Captured self-parent closure is implicit; an explicit exclusion wins.
+        return True, inverse
+    for name in inverse_fields:
+        saved = decisions.get((field.relation or "", name))
+        if saved is not None and saved.action in admitted and saved.relation_model == model:
+            return True, name
+    return False, None
+
+
 def _is_transferable_scalar_field(
     field: SchemaField,
     selected_source_names: set[str],
@@ -588,8 +630,12 @@ def _destination_chunk_limit_reached(
 class DestinationMatchingService:
     """Check same-name destination fields and exact natural-key matches."""
 
-    def __init__(self, source_values: DestinationSourceValueReader) -> None:
+    def __init__(
+        self, source_values: DestinationSourceValueReader, *,
+        local_operation: LocalOperation = direct_local_operation,
+    ) -> None:
         self._source_values = source_values
+        self._run_local = local_operation
 
     def check(
         self,
@@ -640,6 +686,10 @@ class DestinationMatchingService:
             raise WorkspaceError("Choose one matching field for each source table")
 
         source_models = {item.name: item for item in source_schema.models}
+        reviewed_decisions = (
+            {item.identity: item for item in relationship_scope.decisions}
+            if relationship_scope is not None else None
+        )
         governed_choices = destination_governed_key_choices(
             selection,
             source_schema,
@@ -659,411 +709,420 @@ class DestinationMatchingService:
             )
         except ValueError as error:
             raise WorkspaceError(str(error)) from error
-        prepared: list[_PreparedModel] = []
-        exclusions_by_dataset = dict(excluded_source_rows or {})
-        if set(exclusions_by_dataset) - {
-            item.dataset_id for item in selection.datasets
-        }:
-            raise WorkspaceError("Excluded source rows do not belong to this selection")
-        for dataset in selection.datasets:
-            if not isinstance(dataset.source, OdooSourceBinding):
-                raise WorkspaceError(
-                    "Destination matching currently requires frozen Odoo source tables"
+        def prepare():
+            """Build the local projection and release owners before Odoo reads."""
+            prepared: list[_PreparedModel] = []
+            exclusions_by_dataset = dict(excluded_source_rows or {})
+            if set(exclusions_by_dataset) - {
+                item.dataset_id for item in selection.datasets
+            }:
+                raise WorkspaceError("Excluded source rows do not belong to this selection")
+            for dataset in selection.datasets:
+                if not isinstance(dataset.source, OdooSourceBinding):
+                    raise WorkspaceError(
+                        "Destination matching currently requires frozen Odoo source tables"
+                    )
+                source_model = source_models.get(dataset.source.model)
+                if source_model is None:
+                    raise WorkspaceError(
+                        f"Refresh the source fields for {dataset.source.model} first"
+                    )
+                restore_plan = (restore_plans or {}).get(source_model.name)
+                restore_source_fields = (
+                    {field.source.name for field in restore_plan.fields}
+                    if restore_plan is not None else None
                 )
-            source_model = source_models.get(dataset.source.model)
-            if source_model is None:
-                raise WorkspaceError(
-                    f"Refresh the source fields for {dataset.source.model} first"
+                if restore_plan is not None and (
+                    not same_odoo_major(restore_plan.source_version, source_schema.odoo_version)
+                    or any(field.source not in source_model.fields for field in restore_plan.fields)
+                ):
+                    raise WorkspaceError("The restore policies no longer describe the saved source fields")
+                source_column_keys = selected[dataset.dataset_id]
+                governed = governed_choices.get(dataset.dataset_id)
+                recommended_identity = recommend_business_key(source_model)
+                if (
+                    governed is not None
+                    and source_column_keys != governed.source_column_keys
+                ):
+                    raise WorkspaceError(
+                        f"{source_model.label} uses the governed identity "
+                        f"{governed.title}; reload this page and try again"
+                    )
+                if not 1 <= len(source_column_keys) <= 3 or len(
+                    set(source_column_keys)
+                ) != len(source_column_keys):
+                    raise WorkspaceError(
+                        f"Choose one to three distinct matching fields for {dataset.name}"
+                    )
+                columns_by_key = {item.stable_key: item for item in dataset.columns}
+                source_columns = tuple(
+                    column
+                    for key in source_column_keys
+                    if (column := columns_by_key.get(key)) is not None
                 )
-            restore_plan = (restore_plans or {}).get(source_model.name)
-            restore_source_fields = (
-                {field.source.name for field in restore_plan.fields}
-                if restore_plan is not None else None
-            )
-            if restore_plan is not None and (
-                not same_odoo_major(restore_plan.source_version, source_schema.odoo_version)
-                or any(field.source not in source_model.fields for field in restore_plan.fields)
-            ):
-                raise WorkspaceError("The restore policies no longer describe the saved source fields")
-            source_column_keys = selected[dataset.dataset_id]
-            governed = governed_choices.get(dataset.dataset_id)
-            recommended_identity = recommend_business_key(source_model)
-            if (
-                governed is not None
-                and source_column_keys != governed.source_column_keys
-            ):
-                raise WorkspaceError(
-                    f"{source_model.label} uses the governed identity "
-                    f"{governed.title}; reload this page and try again"
+                if len(source_columns) != len(source_column_keys):
+                    raise WorkspaceError(
+                        f"Choose a current matching field for {dataset.name}"
+                    )
+                fields_by_name = {item.name: item for item in source_model.fields}
+                key_fields = tuple(
+                    field
+                    for column in source_columns
+                    if (field := fields_by_name.get(column.source_name)) is not None
                 )
-            if not 1 <= len(source_column_keys) <= 3 or len(
-                set(source_column_keys)
-            ) != len(source_column_keys):
-                raise WorkspaceError(
-                    f"Choose one to three distinct matching fields for {dataset.name}"
-                )
-            columns_by_key = {item.stable_key: item for item in dataset.columns}
-            source_columns = tuple(
-                column
-                for key in source_column_keys
-                if (column := columns_by_key.get(key)) is not None
-            )
-            if len(source_columns) != len(source_column_keys):
-                raise WorkspaceError(
-                    f"Choose a current matching field for {dataset.name}"
-                )
-            fields_by_name = {item.name: item for item in source_model.fields}
-            key_fields = tuple(
-                field
-                for column in source_columns
-                if (field := fields_by_name.get(column.source_name)) is not None
-            )
-            if (
-                len(key_fields) != len(source_columns)
-                or any(
-                    field.type not in _TEXT_KEY_TYPES | {"integer"}
-                    for field in key_fields
-                )
-            ):
-                raise WorkspaceError(
-                    f"Choose a text first matching field and scalar components for {dataset.name}"
-                )
-            hierarchy_spec = governed.hierarchy_spec if governed is not None else None
-            selected_scopes = chosen_scopes[dataset.dataset_id]
-            if hierarchy_spec is not None:
-                if selected_scopes not in ((), hierarchy_spec.scope_fields):
-                    raise WorkspaceError(f"Keep the required hierarchy identity for {source_model.label}")
-                if relationship_scope is not None:
-                    decisions = {decision.identity: decision for decision in relationship_scope.decisions}
-                    for field_name, scope_model in zip(hierarchy_spec.scope_fields, hierarchy_spec.scope_models, strict=True):
-                        decision = decisions.get((source_model.name, field_name))
-                        if decision is not None and (decision.relation_model != scope_model or decision.action not in {
-                            OdooRelationshipCaptureAction.CAPTURE_LINKED,
-                            OdooRelationshipCaptureAction.MATCH_EXISTING,
-                            OdooRelationshipCaptureAction.PRESERVE_LINKED,
-                        }):
-                            raise WorkspaceError(f"Review the required hierarchy relationship {fields_by_name[field_name].label} for {source_model.label} in Source data")
-                selected_scopes = hierarchy_spec.scope_fields
-            elif selected_scopes and (parent_field := fields_by_name.get(selected_scopes[0])) is not None and parent_field.relation == source_model.name:
-                if governed is not None:
+                if (
+                    len(key_fields) != len(source_columns)
+                    or any(
+                        field.type not in _TEXT_KEY_TYPES | {"integer"}
+                        for field in key_fields
+                    )
+                ):
+                    raise WorkspaceError(
+                        f"Choose a text first matching field and scalar components for {dataset.name}"
+                    )
+                hierarchy_spec = governed.hierarchy_spec if governed is not None else None
+                selected_scopes = chosen_scopes[dataset.dataset_id]
+                if hierarchy_spec is not None:
+                    if selected_scopes not in ((), hierarchy_spec.scope_fields):
+                        raise WorkspaceError(f"Keep the required hierarchy identity for {source_model.label}")
+                    if relationship_scope is not None:
+                        decisions = {decision.identity: decision for decision in relationship_scope.decisions}
+                        for field_name, scope_model in zip(hierarchy_spec.scope_fields, hierarchy_spec.scope_models, strict=True):
+                            decision = decisions.get((source_model.name, field_name))
+                            if decision is not None and (decision.relation_model != scope_model or decision.action not in {
+                                OdooRelationshipCaptureAction.CAPTURE_LINKED,
+                                OdooRelationshipCaptureAction.MATCH_EXISTING,
+                                OdooRelationshipCaptureAction.PRESERVE_LINKED,
+                            }):
+                                raise WorkspaceError(f"Review the required hierarchy relationship {fields_by_name[field_name].label} for {source_model.label} in Source data")
+                    selected_scopes = hierarchy_spec.scope_fields
+                elif selected_scopes and (parent_field := fields_by_name.get(selected_scopes[0])) is not None and parent_field.relation == source_model.name:
+                    if governed is not None:
+                        raise WorkspaceError(f"Keep the required identity for {source_model.label}")
+                    if not set(selected_scopes).issubset(name for name, _ in scope_candidates.get(dataset.dataset_id, ())):
+                        raise WorkspaceError(f"Choose captured and reviewed hierarchy relationships for {source_model.label}")
+                    related_fields = tuple(fields_by_name[name] for name in selected_scopes)
+                    try:
+                        hierarchy_spec = HierarchyIdentitySpec(
+                            source_model.name, tuple(field.name for field in key_fields),
+                            selected_scopes, tuple(field.relation or "" for field in related_fields),
+                        )
+                    except ValueError as error:
+                        raise WorkspaceError(str(error)) from error
+                if hierarchy_spec is None and key_fields[0].type not in _TEXT_KEY_TYPES:
+                    raise WorkspaceError(f"Choose a text first matching field for {dataset.name}")
+                if hierarchy_spec is None and governed is not None and selected_scopes:
                     raise WorkspaceError(f"Keep the required identity for {source_model.label}")
-                if not set(selected_scopes).issubset(name for name, _ in scope_candidates.get(dataset.dataset_id, ())):
-                    raise WorkspaceError(f"Choose captured and reviewed hierarchy relationships for {source_model.label}")
-                related_fields = tuple(fields_by_name[name] for name in selected_scopes)
-                try:
-                    hierarchy_spec = HierarchyIdentitySpec(
-                        source_model.name, tuple(field.name for field in key_fields),
-                        selected_scopes, tuple(field.relation or "" for field in related_fields),
+                hierarchy_dataset_ids: tuple[str, ...] = ()
+                if hierarchy_spec is not None:
+                    shape_problem = hierarchy_identity_schema_problem(hierarchy_spec, source_model.fields)
+                    if shape_problem is not None:
+                        raise WorkspaceError(f"{source_model.label}: {shape_problem}")
+                    if any(name not in datasets_by_model for name in hierarchy_spec.scope_models):
+                        raise WorkspaceError(f"Include the reviewed hierarchy scope records for {source_model.label}")
+                    hierarchy_datasets = tuple(datasets_by_model[name] for name in hierarchy_spec.scope_models)
+                    if any(destination_handlings[item.dataset_id] not in DESTINATION_NO_WRITE_HANDLINGS for item in hierarchy_datasets[1:]):
+                        raise WorkspaceError(f"The additional hierarchy scope for {source_model.label} must use existing destination records")
+                    if destination_handlings[dataset.dataset_id] not in DESTINATION_NO_WRITE_HANDLINGS | DESTINATION_CREATE_ONLY_HANDLINGS:
+                        raise WorkspaceError(f"Choose reuse or create missing records for {source_model.label}. Existing hierarchy records must stay unchanged.")
+                    if row_policies[dataset.dataset_id].mode is not RowInclusionMode.ALL_ROWS:
+                        raise WorkspaceError(f"Keep every captured record and parent in the hierarchy of {source_model.label}")
+                    hierarchy_dataset_ids = tuple(item.dataset_id for item in hierarchy_datasets)
+                    chosen_scopes[dataset.dataset_id] = selected_scopes
+                if (
+                    governed is None
+                    and recommended_identity is not None
+                    and recommended_identity.scope_fields
+                    and not chosen_scopes[dataset.dataset_id]
+                    and tuple(field.name for field in key_fields)
+                    == recommended_identity.key_fields
+                ):
+                    scope = ", ".join(recommended_identity.scope_fields)
+                    raise WorkspaceError(
+                        f"{source_model.label} requires a relationship-scoped "
+                        f"destination identity using {scope}. Impodo cannot yet "
+                        "prove that portable scoped match; choose a supported "
+                        "identity before creating or reusing destination records."
                     )
-                except ValueError as error:
-                    raise WorkspaceError(str(error)) from error
-            if hierarchy_spec is None and key_fields[0].type not in _TEXT_KEY_TYPES:
-                raise WorkspaceError(f"Choose a text first matching field for {dataset.name}")
-            if hierarchy_spec is None and governed is not None and selected_scopes:
-                raise WorkspaceError(f"Keep the required identity for {source_model.label}")
-            hierarchy_dataset_ids: tuple[str, ...] = ()
-            if hierarchy_spec is not None:
-                shape_problem = hierarchy_identity_schema_problem(hierarchy_spec, source_model.fields)
-                if shape_problem is not None:
-                    raise WorkspaceError(f"{source_model.label}: {shape_problem}")
-                if any(name not in datasets_by_model for name in hierarchy_spec.scope_models):
-                    raise WorkspaceError(f"Include the reviewed hierarchy scope records for {source_model.label}")
-                hierarchy_datasets = tuple(datasets_by_model[name] for name in hierarchy_spec.scope_models)
-                if any(destination_handlings[item.dataset_id] not in DESTINATION_NO_WRITE_HANDLINGS for item in hierarchy_datasets[1:]):
-                    raise WorkspaceError(f"The additional hierarchy scope for {source_model.label} must use existing destination records")
-                if destination_handlings[dataset.dataset_id] not in DESTINATION_NO_WRITE_HANDLINGS | DESTINATION_CREATE_ONLY_HANDLINGS:
-                    raise WorkspaceError(f"Choose existing destination records for {source_model.label}. Hierarchy creation and updates require a separate workflow.")
-                if row_policies[dataset.dataset_id].mode is not RowInclusionMode.ALL_ROWS:
-                    raise WorkspaceError(f"Keep every captured record and parent in the hierarchy of {source_model.label}")
-                hierarchy_dataset_ids = tuple(item.dataset_id for item in hierarchy_datasets)
-                chosen_scopes[dataset.dataset_id] = selected_scopes
-            if (
-                governed is None
-                and recommended_identity is not None
-                and recommended_identity.scope_fields
-                and not chosen_scopes[dataset.dataset_id]
-                and tuple(field.name for field in key_fields)
-                == recommended_identity.key_fields
-            ):
-                scope = ", ".join(recommended_identity.scope_fields)
-                raise WorkspaceError(
-                    f"{source_model.label} requires a relationship-scoped "
-                    f"destination identity using {scope}. Impodo cannot yet "
-                    "prove that portable scoped match; choose a supported "
-                    "identity before creating or reusing destination records."
-                )
-            key_field = key_fields[0]
-            if restore_plan is not None:
-                restored_keys = {field.source.name: field for field in restore_plan.fields}
+                key_field = key_fields[0]
+                if restore_plan is not None:
+                    restored_keys = {field.source.name: field for field in restore_plan.fields}
+                    if any(
+                        field.name not in restored_keys
+                        or restored_keys[field.name].destination.name != field.name
+                        for field in key_fields
+                    ):
+                        raise WorkspaceError("Restore field mappings cannot change the selected matching identity")
+                source_counts: Counter[str] = Counter()
+                identity_by_key: dict[str, tuple[bool | int | float | str, ...]] = {}
+                raw_exclusions = exclusions_by_dataset.get(dataset.dataset_id, ())
                 if any(
-                    field.name not in restored_keys
-                    or restored_keys[field.name].destination.name != field.name
-                    for field in key_fields
-                ):
-                    raise WorkspaceError("Restore field mappings cannot change the selected matching identity")
-            source_counts: Counter[str] = Counter()
-            identity_by_key: dict[str, tuple[bool | int | float | str, ...]] = {}
-            raw_exclusions = exclusions_by_dataset.get(dataset.dataset_id, ())
-            if any(
-                not isinstance(number, int)
-                or isinstance(number, bool)
-                or number < 1
-                or number > dataset.row_count
-                for number in raw_exclusions
-            ):
-                raise WorkspaceError(
-                    f"Choose current source records for {dataset.name}"
-                )
-            exclusions = tuple(sorted(set(raw_exclusions)))
-            if exclusions and chosen_scopes[dataset.dataset_id]:
-                raise WorkspaceError("Putting scoped matching issues aside is not yet supported; clear those choices and correct the source or matching scope")
-            policy = row_policies[dataset.dataset_id]
-            rule_excluded, rule_blocked = evaluate_transfer_row_inclusion(
-                self._source_values, workspace.workspace_id, dataset, policy
-            )
-            rule_omissions = set(rule_excluded) | set(rule_blocked)
-            if hierarchy_spec is not None:
-                # The protected parent/Company origins establish the identity
-                # after every captured hierarchy record has been retained.
-                pass
-            elif exclusions or rule_omissions:
-                rows = self._source_values.source_key_tuples(
-                    workspace.workspace_id,
-                    dataset.dataset_id,
-                    source_column_keys,
-                )
-                if len(rows) != dataset.row_count or any(
-                    len(row) != len(key_fields) for row in rows
+                    not isinstance(number, int)
+                    or isinstance(number, bool)
+                    or number < 1
+                    or number > dataset.row_count
+                    for number in raw_exclusions
                 ):
                     raise WorkspaceError(
-                        f"The frozen matching rows for {dataset.name} are inconsistent"
+                        f"Choose current source records for {dataset.name}"
                     )
-                full_keys = tuple(portable_identity(row) for row in rows)
-                full_counts = Counter(value for value in full_keys if value)
-                issue_rows = {
-                    index
-                    for index, value in enumerate(full_keys, start=1)
-                    if not value or full_counts[value] > 1
-                }
-                if not set(exclusions).issubset(issue_rows):
-                    raise WorkspaceError(
-                        f"Only current identity issues can be put aside for {dataset.name}"
-                    )
-                for index, row in enumerate(rows, start=1):
-                    if index in exclusions or index in rule_omissions:
-                        continue
-                    value = full_keys[index - 1]
-                    if value:
-                        source_counts[value] += 1
-                        identity = portable_components(row)
-                        if len(identity) == len(key_fields):
-                            identity_by_key[value] = identity
-            elif len(key_fields) == 1:
-                raw_choices = self._source_values.source_identity_counts(
-                    workspace.workspace_id,
-                    dataset.dataset_id,
-                    source_column_keys[0],
-                    maximum_distinct_values=DESTINATION_MATCH_MAX_DISTINCT_KEYS,
+                exclusions = tuple(sorted(set(raw_exclusions)))
+                if exclusions and chosen_scopes[dataset.dataset_id]:
+                    raise WorkspaceError("Putting scoped matching issues aside is not yet supported; clear those choices and correct the source or matching scope")
+                policy = row_policies[dataset.dataset_id]
+                rule_excluded, rule_blocked = evaluate_transfer_row_inclusion(
+                    self._source_values, workspace.workspace_id, dataset, policy
                 )
-                for raw_value, count in raw_choices:
-                    value = portable_identity((raw_value,))
-                    if (
-                        not value
-                        or not isinstance(count, int)
-                        or isinstance(count, bool)
-                        or count <= 0
+                rule_omissions = set(rule_excluded) | set(rule_blocked)
+                if hierarchy_spec is not None:
+                    # The protected parent/Company origins establish the identity
+                    # after every captured hierarchy record has been retained.
+                    pass
+                elif exclusions or rule_omissions:
+                    rows = self._source_values.source_key_tuples(
+                        workspace.workspace_id,
+                        dataset.dataset_id,
+                        source_column_keys,
+                    )
+                    if len(rows) != dataset.row_count or any(
+                        len(row) != len(key_fields) for row in rows
                     ):
                         raise WorkspaceError(
-                            f"The frozen matching values for {dataset.name} are invalid"
+                            f"The frozen matching rows for {dataset.name} are inconsistent"
                         )
-                    source_counts[value] += count
-                    identity = portable_components((raw_value,))
-                    if len(identity) == 1:
-                        identity_by_key[value] = identity
-            else:
-                rows = self._source_values.source_key_tuples(
-                    workspace.workspace_id,
-                    dataset.dataset_id,
-                    source_column_keys,
-                )
-                if len(rows) != dataset.row_count:
-                    raise WorkspaceError(
-                        f"The frozen matching rows for {dataset.name} are inconsistent"
-                    )
-                for row in rows:
-                    if len(row) != len(key_fields):
+                    full_keys = tuple(portable_identity(row) for row in rows)
+                    full_counts = Counter(value for value in full_keys if value)
+                    issue_rows = {
+                        index
+                        for index, value in enumerate(full_keys, start=1)
+                        if not value or full_counts[value] > 1
+                    }
+                    if not set(exclusions).issubset(issue_rows):
                         raise WorkspaceError(
-                            f"The frozen matching rows for {dataset.name} are invalid"
+                            f"Only current identity issues can be put aside for {dataset.name}"
                         )
-                    value = portable_identity(row)
-                    if value:
-                        source_counts[value] += 1
-                        identity = portable_components(row)
-                        if len(identity) == len(key_fields):
-                            identity_by_key[value] = identity
-            if len(source_counts) > DESTINATION_MATCH_MAX_DISTINCT_KEYS:
-                raise WorkspaceError(
-                    f"{dataset.name} has {len(source_counts):,} distinct matching "
-                    f"values; destination matching supports up to "
-                    f"{DESTINATION_MATCH_MAX_DISTINCT_KEYS:,}"
-                )
-            if sum(source_counts.values()) > dataset.row_count:
-                raise WorkspaceError(
-                    f"The frozen matching counts for {dataset.name} are inconsistent"
-                )
-            selected_source_names = {column.source_name for column in dataset.columns}
-            prepared.append(
-                _PreparedModel(
-                    dataset_id=dataset.dataset_id,
-                    dataset_name=dataset.name,
-                    model=dataset.source.model,
-                    model_label=source_model.label,
-                    source_column_key=source_column_keys[0],
-                    source_column_keys=source_column_keys,
-                    key_field=key_field.name,
-                    key_fields=tuple(field.name for field in key_fields),
-                    key_field_label=key_field.label,
-                    source_row_count=dataset.row_count,
-                    source_counts=source_counts,
-                    source_query_values=tuple(
-                        identity_by_key[key] for key in sorted(identity_by_key)
-                    ),
-                    source_identity_values=tuple(
-                        identity_by_key[key]
-                        for key in sorted(identity_by_key)
-                        if source_counts[key] == 1
-                    ),
-                    source_fields=tuple(
-                        field
-                        for field in source_model.fields
-                        if (restore_source_fields is None or field.name in restore_source_fields)
-                        and (
-                            _is_transferable_scalar_field(field, selected_source_names)
-                            or _is_transferable_relationship_field(field, selected_model_names)
-                        )
-                    ),
-                    destination_managed_fields=tuple(
-                        sorted(
-                            field.name
-                            for field in source_model.fields
-                            if _is_destination_managed_scalar_field(
-                                field,
-                                selected_source_names,
+                    for index, row in enumerate(rows, start=1):
+                        if index in exclusions or index in rule_omissions:
+                            continue
+                        value = full_keys[index - 1]
+                        if value:
+                            source_counts[value] += 1
+                            identity = portable_components(row)
+                            if len(identity) == len(key_fields):
+                                identity_by_key[value] = identity
+                elif len(key_fields) == 1:
+                    raw_choices = self._source_values.source_identity_counts(
+                        workspace.workspace_id,
+                        dataset.dataset_id,
+                        source_column_keys[0],
+                        maximum_distinct_values=DESTINATION_MATCH_MAX_DISTINCT_KEYS,
+                    )
+                    for raw_value, count in raw_choices:
+                        value = portable_identity((raw_value,))
+                        if (
+                            not value
+                            or not isinstance(count, int)
+                            or isinstance(count, bool)
+                            or count <= 0
+                        ):
+                            raise WorkspaceError(
+                                f"The frozen matching values for {dataset.name} are invalid"
                             )
+                        source_counts[value] += count
+                        identity = portable_components((raw_value,))
+                        if len(identity) == 1:
+                            identity_by_key[value] = identity
+                else:
+                    rows = self._source_values.source_key_tuples(
+                        workspace.workspace_id,
+                        dataset.dataset_id,
+                        source_column_keys,
+                    )
+                    if len(rows) != dataset.row_count:
+                        raise WorkspaceError(
+                            f"The frozen matching rows for {dataset.name} are inconsistent"
                         )
-                    ),
-                    minimum_identity_fields=(
-                        () if hierarchy_spec is not None else
-                        tuple(
-                            component.field_name
-                            for component in governed.components
-                            if not component.scope
-                        )
-                        if governed is not None
-                        else tuple(field.name for field in key_fields)
-                    ),
-                    minimum_identity_relationship_fields=(
-                        () if hierarchy_spec is not None else
-                        tuple(
-                            component.field_name
-                            for component in governed.components
-                            if component.scope
-                        )
-                        if governed is not None
-                        else ()
-                    ),
-                    excluded_source_row_numbers=exclusions,
-                    destination_handling=destination_handlings[dataset.dataset_id],
-                    row_inclusion=policy,
-                    rule_excluded_source_row_numbers=rule_excluded,
-                    rule_blocked_source_row_numbers=rule_blocked,
-                    restore_plan=restore_plan,
-                    scope_fields=chosen_scopes[dataset.dataset_id],
-                    scope_dataset_ids=hierarchy_dataset_ids,
-                    identity_aliases=chosen_aliases[dataset.dataset_id],
-                    hierarchy_spec=hierarchy_spec,
-                    hierarchy_key_types=tuple(field.type for field in key_fields) if hierarchy_spec is not None else (),
+                    for row in rows:
+                        if len(row) != len(key_fields):
+                            raise WorkspaceError(
+                                f"The frozen matching rows for {dataset.name} are invalid"
+                            )
+                        value = portable_identity(row)
+                        if value:
+                            source_counts[value] += 1
+                            identity = portable_components(row)
+                            if len(identity) == len(key_fields):
+                                identity_by_key[value] = identity
+                if len(source_counts) > DESTINATION_MATCH_MAX_DISTINCT_KEYS:
+                    raise WorkspaceError(
+                        f"{dataset.name} has {len(source_counts):,} distinct matching "
+                        f"values; destination matching supports up to "
+                        f"{DESTINATION_MATCH_MAX_DISTINCT_KEYS:,}"
+                    )
+                if sum(source_counts.values()) > dataset.row_count:
+                    raise WorkspaceError(
+                        f"The frozen matching counts for {dataset.name} are inconsistent"
+                    )
+                selected_source_names = {column.source_name for column in dataset.columns}
+                prepared.append(
+                    _PreparedModel(
+                        dataset_id=dataset.dataset_id,
+                        dataset_name=dataset.name,
+                        model=dataset.source.model,
+                        model_label=source_model.label,
+                        source_column_key=source_column_keys[0],
+                        source_column_keys=source_column_keys,
+                        key_field=key_field.name,
+                        key_fields=tuple(field.name for field in key_fields),
+                        key_field_label=key_field.label,
+                        source_row_count=dataset.row_count,
+                        source_counts=source_counts,
+                        source_query_values=tuple(
+                            identity_by_key[key] for key in sorted(identity_by_key)
+                        ),
+                        source_identity_values=tuple(
+                            identity_by_key[key]
+                            for key in sorted(identity_by_key)
+                            if source_counts[key] == 1
+                        ),
+                        source_fields=tuple(
+                            field
+                            for field in source_model.fields
+                            if (restore_source_fields is None or field.name in restore_source_fields)
+                            and (
+                                _is_transferable_scalar_field(field, selected_source_names)
+                                or (
+                                    _is_transferable_relationship_field(field, selected_model_names)
+                                    and _reviewed_relationship(source_model.name, field, source_models, reviewed_decisions)[0]
+                                )
+                            )
+                        ),
+                        destination_managed_fields=tuple(
+                            sorted(
+                                field.name
+                                for field in source_model.fields
+                                if _is_destination_managed_scalar_field(
+                                    field,
+                                    selected_source_names,
+                                )
+                            )
+                        ),
+                        minimum_identity_fields=(
+                            () if hierarchy_spec is not None else
+                            tuple(
+                                component.field_name
+                                for component in governed.components
+                                if not component.scope
+                            )
+                            if governed is not None
+                            else tuple(field.name for field in key_fields)
+                        ),
+                        minimum_identity_relationship_fields=(
+                            () if hierarchy_spec is not None else
+                            tuple(
+                                component.field_name
+                                for component in governed.components
+                                if component.scope
+                            )
+                            if governed is not None
+                            else ()
+                        ),
+                        excluded_source_row_numbers=exclusions,
+                        destination_handling=destination_handlings[dataset.dataset_id],
+                        row_inclusion=policy,
+                        rule_excluded_source_row_numbers=rule_excluded,
+                        rule_blocked_source_row_numbers=rule_blocked,
+                        restore_plan=restore_plan,
+                        scope_fields=chosen_scopes[dataset.dataset_id],
+                        scope_dataset_ids=hierarchy_dataset_ids,
+                        identity_aliases=chosen_aliases[dataset.dataset_id],
+                        hierarchy_spec=hierarchy_spec,
+                        hierarchy_key_types=tuple(field.type for field in key_fields) if hierarchy_spec is not None else (),
+                    )
+                )
+
+            prepared = list(
+                self._scope_reference_only_models(
+                    workspace.workspace_id,
+                    tuple(prepared),
+                    source_schema,
+                    source_origins or {},
+                    relationship_scope,
                 )
             )
-
-        prepared = list(
-            self._scope_reference_only_models(
-                workspace.workspace_id,
-                tuple(prepared),
-                source_schema,
-                source_origins or {},
+            prepared = self._prepare_identity_aliases(workspace.workspace_id, prepared)
+            prepared = self._prepare_hierarchy_models(workspace.workspace_id, prepared, source_origins or {}, source_schema.odoo_version)
+            models_by_name = {item.model: item for item in prepared}
+            for index, item in enumerate(prepared):
+                if not item.scope_fields or item.hierarchical_identity:
+                    continue
+                if len(item.scope_fields) != 1:
+                    raise WorkspaceError("Choose one direct relationship matching scope")
+                scope_field = item.scope_fields[0]
+                if scope_field not in {name for name, _ in scope_candidates.get(item.dataset_id, ())}:
+                    raise WorkspaceError(f"Choose a captured direct relationship as the matching scope for {item.model_label}")
+                field = next(field for field in item.source_fields if field.name == scope_field)
+                parent = models_by_name[field.relation or ""]
+                if parent.scope_fields:
+                    raise WorkspaceError("Matching within another scoped record type is not yet supported; choose an unscoped parent")
+                if item.restore_plan is not None and any(
+                    policy.source.name == scope_field and policy.destination.name != scope_field
+                    for policy in item.restore_plan.fields
+                ):
+                    raise WorkspaceError("Restore field mappings cannot rename the matching scope")
+                prepared[index] = replace(item, scope_dataset_ids=(parent.dataset_id,))
+            if any(relation.related.scope_fields and not relation.related.hierarchical_identity for relation in _prepare_relationships(tuple(prepared), source_schema, relationship_scope)):
+                raise WorkspaceError("Links targeting a record type matched within another record are not yet supported")
+            model_names = tuple(sorted(item.model for item in prepared))
+            if len(model_names) != len(set(model_names)):
+                raise WorkspaceError(
+                    "Each Odoo record type must have one frozen source table"
+                )
+            destination = replace(
+                transfer_destination_workspace(workspace),
+                intended_models=model_names,
             )
-        )
-        prepared = self._prepare_identity_aliases(workspace.workspace_id, prepared)
-        prepared = self._prepare_hierarchy_models(workspace.workspace_id, prepared, source_origins or {}, source_schema.odoo_version)
-        models_by_name = {item.model: item for item in prepared}
-        for index, item in enumerate(prepared):
-            if not item.scope_fields or item.hierarchical_identity:
-                continue
-            if len(item.scope_fields) != 1:
-                raise WorkspaceError("Choose one direct relationship matching scope")
-            scope_field = item.scope_fields[0]
-            if scope_field not in {name for name, _ in scope_candidates.get(item.dataset_id, ())}:
-                raise WorkspaceError(f"Choose a captured direct relationship as the matching scope for {item.model_label}")
-            field = next(field for field in item.source_fields if field.name == scope_field)
-            parent = models_by_name[field.relation or ""]
-            if parent.scope_fields:
-                raise WorkspaceError("Matching within another scoped record type is not yet supported; choose an unscoped parent")
-            if item.restore_plan is not None and any(
-                policy.source.name == scope_field and policy.destination.name != scope_field
-                for policy in item.restore_plan.fields
+            if any(
+                is_editable_scalar_projection(field)
+                for item in prepared
+                for field in item.source_fields
             ):
-                raise WorkspaceError("Restore field mappings cannot rename the matching scope")
-            prepared[index] = replace(item, scope_dataset_ids=(parent.dataset_id,))
-        if any(relation.related.scope_fields and not relation.related.hierarchical_identity for relation in _prepare_relationships(tuple(prepared), source_schema)):
-            raise WorkspaceError("Links targeting a record type matched within another record are not yet supported")
-        model_names = tuple(sorted(item.model for item in prepared))
-        if len(model_names) != len(set(model_names)):
-            raise WorkspaceError(
-                "Each Odoo record type must have one frozen source table"
-            )
-        destination = replace(
-            transfer_destination_workspace(workspace),
-            intended_models=model_names,
-        )
-        if any(
-            is_editable_scalar_projection(field)
-            for item in prepared
-            for field in item.source_fields
-        ):
-            if destination.odoo_company is None:
+                if destination.odoo_company is None:
+                    raise WorkspaceError(
+                        "Choose the destination Odoo company before checking editable "
+                        "calculated fields"
+                    )
+                if read_identity.context_hash != destination.odoo_company.context_hash:
+                    raise WorkspaceError(
+                        "The destination company context changed; verify the destination "
+                        "connection again"
+                    )
+            expected_target_hash = transfer_destination_identity_hash(workspace)
+            if (
+                credential_binding_hash
+                != workspace.destination_verified_credential_binding_hash
+                or read_identity.target_hash != expected_target_hash
+                or read_identity.principal_hash
+                != workspace.destination_verified_read_principal_hash
+                or read_identity.readable_models != model_names
+            ):
                 raise WorkspaceError(
-                    "Choose the destination Odoo company before checking editable "
-                    "calculated fields"
+                    "The destination access changed; verify the destination connection again"
                 )
-            if read_identity.context_hash != destination.odoo_company.context_hash:
-                raise WorkspaceError(
-                    "The destination company context changed; verify the destination "
-                    "connection again"
-                )
-        expected_target_hash = transfer_destination_identity_hash(workspace)
-        if (
-            credential_binding_hash
-            != workspace.destination_verified_credential_binding_hash
-            or read_identity.target_hash != expected_target_hash
-            or read_identity.principal_hash
-            != workspace.destination_verified_read_principal_hash
-            or read_identity.readable_models != model_names
-        ):
-            raise WorkspaceError(
-                "The destination access changed; verify the destination connection again"
-            )
 
-        metadata_requests = tuple(
-            MetadataRequest(
-                model=item.model,
-                fields=tuple(sorted(field.name for field in item.source_fields)),
-                all_fields=True,
-                include_unique_constraints=True,
+            metadata_requests = tuple(
+                MetadataRequest(
+                    model=item.model,
+                    fields=tuple(sorted(field.name for field in item.source_fields)),
+                    all_fields=True,
+                    include_unique_constraints=True,
+                )
+                for item in sorted(prepared, key=lambda current: current.model)
             )
-            for item in sorted(prepared, key=lambda current: current.model)
-        )
-        record_requests = _destination_record_requests(tuple(item for item in prepared if not item.scope_fields or item.hierarchical_identity))
+            record_requests = _destination_record_requests(tuple(item for item in prepared if not item.scope_fields or item.hierarchical_identity))
+            return prepared, destination, expected_target_hash, metadata_requests, record_requests
+
+        prepared, destination, expected_target_hash, metadata_requests, record_requests = self._run_local(prepare)
         metadata, records = reader(
             destination,
             api_key,
@@ -1090,7 +1149,7 @@ class DestinationMatchingService:
                 )
 
         if any(item.scope_fields and not item.hierarchical_identity for item in prepared):
-            prepared = self._prepare_scoped_models(workspace.workspace_id, prepared, records, source_origins or {})
+            prepared = self._run_local(lambda: self._prepare_scoped_models(workspace.workspace_id, prepared, records, source_origins or {}))
             scoped_requests = _destination_record_requests(tuple(item for item in prepared if item.scope_fields and not item.hierarchical_identity))
             if scoped_requests:
                 scoped_metadata, scoped_records = reader(destination, api_key, metadata_requests, scoped_requests)
@@ -1133,13 +1192,14 @@ class DestinationMatchingService:
             create_field_decisions.extend(decisions)
             create_field_values.extend(values)
             destination_counts[item.model] = counts
-        relationships = self._relationship_results(
+        relationships = self._run_local(lambda: self._relationship_results(
             workspace.workspace_id,
             tuple(prepared),
             source_schema,
             source_origins or {},
             destination_counts,
-        )
+            relationship_scope,
+        ))
         recorded_at = datetime.now(UTC)
         schema_snapshot_hash = content_hash(metadata_snapshot_payload(metadata))
         record_snapshot_hash = content_hash(record_snapshot_payload(records))
@@ -1394,6 +1454,7 @@ class DestinationMatchingService:
         prepared: tuple[_PreparedModel, ...],
         source_schema: OdooSchemaCatalog,
         source_origins: Mapping[str, tuple[OdooOriginBatch, ...]],
+        relationship_scope: OdooRelationshipScope | None,
     ) -> tuple[_PreparedModel, ...]:
         """Keep only destination-setup rows reached by selected relationships.
 
@@ -1412,7 +1473,7 @@ class DestinationMatchingService:
         if not reference_dataset_ids:
             return prepared
 
-        relationships = _prepare_relationships(prepared, source_schema)
+        relationships = _prepare_relationships(prepared, source_schema, relationship_scope)
         active_rows: dict[str, set[int]] = {
             item.dataset_id: (
                 set()
@@ -1594,12 +1655,20 @@ class DestinationMatchingService:
         matched_keys = set(destination_counts)
         source_value_rows = sum(item.source_counts.values())
         create_count = len(source_keys - matched_keys)
+        create_hierarchy = (
+            item.hierarchy_spec is not None and create_count > 0
+            and item.destination_handling in DESTINATION_CREATE_ONLY_HANDLINGS
+        )
+        if create_hierarchy and item.restore_plan is not None:
+            raise WorkspaceError("Creating missing hierarchy records during saved-data restoration requires a separate reviewed capability")
         if item.identity_aliases and any(destination_counts.get(key, 0) != 1 for key in source_keys):
             raise WorkspaceError("Each reviewed identity alias must resolve to exactly one existing destination record")
-        unwritable_identity_fields = (
-            set(item.minimum_identity_fields)
-            | set(item.minimum_identity_relationship_fields)
-        ) - set(compatible)
+        identity_fields = set(item.minimum_identity_fields)
+        identity_relationships = set(item.minimum_identity_relationship_fields)
+        if create_hierarchy and item.hierarchy_spec is not None:
+            identity_fields.update(item.hierarchy_spec.key_fields)
+            identity_relationships.update(item.hierarchy_spec.scope_fields)
+        unwritable_identity_fields = (identity_fields | identity_relationships) - set(compatible)
         if (
             create_count
             and item.destination_handling not in DESTINATION_NO_WRITE_HANDLINGS
@@ -1624,7 +1693,6 @@ class DestinationMatchingService:
             )
             if create_count
             and item.destination_handling not in DESTINATION_NO_WRITE_HANDLINGS
-            and not item.hierarchical_identity
             else ((), (), ())
         )
         if item.restore_plan is not None and create_count and item.destination_handling not in DESTINATION_NO_WRITE_HANDLINGS and not item.hierarchical_identity:
@@ -1652,10 +1720,10 @@ class DestinationMatchingService:
                     and destination_field.required
                 )
             )
-        } | set(item.minimum_identity_relationship_fields)
+        } | identity_relationships
         minimum_create_fields = tuple(
             sorted(
-                set(item.minimum_identity_fields).intersection(compared_field_names)
+                identity_fields.intersection(compared_field_names)
                 | set(hook_input_fields).intersection(compared_field_names)
                 | {
                     source_field.name
@@ -1735,10 +1803,11 @@ class DestinationMatchingService:
         source_schema: OdooSchemaCatalog,
         source_origins: Mapping[str, tuple[OdooOriginBatch, ...]],
         destination_counts: Mapping[str, Counter[str]],
+        relationship_scope: OdooRelationshipScope | None,
     ) -> tuple[DestinationRelationshipMatch, ...]:
         """Resolve protected source IDs to portable selected business keys."""
 
-        relationships = _prepare_relationships(prepared, source_schema)
+        relationships = _prepare_relationships(prepared, source_schema, relationship_scope)
         if not relationships:
             return ()
         id_to_key: dict[str, dict[int, str | None]] = {}
@@ -1831,8 +1900,6 @@ class DestinationMatchingService:
                     elif destination_count == 1:
                         reused += 1
                     elif (
-                        relationship.related.hierarchical_identity
-                        or
                         resolver_origin_for_destination_handling(
                             relationship.related.destination_handling
                         )
@@ -2372,11 +2439,13 @@ def _usable_create_default(
 def _prepare_relationships(
     prepared: tuple[_PreparedModel, ...],
     source_schema: OdooSchemaCatalog,
+    relationship_scope: OdooRelationshipScope | None,
 ) -> tuple[_PreparedRelationship, ...]:
     """Normalize many2one/many2many and inverse one2many metadata."""
 
     by_model = {item.model: item for item in prepared}
     schema_by_model = {item.name: item for item in source_schema.models}
+    decisions = {item.identity: item for item in relationship_scope.decisions} if relationship_scope is not None else None
     result: list[_PreparedRelationship] = []
     for owner in prepared:
         for field in owner.source_fields:
@@ -2385,21 +2454,9 @@ def _prepare_relationships(
             related = by_model.get(field.relation or "")
             if related is None:
                 continue
-            inverse_field = None
-            if field.type == "many2one":
-                related_schema = schema_by_model.get(related.model)
-                inverse_fields = tuple(
-                    sorted(
-                        candidate.name
-                        for candidate in (
-                            related_schema.fields if related_schema else ()
-                        )
-                        if candidate.type == "one2many"
-                        and candidate.relation == owner.model
-                        and candidate.relation_field == field.name
-                    )
-                )
-                inverse_field = inverse_fields[0] if inverse_fields else None
+            approved, inverse_field = _reviewed_relationship(owner.model, field, schema_by_model, decisions)
+            if not approved:
+                continue
             result.append(
                 _PreparedRelationship(
                     owner=owner,
@@ -2539,7 +2596,6 @@ def destination_match_scope_candidates(
     selected = {item.source.model for item in selection.datasets if isinstance(item.source, OdooSourceBinding)}
     models = {item.name: item for item in source_schema.models}
     decisions = {item.identity: item for item in relationship_scope.decisions} if relationship_scope is not None else None
-    admitted = {OdooRelationshipCaptureAction.CAPTURE_LINKED, OdooRelationshipCaptureAction.MATCH_EXISTING, OdooRelationshipCaptureAction.PRESERVE_LINKED}
     result: dict[str, tuple[tuple[str, str], ...]] = {}
     for dataset in selection.datasets:
         model = models.get(dataset.source.model) if isinstance(dataset.source, OdooSourceBinding) else None
@@ -2556,25 +2612,8 @@ def destination_match_scope_candidates(
                     continue
             elif field.readonly or not _is_transferable_relationship_field(field, selected):
                 continue
-            if decisions is not None:
-                decision = decisions.get((model_name, field.name))
-                approved = decision is not None and decision.action in admitted and decision.relation_model == field.relation
-                if decision is None and field.relation == model_name:
-                    # Self-parent identity closure is captured without an ordinary
-                    # relationship decision. Matching still requires raw protected
-                    # origins for every parent; an explicit exclusion always wins.
-                    approved = True
-                parent = models.get(field.relation or "")
-                if decision is None and parent is not None and not approved:
-                    parent_name = parent.name
-                    approved = any(
-                        inverse.type == "one2many" and inverse.relation == model_name and inverse.relation_field == field.name
-                        and (saved := decisions.get((parent_name, inverse.name))) is not None
-                        and saved.action in admitted and saved.relation_model == model_name
-                        for inverse in parent.fields
-                    )
-                if not approved:
-                    continue
+            if not _reviewed_relationship(model_name, field, models, decisions)[0]:
+                continue
             candidates.append((field.name, field.label))
         result[dataset.dataset_id] = tuple(sorted(candidates))
     return result

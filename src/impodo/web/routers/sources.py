@@ -42,6 +42,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import FormData
 
 from impodo.application.browser_queries import SourceReviewPage
 from impodo.application.data_version.inspection import (
@@ -166,6 +167,30 @@ _LINKED_DATA_CHECK_IN_PROGRESS = (
     "Impodo is already checking linked data for this project. Wait for it to "
     "finish, then refresh."
 )
+
+
+def _additional_capture_filter_rows(form: FormData) -> tuple[tuple[str, str, str], ...]:
+    """Read parallel form controls without dropping an empty field or shifting its value."""
+    fields = form.getlist("additional_filter_field")
+    operators = form.getlist("additional_filter_operator")
+    values = form.getlist("additional_filter_value")
+    if not len(fields) == len(operators) == len(values):
+        raise WorkspaceError("Odoo source filter rows are incomplete")
+    result: list[tuple[str, str, str]] = []
+    for field, operator, value in zip(fields, operators, values, strict=True):
+        if not isinstance(field, str) or not isinstance(operator, str) or not isinstance(value, str):
+            raise WorkspaceError("Odoo source filter input is invalid")
+        result.append((field, operator, value))
+    return tuple(result)
+
+
+def _capture_filter_row_view(field: str, operator: str, value: str, max_bytes: int) -> dict[str, str]:
+    """Keep bounded rejected inputs private to the response being rendered."""
+    return {
+        "filter_field": field,
+        "filter_operator": operator,
+        "filter_value": value if len(value) <= max_bytes and len(value.encode("utf-8")) <= max_bytes else "",
+    }
 
 
 class _WorkspaceOperationGate:
@@ -741,6 +766,10 @@ def build_sources_router(context: WebContext) -> APIRouter:
                 "page_size",
                 "filter_field",
                 "filter_value",
+                "filter_operator",
+                "additional_filter_field",
+                "additional_filter_operator",
+                "additional_filter_value",
                 "remove_filter",
                 "linked_only",
             },
@@ -757,6 +786,8 @@ def build_sources_router(context: WebContext) -> APIRouter:
                 page_size=_text(form, "page_size"),
                 filter_field=_text(form, "filter_field"),
                 filter_value=_text(form, "filter_value"),
+                filter_operator=_text(form, "filter_operator"),
+                additional_filters=_additional_capture_filter_rows(form),
                 remove_filter=bool(_text(form, "remove_filter")),
                 linked_only=bool(_text(form, "linked_only")),
                 actor=actor,
@@ -831,6 +862,7 @@ def build_sources_router(context: WebContext) -> APIRouter:
                     context.queries.get(workspace_id),
                     error=error_message,
                     status_code=422,
+                    submitted_capture_form=form,
                 )
 
             return await run_page_read(render_error)
@@ -2313,6 +2345,7 @@ def _render_odoo_capture_selection(
     access_refresh_required: bool = False,
     linked_records_unavailable: OdooSourceCaptureLinkedRecordsUnavailable | None = None,
     omission_review_token: str | None = None,
+    submitted_capture_form: FormData | None = None,
 ):
     """Render current Odoo capture choices, credential state, and history.
 
@@ -2505,7 +2538,11 @@ def _render_odoo_capture_selection(
         and (field.type != "one2many" or field.relation in linked_models)
     )
     has_linked_only = bool(linked_models)
-    requested_model = request.query_params.get("model", "").strip()
+    requested_model = (
+        _text(submitted_capture_form, "model")
+        if submitted_capture_form is not None
+        else request.query_params.get("model", "").strip()
+    )
     named_issue_model_names = frozenset(guided_capture_issue_by_model)
     default_issue_model = next(
         (item.name for item in models if item.name in named_issue_model_names),
@@ -2583,6 +2620,34 @@ def _render_odoo_capture_selection(
             else ""
         )
     )
+    submitted_choices = None
+    if (
+        submitted_capture_form is not None
+        and selected_model is not None
+        and selected_model.name == requested_model
+    ):
+        selected_field_names = frozenset(_texts(submitted_capture_form, "field_names"))
+        dataset_name_default = _text(submitted_capture_form, "dataset_name")[:63]
+        policy = _display_capture_policy(schema)
+        try:
+            additional_rows = _additional_capture_filter_rows(submitted_capture_form)
+        except WorkspaceError:
+            additional_rows = ()
+        submitted_choices = {
+            **_capture_filter_row_view(
+                _text(submitted_capture_form, "filter_field"),
+                _text(submitted_capture_form, "filter_operator"),
+                _text(submitted_capture_form, "filter_value"),
+                policy.max_filter_bytes,
+            ),
+            "page_size": _text(submitted_capture_form, "page_size"),
+            "additional_filter_rows": tuple(
+                _capture_filter_row_view(field, operator, value, policy.max_filter_bytes)
+                for field, operator, value in additional_rows[:policy.max_filter_clauses - 1]
+            ),
+            "remove_filter": bool(_text(submitted_capture_form, "remove_filter")),
+            "include_archived": bool(_text(submitted_capture_form, "include_archived")),
+        }
     current_plan_error = (
         capture_plan_errors.get(current.model) if current is not None else None
     )
@@ -2620,7 +2685,10 @@ def _render_odoo_capture_selection(
         and schema.read_context_hash
         and read_credential_matches_schema
     )
-    edit_capture_plan = request.query_params.get("edit", "").strip() == "1"
+    edit_capture_plan = (
+        submitted_capture_form is not None
+        or request.query_params.get("edit", "").strip() == "1"
+    )
     show_capture_plan_editor = bool(
         not plans_complete or capture_plan_errors or edit_capture_plan
     )
@@ -2699,6 +2767,7 @@ def _render_odoo_capture_selection(
         selected_model=selected_model,
         fields=fields,
         filter_fields=filter_fields,
+        submitted_capture_choices=submitted_choices,
         selected_field_names=selected_field_names,
         dataset_name_default=dataset_name_default,
         current=current,

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from tests.support.paths import REPOSITORY_ROOT
-
 from dataclasses import fields, replace
 from datetime import datetime, timedelta, timezone
 import json
@@ -79,7 +77,6 @@ from impodo.application.workspace.access import WorkspaceAccessContext, Workspac
 from impodo.domain.workspace.errors import WorkspaceError
 
 
-ROOT = REPOSITORY_ROOT
 HASHES = tuple("sha256:" + digit * 64 for digit in "123456789abcdef")
 
 
@@ -110,8 +107,7 @@ class _WorkspaceLineageRepository:
 
 class OdooProvenanceTests(unittest.TestCase):
     def setUp(self) -> None:
-        (ROOT / ".tmp").mkdir(exist_ok=True)
-        self.temporary = tempfile.TemporaryDirectory(dir=ROOT / ".tmp")
+        self.temporary = tempfile.TemporaryDirectory()
         self.database = DuckDbWorkspaceDatabase(self.temporary.name)
         self.workspace_states = WorkspaceStateRepository(self.database)
         derived = DerivedEntityRepository(self.database)
@@ -259,6 +255,15 @@ class OdooProvenanceTests(unittest.TestCase):
         header, restored_batches = decoded or (None, ())
         self.assertEqual(header, OdooCaptureOriginHeader(high_water_id=99))
         self.assertEqual(restored_batches, batches)
+        with patch.object(self.repository, "get_currents", wraps=self.repository.get_currents) as manifests:
+            bulk = self.service.read_current_origins_by_dataset(
+                self.workspace_state.workspace_id, actor=LOCAL_ACTOR,
+                dataset_ids=(manifest.dataset_id, "uncaptured-dataset"),
+                now=self.now + timedelta(hours=1),
+            )
+        self.assertEqual(bulk, {manifest.dataset_id: batches})
+        manifests.assert_called_once_with(self.workspace_state.workspace_id)
+
         self.assertEqual(
             self.service.history(self.workspace_state.workspace_id, actor=LOCAL_ACTOR),
             (manifest,),
@@ -557,6 +562,15 @@ class OdooProvenanceTests(unittest.TestCase):
                 self.workspace_state.workspace_id,
                 actor=unauthorized,
             )
+        with (
+            patch.object(self.repository, "get_currents") as reads,
+            self.assertRaises(PermissionError),
+        ):
+            self.service.read_current_origins_by_dataset(
+                self.workspace_state.workspace_id, actor=unauthorized, dataset_ids=("dataset",),
+            )
+        reads.assert_not_called()
+
 
     def test_project_key_deletion_makes_retained_ciphertext_unreadable(self) -> None:
         self._publish(self._batches())

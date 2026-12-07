@@ -21,7 +21,14 @@ from impodo.domain.odoo_provenance import (
     OdooRelationshipOriginColumn,
 )
 from impodo.domain.odoo_relationship_scope import OdooRelationshipScope
+from impodo.domain.odoo_restore import RestoreFieldRule
+from impodo.domain.odoo_saved_data import (
+    MAX_SAVED_ODOO_CONFIG_BYTES,
+    RetiredSavedOdooArchiveError,
+    canonical_saved_odoo_config,
+)
 from impodo.domain.odoo_source_capture import validate_odoo_capture_selection_reference
+from impodo.domain.project.foundation import required_text
 from impodo.domain.run.setup import OdooConnectionMode, validate_odoo_base_url
 from impodo.domain.serialization import canonical_json, content_hash
 from impodo.domain.shared.models import target_identity_hash
@@ -32,6 +39,13 @@ from impodo.domain.workspace.contracts import (
     SourceSelection,
 )
 from impodo.domain.workspace.errors import WorkspaceError
+from impodo.domain.workspace.transfer_identity_aliases import (
+    DestinationIdentityAliasRule,
+)
+
+ARCHIVE_METADATA_VERSION = 2
+MAX_ARCHIVE_METADATA_BYTES = 8 * 1024 * 1024
+MAX_ARCHIVE_PROFILES = 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +63,125 @@ class OdooArchiveDataset:
 
 
 @dataclass(frozen=True, slots=True)
+class OdooArchiveRestoreChoices:
+    """Carry portable choices without a credential, approval or old profile ID."""
+
+    label: str
+    connection_mode: str
+    base_url: str
+    database: str
+    company_name: str
+    settings_json: str
+    aliases: tuple[DestinationIdentityAliasRule, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        """Transport raw rules only inside the encrypted package."""
+        return {
+            "label": self.label,
+            "connection_mode": self.connection_mode,
+            "base_url": self.base_url,
+            "database": self.database,
+            "company_name": self.company_name,
+            "settings": json.loads(self.settings_json),
+            "aliases": [rule.to_dict() for rule in self.aliases],
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> OdooArchiveRestoreChoices:
+        """Require closed, portable settings before admitting imported owners."""
+        item = _object(
+            value,
+            {
+                "label",
+                "connection_mode",
+                "base_url",
+                "database",
+                "company_name",
+                "settings",
+                "aliases",
+            },
+        )
+        mode = OdooConnectionMode(item["connection_mode"])
+        settings = _object(item["settings"], {"keys", "scopes", "rules", "defaults"})
+        encoded = canonical_saved_odoo_config(canonical_json(settings))
+        _validate_restore_settings(settings)
+        raw_aliases = _list(item["aliases"])
+        if len(raw_aliases) > 100 or (
+            raw_aliases
+            and len(encoded.encode("utf-8")) > MAX_SAVED_ODOO_CONFIG_BYTES - 384
+        ):
+            raise WorkspaceError(
+                "Saved Odoo archive reference mapping metadata exceeds its size limit"
+            )
+        aliases = tuple(
+            DestinationIdentityAliasRule.from_dict(raw) for raw in raw_aliases
+        )
+        if (
+            aliases != tuple(sorted(aliases, key=lambda rule: rule.model))
+            or len({rule.model for rule in aliases}) != len(aliases)
+            or any(
+                tuple(settings["keys"].get(rule.model, ())) != rule.key_fields
+                or settings["scopes"].get(rule.model)
+                for rule in aliases
+            )
+        ):
+            raise WorkspaceError(
+                "Saved Odoo archive reference mappings do not match their identifiers"
+            )
+        return cls(
+            required_text(item["label"], "label", maximum=300),
+            mode.value,
+            validate_odoo_base_url(item["base_url"], mode),
+            required_text(item["database"], "database", maximum=300),
+            required_text(item["company_name"], "company_name", maximum=300),
+            encoded,
+            aliases,
+        )
+
+
+def _validate_restore_settings(settings: dict[str, Any]) -> None:
+    """Validate only the bounded settings the shared restore compiler consumes."""
+    for kind in ("keys", "scopes", "rules", "defaults"):
+        data = settings[kind]
+        if (
+            not isinstance(data, dict)
+            or len(data) > 100
+            or any(not isinstance(model, str) or not model.strip() for model in data)
+        ):
+            raise WorkspaceError("Saved Odoo archive restore settings are invalid")
+    for kind, maximum in (("keys", 3), ("scopes", 1)):
+        for fields in settings[kind].values():
+            names = _list(fields)
+            if (
+                len(names) > maximum
+                or any(not isinstance(name, str) or not name.strip() for name in names)
+                or len(set(names)) != len(names)
+            ):
+                raise WorkspaceError("Saved Odoo archive matching fields are invalid")
+    for fields in settings["rules"].values():
+        rules = tuple(RestoreFieldRule.from_dict(raw) for raw in _list(fields))
+        if len({rule.source_field for rule in rules}) != len(rules):
+            raise WorkspaceError("Saved Odoo archive field policies are ambiguous")
+    for fields in settings["defaults"].values():
+        if not isinstance(fields, dict):
+            raise WorkspaceError("Saved Odoo archive required values are invalid")
+        for field, raw in fields.items():
+            default = _object(raw, {"provider", "value"})
+            provider, value = default["provider"], default["value"]
+            if (
+                not isinstance(field, str)
+                or not field.strip()
+                or (provider == "odoo_default" and value is not None)
+                or (
+                    provider == "fixed_value"
+                    and type(value) not in {str, bool, int, float}
+                )
+                or provider not in {"odoo_default", "fixed_value"}
+            ):
+                raise WorkspaceError("Saved Odoo archive required values are invalid")
+
+
+@dataclass(frozen=True, slots=True)
 class OdooArchivePayload:
     """Keep historical source provenance separate from new local ownership."""
 
@@ -63,6 +196,7 @@ class OdooArchivePayload:
     scope: OdooRelationshipScope | None
     source_selection: SourceSelection
     datasets: tuple[OdooArchiveDataset, ...]
+    restore_profiles: tuple[OdooArchiveRestoreChoices, ...]
 
 
 def encode_origins(
@@ -152,10 +286,17 @@ def decode_payload(
     metadata: bytes, member_paths: dict[str, Path]
 ) -> OdooArchivePayload:
     """Validate all semantic model coverage before creating imported owners."""
-    if len(metadata) > 8 * 1024 * 1024:
+    if len(metadata) > MAX_ARCHIVE_METADATA_BYTES:
         raise WorkspaceError("Saved Odoo metadata exceeds its supported size")
+    raw_metadata = json.loads(metadata, object_pairs_hook=_unique)
+    if (
+        not isinstance(raw_metadata, dict)
+        or type(raw_metadata.get("format_version")) is not int
+        or raw_metadata.get("format_version") != ARCHIVE_METADATA_VERSION
+    ):
+        raise RetiredSavedOdooArchiveError()
     payload = _object(
-        json.loads(metadata, object_pairs_hook=_unique),
+        raw_metadata,
         {
             "format_version",
             "label",
@@ -169,9 +310,10 @@ def decode_payload(
             "scope",
             "source_selection",
             "datasets",
+            "restore_profiles",
         },
     )
-    if payload["format_version"] != 1 or type(payload["all_fields"]) is not bool:
+    if type(payload["all_fields"]) is not bool:
         raise WorkspaceError("Saved Odoo archive metadata version is invalid")
     schema = OdooSchemaCatalog.from_json(payload["schema"])
     company = OdooCompanySelection.from_json(payload["company"])
@@ -285,6 +427,12 @@ def decode_payload(
     ):
         raise WorkspaceError("Saved Odoo archive has unexpected or missing models")
     _relationships(tuple(datasets))
+    raw_profiles = _list(payload["restore_profiles"])
+    if len(raw_profiles) > MAX_ARCHIVE_PROFILES:
+        raise WorkspaceError("Saved Odoo archive exceeds its destination profile limit")
+    restore_profiles = tuple(
+        OdooArchiveRestoreChoices.from_dict(item) for item in raw_profiles
+    )
     if (
         not isinstance(payload["label"], str)
         or not payload["label"].strip()
@@ -306,6 +454,7 @@ def decode_payload(
         scope,
         source,
         tuple(datasets),
+        restore_profiles,
     )
 
 

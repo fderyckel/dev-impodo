@@ -501,8 +501,10 @@ class SavedOdooDataBrowserTests(ProjectSetupBrowserTestCase):
         definition, _version, _company = self._capture()
         archive = self.context.saved_odoo_archive
         paths = []
+        included_profiles = []
 
-        def export(_project, _saved, _version, *, destination, password, actor):
+        def export(_project, _saved, _version, *, destination, password, actor, include_profiles):
+            included_profiles.append(include_profiles)
             self.assertEqual(password, "fictional-package-password")
             destination.write_bytes(b"encrypted package")
             paths.append(destination)
@@ -520,11 +522,20 @@ class SavedOdooDataBrowserTests(ProjectSetupBrowserTestCase):
                 {
                     "csrf_token": self.csrf,
                     "package_password": "fictional-package-password",
+                    "include_destination_profiles": "yes",
                 },
             )
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.content, b"encrypted package")
         self.assertFalse(paths[-1].exists())
+        with patch.object(archive, "export_version", side_effect=export):
+            response = self._post(
+                f"{self._url(definition)}/{definition.saved_data_id}/versions/1/download",
+                {"csrf_token": self.csrf, "package_password": "fictional-package-password"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertFalse(paths[-1].exists())
+        self.assertEqual(included_profiles, [True, False])
         with patch.object(archive, "import_version", side_effect=ingest):
             response = self.client.post(
                 f"{self._url(definition)}/import",

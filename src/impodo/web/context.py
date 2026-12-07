@@ -27,6 +27,9 @@ from impodo.application.destination_matching_service import (
 )
 from impodo.application.odoo_database_binding_service import OdooDatabaseBindingService
 from impodo.application.odoo_saved_data_archive import OdooSavedDataArchiveService
+from impodo.application.odoo_saved_data_comparison import (
+    SavedOdooVersionComparisonService,
+)
 from impodo.application.odoo_saved_data_jobs import SavedOdooDataJobManager
 from impodo.application.odoo_saved_data_service import SavedOdooDataService
 from impodo.application.project.ports import ScopedMigrationProjectQuery
@@ -352,6 +355,7 @@ class WebContext:
     saved_odoo_data: SavedOdooDataService | None = None
     saved_odoo_jobs: SavedOdooDataJobManager | None = None
     saved_odoo_archive: OdooSavedDataArchiveService | None = None
+    saved_odoo_version_comparison: SavedOdooVersionComparisonService | None = None
     preflight_read_workers: int = 1
 
     @property

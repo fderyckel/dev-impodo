@@ -5,11 +5,17 @@ from __future__ import annotations
 import json
 import unittest
 from dataclasses import replace
+from datetime import UTC, datetime
 from hashlib import sha256
 from itertools import product
+from uuid import uuid4
 
 from impodo.adapters.odoo.connectors import Json2Config, Json2ReadConnector
 from impodo.domain.odoo.company import OdooCompanySelection
+from impodo.domain.odoo.company_mapping import (
+    OdooCompanyMappingPair,
+    OdooReviewedCompanyMapping,
+)
 from impodo.domain.odoo.company_transfer import (
     OdooAccountRootCode,
     OdooCompanyTransferScopeError,
@@ -21,6 +27,13 @@ from impodo.domain.odoo.contracts import (
     ConnectorConfigurationError,
     ConnectorIncompleteResultError,
 )
+from impodo.domain.odoo.source_company_scope import OdooSourceCompanyScope
+from impodo.domain.odoo_database_binding import (
+    OdooDatabaseBinding,
+    OdooDatabaseBindingRole,
+)
+from impodo.domain.serialization import content_hash
+from impodo.domain.shared.access import ActorIdentity
 from impodo.domain.shared.models import FieldMetadata, canonical_json_bytes
 
 
@@ -38,7 +51,7 @@ class CompanyTransferAccessTests(unittest.TestCase):
     def connector(
         self, *, version="20.0", mode="REMOTE", companies=(3, 7, 9),
         hierarchy=None, rechecked_companies=None, changed_groups=False, context=None,
-        scoped_hierarchy=False, changed_selected_hierarchy=False,
+        scoped_hierarchy=False, changed_selected_hierarchy=False, database="fictional",
     ):
         rows = hierarchy if hierarchy is not None else [
             _company_row(3, "North", None, 3),
@@ -89,7 +102,7 @@ class CompanyTransferAccessTests(unittest.TestCase):
         return Json2ReadConnector(
             Json2Config(
                 base_url="http://127.0.0.1:18069" if mode == "LOCAL" else "https://odoo.example.test",
-                database="fictional",
+                database=database,
                 api_key="fictional-key",
                 connection_mode=mode,
                 context=context or {},
@@ -168,6 +181,85 @@ class CompanyTransferAccessTests(unittest.TestCase):
                 self.assertEqual(choice.selected.context.allowed_company_ids, (7, 3, 9))
                 self.assertEqual(choice.selected.identity.context_hash, discovery.identity.context_hash)
                 self.assertEqual(calls[-1][1]["context"]["allowed_company_ids"], [7, 3, 9])
+
+    def test_reviewed_company_mapping_binds_distinct_verified_contexts(self):
+        for version, mode in product(("19.0", "20.0"), ("LOCAL", "REMOTE")):
+            with self.subTest(version=version, mode=mode):
+                source, _ = self.connector(version=version, mode=mode, scoped_hierarchy=True)
+                destination, _ = self.connector(
+                    version=version, mode=mode, companies=(4, 8, 10),
+                    database="fictional_destination", scoped_hierarchy=True,
+                    hierarchy=[_company_row(4, "New North", None, 4),
+                               _company_row(8, "New South", None, 8),
+                               _company_row(10, "New branch", 4, 4)],
+                )
+                source_choice = source.verify_company_transfer_choice(
+                    source.get_company_transfer_access(), (3, 7, 9),
+                )
+                destination_choice = destination.verify_company_transfer_choice(
+                    destination.get_company_transfer_access(), (4, 8, 10),
+                )
+                scope = OdooSourceCompanyScope(
+                    str(uuid4()), str(uuid4()), content_hash("source_generation"), source_choice,
+                )
+                binding = OdooDatabaseBinding(
+                    str(uuid4()), scope.project_id, "fictional_organization",
+                    OdooDatabaseBindingRole.DESTINATION, destination_choice.database_scope_hash,
+                    content_hash("destination_generation"), ActorIdentity("local", "operator", "Operator"),
+                    datetime.now(UTC), str(uuid4()),
+                )
+                pairs = tuple(OdooCompanyMappingPair(*pair) for pair in ((9, 10), (3, 4), (7, 8)))
+                mapping = OdooReviewedCompanyMapping(scope, binding, destination_choice, pairs)
+                self.assertEqual(mapping.pairs, tuple(sorted(pairs)))
+                self.assertEqual(mapping.content_hash, replace(mapping, pairs=tuple(reversed(pairs))).content_hash)
+                self.assertNotIn("New North", repr(mapping))
+                rechecked = destination.verify_company_transfer_choice(
+                    destination.get_company_transfer_access(), (4, 8, 10),
+                )
+                mapping.require_current(scope, binding, rechecked)
+                for bad_pairs in (pairs[:-1], (pairs[0], pairs[1], pairs[1]),
+                                  (pairs[0], pairs[1], OdooCompanyMappingPair(7, 4)),
+                                  (pairs[0], OdooCompanyMappingPair(3, 8), OdooCompanyMappingPair(7, 4)),
+                                  (OdooCompanyMappingPair(9, 8), pairs[1], OdooCompanyMappingPair(7, 10))):
+                    with self.assertRaises(OdooCompanyTransferScopeError):
+                        replace(mapping, pairs=bad_pairs)
+                with self.assertRaisesRegex(OdooCompanyTransferScopeError, "separate compatible"):
+                    replace(mapping, destination_choice=source_choice,
+                            destination_binding=replace(binding, scope_hash=source_choice.database_scope_hash))
+                other_major = 20 if version == "19.0" else 19
+                incompatible_choice = replace(
+                    destination_choice,
+                    discovery=replace(destination_choice.discovery, odoo_major=other_major),
+                    selected=replace(destination_choice.selected, odoo_major=other_major),
+                )
+                with self.assertRaisesRegex(OdooCompanyTransferScopeError, "separate compatible"):
+                    replace(mapping, destination_choice=incompatible_choice)
+                source_branch = source.verify_company_transfer_choice(
+                    source.get_company_transfer_access(), (9,),
+                )
+                destination_branch = destination.verify_company_transfer_choice(
+                    destination.get_company_transfer_access(), (10,),
+                )
+                branch = OdooReviewedCompanyMapping(
+                    replace(scope, choice=source_branch), binding, destination_branch,
+                    (OdooCompanyMappingPair(9, 10),),
+                )
+                self.assertNotEqual(branch.content_hash, mapping.content_hash)
+                with self.assertRaisesRegex(OdooCompanyTransferScopeError, "mapping changed"):
+                    mapping.require_current(scope, replace(binding, generation_hash=content_hash("reset")), rechecked)
+                with self.assertRaisesRegex(OdooCompanyTransferScopeError, "mapping changed"):
+                    mapping.require_current(replace(scope, generation_hash=content_hash("source_reset")), binding, rechecked)
+                changed_permission = replace(
+                    rechecked,
+                    discovery=replace(rechecked.discovery, identity=replace(
+                        rechecked.discovery.identity, permission_hash=content_hash("new_permissions"),
+                    )),
+                    selected=replace(rechecked.selected, identity=replace(
+                        rechecked.selected.identity, permission_hash=content_hash("new_permissions"),
+                    )),
+                )
+                with self.assertRaisesRegex(OdooCompanyTransferScopeError, "mapping changed"):
+                    mapping.require_current(scope, binding, changed_permission)
 
     def test_selected_hierarchy_drift_or_stale_presented_choices_are_rejected(self):
         connector, _ = self.connector(

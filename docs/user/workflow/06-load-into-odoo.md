@@ -135,22 +135,25 @@ Leave **All records** selected only when the complete identifier is unique
 across that record type.
 
 For a hierarchy within one record type, choose its parent relationship under
-**Match within**. Select **Reuse existing destination records only**, or the
-existing-reference outcome appropriate to the related-data decision. Keep all
-captured records and ancestors. An optional **Additional hierarchy scope**
+**Match within**. Select **Reuse existing destination records only** if every
+record already exists, or **Reuse existing; create missing hierarchy records**
+to prepare missing records. Impodo keeps all captured records and ancestors.
+An optional **Additional hierarchy scope**
 must be explicitly blank for every hierarchy record. For example, Impodo
 requires Odoo 20 shared Product Categories to have no company assignment.
-Each complete hierarchy identity must match exactly once in the destination.
-Impodo can then use those matched records in links from other transferred data
-without changing the hierarchy. If a node or ancestor is missing, prepare the
-hierarchy separately before checking again. Odoo 19's standard Product Category
-uses the qualified stored complete path.
+Impodo reuses each unique destination match unchanged. For example, if `Europe`
+and its child `Belgium` are missing, Impodo prepares the minimum identity and
+required values for `Europe` first, then `Belgium`, then any records linked to
+them. Review any required values before approving the transfer. Ambiguous
+identities stop matching. Existing records are never updated by this hierarchy
+policy. Odoo 19's standard Product Category uses the qualified stored complete
+path. This choice applies to an ordinary transfer, not a saved-data restore.
 
 For records matched within a parent, **Put this source record aside** is not
 available for identity issues. Correct the identifier or parent choice and
 recapture changed source data when needed. **Rows to use** remains available
 for direct scopes when you deliberately want to restrict the transfer population;
-keep every captured row for an existing recursive hierarchy.
+keep every captured row for a recursive hierarchy.
 
 Choosing **Match within** a Company does not map that source company to a
 differently identified destination company. The company must be found using

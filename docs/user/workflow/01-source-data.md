@@ -329,9 +329,17 @@ includes the record if it becomes readable again. Required links and other
 unreviewed missing records still stop capture. Capture alone does not authorize
 recreating records in another Odoo instance.
 
-The root filter currently matches one direct field by exact value. Editing
-other plan choices keeps a saved filter. Enter a new field and value to replace
-it, or choose **Remove the saved root filter** to remove it. Related record
+To limit the records downloaded, choose a **Root record filter (optional)**
+and a **Match rule**. Use **Equals** for one exact value, **Is one of** for a
+list of exact values (one per line, up to 100), or a date or time comparison.
+Select **Add another filter** to require additional conditions. For example,
+you can select products by internal reference and require a creation
+date on or after a given day. Impodo includes only records that satisfy all the
+conditions. Choose a different eligible field for each of up to eight filters.
+
+Editing other plan choices keeps the saved filters. Enter a new filter group
+to replace all of them, or choose **Remove the saved root filter** to remove
+them. Related record
 types kept by a relationship receive automatic linked-only plans; they do not
 become main record types. Impodo follows only reviewed links, up to four steps.
 The Advanced interface groups only compatible fields while retaining a

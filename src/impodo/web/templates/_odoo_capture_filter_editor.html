@@ -1,0 +1,43 @@
+{% macro filter_controls(row, prefix='', first=false) %}
+  <div class="form-grid compact-grid">
+    <label>
+      {% if first %}Root record filter (optional){% else %}Field{% endif %}
+      <select name="{{ prefix }}filter_field">
+        <option value="">{% if not first %}Choose another field{% elif current and (current.protected_filter_artifact_hash or current.filter_clauses) %}Keep saved root filter{% else %}No root filter{% endif %}</option>
+        {% for field in filter_fields %}
+          <option value="{{ field.name }}" {% if row and row.filter_field == field.name %}selected{% endif %}>{{ field.label }} ({{ field.name }})</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>
+      Match rule
+      <select name="{{ prefix }}filter_operator">
+        {% for code, label in [('EQUALS', 'Equals'), ('IN_SET', 'Is one of'), ('ON_OR_AFTER', 'On or after (date/time)'), ('AFTER', 'After (date/time)'), ('ON_OR_BEFORE', 'On or before (date/time)'), ('BEFORE', 'Before (date/time)')] %}
+          <option value="{{ code }}" {% if row and row.filter_operator == code %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+  </div>
+  <label>
+    Filter value(s)
+    <textarea name="{{ prefix }}filter_value" rows="2" maxlength="{{ capture_policy.max_filter_bytes }}" autocomplete="off" placeholder="Enter a value">{{ row.filter_value if row else '' }}</textarea>
+  </label>
+{% endmacro %}
+{% macro extra_filter_row(row) %}
+  <fieldset data-capture-extra-filter-row>
+    <legend>Also match</legend>
+    {{ filter_controls(row, 'additional_') }}
+    <button class="button action compact" type="button" data-remove-capture-filter>Remove</button>
+  </fieldset>
+{% endmacro %}
+<div data-capture-filter-controls data-max-extra-filters="{{ capture_policy.max_filter_clauses - 1 }}">
+  {{ filter_controls(submitted_capture_choices, first=true) }}
+  <p class="muted">For “Is one of”, enter one value per line (up to {{ capture_policy.max_filter_set_members }}). Use true/false, Odoo selection codes, YYYY-MM-DD, or YYYY-MM-DD HH:MM:SS (UTC) as appropriate.</p>
+  <div data-capture-extra-filter-rows>
+    {% if submitted_capture_choices %}
+      {% for row in submitted_capture_choices.additional_filter_rows %}{{ extra_filter_row(row) }}{% endfor %}
+    {% endif %}
+  </div>
+  <template data-capture-filter-template>{{ extra_filter_row(none) }}</template>
+  <button class="button action compact" type="button" data-add-capture-filter hidden>Add another filter</button>
+</div>

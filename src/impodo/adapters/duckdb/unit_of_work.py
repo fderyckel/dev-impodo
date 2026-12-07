@@ -149,6 +149,7 @@ class DuckDbConnectionFactory:
         threads: str | None = None,
         preserve_insertion_order: bool | None = None,
         enable_external_access: bool | None = None,
+        disable_temporary_storage: bool = False,
     ) -> Iterator[duckdb.DuckDBPyConnection]:
         """Close each connection on exit, retaining only scoped database owners."""
 
@@ -163,6 +164,8 @@ class DuckDbConnectionFactory:
             ).casefold()
         if enable_external_access is not None:
             config["enable_external_access"] = str(enable_external_access).casefold()
+        if disable_temporary_storage:
+            config["temp_directory"] = ""
         retained = getattr(_read_databases, "connections", None)
         if retained is None:
             connection = self._connect_with_lock_wait(path, config)

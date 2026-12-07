@@ -90,6 +90,57 @@ test("first entry highlights the first unfinished file and keeps navigation supp
   assert.equal(page.forms[0].controls[0][1], "1");
 });
 
+test("adding optional Odoo filters is bounded and removing a row keeps its peers", () => {
+  const first = element(), add = element(), rows = element(), controls = element();
+  first.value = "";
+  add.hidden = true;
+  rows.children = [];
+  rows.appendChild = (row) => rows.children.push(row);
+  Object.defineProperty(rows, "lastElementChild", { get: () => rows.children.at(-1) });
+  const template = {
+    content: { cloneNode: () => {
+      const row = element(), select = element(), remove = element();
+      row.querySelector = () => select;
+      row.remove = () => rows.children.splice(rows.children.indexOf(row), 1);
+      remove.closest = () => row;
+      row.trigger = { closest: () => remove };
+      return row;
+    } },
+  };
+  controls.dataset.maxExtraFilters = "7";
+  controls.querySelector = (selector) => ({
+    '[name="filter_field"]': first,
+    "[data-capture-extra-filter-rows]": rows,
+    "[data-capture-filter-template]": template,
+    "[data-add-capture-filter]": add,
+  })[selector] || null;
+  const form = element(), document = element();
+  form.querySelector = (selector) => selector === "[data-capture-filter-controls]" ? controls : null;
+  document.querySelector = () => null;
+  document.querySelectorAll = (selector) => selector === "[data-capture-plan-form]" ? [form] : [];
+  const window = { addEventListener() {} };
+  vm.runInNewContext(script("source-workflow.js"), { window, document });
+  document.fire("DOMContentLoaded");
+  assert.equal(add.hidden, false);
+  assert.equal(add.disabled, true);
+  add.fire("click");
+  assert.equal(rows.children.length, 0);
+  first.value = "code";
+  first.fire("change");
+  for (let i = 0; i < 8; i++) add.fire("click");
+  assert.equal(rows.children.length, 7);
+  assert.equal(add.disabled, true);
+  assert.equal(rows.lastElementChild.querySelector().focused, true);
+  const survivor = rows.children[0];
+  survivor.querySelector().value = "date";
+  rows.fire("click", { target: rows.children[1].trigger });
+  assert.equal(rows.children.length, 6);
+  assert.equal(rows.children[0], survivor);
+  assert.equal(survivor.querySelector().value, "date");
+  assert.equal(add.disabled, false);
+  assert.equal(add.focused, true);
+});
+
 test("confirmation advances to the remaining file, then to saving the tables", () => {
   const remaining = sourcePage([true, false]);
   assert.equal(remaining.next(), remaining.cards[1].confirm);

@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import json
 import unittest
+from dataclasses import replace
+
+import polars as pl
 from datetime import date
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
+from unittest.mock import patch
 
+from impodo.adapters.artifacts.local_store import LocalArtifactStore
 from impodo.adapters.duckdb.migration_foundation_database import (
     MigrationFoundationDatabase,
 )
@@ -23,12 +28,14 @@ from impodo.adapters.duckdb.request_timing import collect_duckdb_request_timings
 from impodo.adapters.odoo.company_scoped_capture import Json2CompanyScopedCapture
 from impodo.adapters.odoo.connectors import Json2Config, Json2ReadConnector
 from impodo.adapters.protected_evidence.credential_vault import MemorySecretStore
+from impodo.adapters.protected_odoo_company_capture import ProtectedOdooCompanyCaptureStore
 from impodo.adapters.protected_odoo_source_company_scope import (
     ProtectedOdooSourceCompanyScopeStore,
 )
 from impodo.adapters.protected_project_evidence_store import (
     ProtectedProjectEvidenceStore,
 )
+from impodo.application.data_version.company_capture_publication import CompanyCapturePublicationService
 from impodo.application.data_version.company_scoped_capture import (
     CompanyScopedCaptureService,
 )
@@ -47,6 +54,7 @@ from impodo.application.project.service import MigrationProjectService
 from impodo.application.run.service import MigrationRunService
 from impodo.application.workspace.access import WorkspaceAccessService
 from impodo.application.workspace.service import MigrationWorkspaceService
+from impodo.domain.odoo.company_capture_manifest import COMPANY_CAPTURE_MANIFEST_KEY, OdooCompanyCaptureManifest
 from impodo.domain.odoo.company_scoped_capture import OdooCompanyCaptureSelection
 from impodo.domain.odoo.company_transfer import (
     OdooCompanyTransferScopeError,
@@ -62,7 +70,7 @@ from impodo.domain.odoo_source_capture import (
     OdooSourceCaptureConsistencyError,
     OdooSourceCaptureLimitError,
 )
-from impodo.domain.project.foundation import MigrationConflictError, utc_now
+from impodo.domain.project.foundation import MigrationConflictError, MigrationFoundationError, utc_now
 from impodo.domain.shared.access import LOCAL_ACTOR, CapabilityAuthorizationPolicy
 from impodo.web.composition.page_reads import run_local_operation_sync
 from tests.support.database_probe import count_duckdb_statements
@@ -493,12 +501,16 @@ class CompanyScopedCaptureTests(unittest.TestCase):
             ),
             expected_generation_hash=generation.generation_hash,
         )
+        self.test_evidence_root = root
+        self.test_artifacts = LocalArtifactStore(root)
+        project_evidence = ProtectedProjectEvidenceStore(root, MemorySecretStore())
+        self.test_observations = ProtectedOdooCompanyCaptureStore(project_evidence)
         scope_service = DataVersionOdooCompanyScopeService(
             packages,
             access,
             binding_service,
             ProtectedOdooSourceCompanyScopeStore(
-                ProtectedProjectEvidenceStore(root, MemorySecretStore())
+                project_evidence
             ),
             local_operation=run_local_operation_sync,
         )
@@ -513,6 +525,204 @@ class CompanyScopedCaptureTests(unittest.TestCase):
             repository,
             draft,
         )
+
+    def test_publish_unique_shared_and_protected_values_reopen_both_majors_and_modes(self):
+        for version, mode in product(("19.0", "20.0"), ("LOCAL", "REMOTE")):
+            with self.subTest(version=version, mode=mode):
+                fake, scopes, captures, binding, repository, draft = self.fixture(version=version, mode=mode)
+                gateway = fake.gateway()
+                plan = captures.prepare(binding, gateway, selection=ACCOUNT_SELECTION, actor=LOCAL_ACTOR, expected_package_revision=draft.revision)
+                publisher = CompanyCapturePublicationService(scopes, captures, self.test_artifacts, self.test_observations)
+                with count_duckdb_statements() as sql, collect_duckdb_request_timings() as timings:
+                    published = publisher.publish(binding, gateway, (plan,), actor=LOCAL_ACTOR)
+                self.assertLessEqual(timings.connection_count, 16)
+                self.assertLessEqual(timings.schema_check_count, 16)
+                self.assertLessEqual(len(sql), 220)
+                self.assertEqual(published.revision, draft.revision + 1)
+                # Reopen the actual persisted package and authenticate the protected pages.
+                reopened = repository.get_source_package(draft.data_version_id)
+                self.assertEqual(reopened, published)
+                dataset, = reopened.datasets
+                manifest = OdooCompanyCaptureManifest.from_dict(dataset.manifest[COMPANY_CAPTURE_MANIFEST_KEY])
+                self.assertEqual(dataset.row_count, 4)
+                self.assertEqual(manifest.context_row_counts, (4, 2, 3, 2))
+                facts = tuple(self.test_observations.read(manifest))
+                self.assertEqual(len(facts), 11)
+                self.assertEqual([fact.record_id for fact in facts if fact.company_id is None], [101, 102, 103, 104])
+                values = [{"company": fact.company_id, **dict(fact.values)} for fact in facts if fact.record_id == 101 and fact.company_id is not None]
+                self.assertEqual(values, [{"company": 3, "code": "400000"}, {"company": 7, "code": "411000"}, {"company": 9, "code": "400000"}])
+                self.assertEqual(dict(facts[0].relationships)["company_ids"], (3, 7))
+                blank = next(fact for fact in facts if fact.record_id == 104 and fact.company_id == 7)
+                self.assertIsNone(dict(blank.values)["code"])
+                manifest_json = json.dumps(dataset.manifest)
+                self.assertNotIn("400000", manifest_json)
+                self.assertNotIn("Trade receivables", manifest_json)
+                with self.test_artifacts.materialize_source_snapshot(draft.data_version_id, dataset.snapshot_storage_key, expected_sha256=manifest.snapshot_artifact_hash) as path:
+                    shared = pl.read_parquet(path)
+                self.assertEqual(shared.height, 4)
+                self.assertEqual(tuple(column.source_name for column in dataset.columns), ("account_type", "active", "name"))
+                self.assertEqual(shared["v_000002"].to_list(), ["True", "True", "False", "True"])
+                self.assertEqual(fake.value_reads, {(3, 7, 9): 3, (3,): 3, (7,): 3, (9,): 3})
+                with self.assertRaisesRegex(MigrationFoundationError, "group-aware"):
+                    dataset.to_mapping_dataset()
+                with self.assertRaisesRegex(MigrationFoundationError, "multi-company"):
+                    reopened.require_acceptance_ready()
+                # Both the unique snapshot and protected observations are immutable.
+                self.assertNotIn("400000", "".join(path.read_bytes().decode("latin-1") for path in self.test_evidence_root.rglob("*.ipe")))
+                protected_page = next(self.test_evidence_root.rglob("odoo-company-observations/*.ipe"))
+                protected_page.write_bytes(b"changed")
+                with self.assertRaisesRegex(MigrationFoundationError, "unavailable or changed"):
+                    tuple(self.test_observations.read(manifest))
+
+    def test_complete_model_set_is_atomic_and_prior_pointer_survives_failed_refresh(self):
+        fake, scopes, captures, binding, repository, draft = self.fixture()
+        custom = _global_fixture("20.0", "REMOTE")
+        gateways = {fake.model: fake.gateway(), custom.model: custom.gateway()}
+
+        class GatewaySet:
+            def recheck_scope(self, *args, **kwargs):
+                for gateway in gateways.values():
+                    gateway.recheck_scope(*args, **kwargs)
+
+            def probe_context(self, scope, selection, context, **kwargs):
+                return gateways[selection.model].probe_context(scope, selection, context, **kwargs)
+
+            def count_matching(self, request, *args, **kwargs):
+                return gateways[request.model].count_matching(request, *args, **kwargs)
+
+            def open_capture(self, request, *args, **kwargs):
+                return gateways[request.model].open_capture(request, *args, **kwargs)
+
+        gateway = GatewaySet()
+        select_custom = OdooCompanyCaptureSelection(custom.model, ("contextual_value",))
+        def plans(package):
+            return tuple(captures.prepare(binding, gateway, selection=selection, actor=LOCAL_ACTOR, expected_package_revision=package.revision) for selection in (ACCOUNT_SELECTION, select_custom))
+
+        publisher = CompanyCapturePublicationService(scopes, captures, self.test_artifacts, self.test_observations)
+        first_plans = plans(draft)
+        published = publisher.publish(binding, gateway, first_plans, actor=LOCAL_ACTOR)
+        self.assertEqual(len(published.datasets), 2)
+        manifests = tuple(OdooCompanyCaptureManifest.from_dict(dataset.manifest[COMPANY_CAPTURE_MANIFEST_KEY]) for dataset in published.datasets)
+        self.assertEqual({manifest.capture_set_hash for manifest in manifests}, {manifests[0].capture_set_hash})
+        custom_manifest = next(manifest for manifest in manifests if manifest.model == custom.model)
+        self.assertTrue(custom_manifest.internal_anchor)
+        custom_facts = tuple(self.test_observations.read(custom_manifest))
+        self.assertEqual([dict(fact.values)["contextual_value"] for fact in custom_facts if fact.company_id is not None], ["North", None, "Branch"])
+        with self.assertRaisesRegex(MigrationFoundationError, "incomplete or stale"):
+            replace(published, datasets=published.datasets[:1])
+        # Stale reviewed plans fail before any replacement; a failed refresh
+        # does not clear the last complete source package pointer.
+        with self.assertRaises(MigrationConflictError):
+            publisher.publish(binding, gateway, first_plans, actor=LOCAL_ACTOR)
+        second_plans = plans(published)
+        previous_snapshots = self.test_artifacts.source_snapshot_inventory_bytes(draft.data_version_id)
+        previous_protected = self.test_observations.inventory_bytes(draft.project_id)
+        # Drift only after the first full model capture, once all immutable
+        # candidates have been emitted. The set-wide recheck rejects it.
+        baseline_reads = sum(fake.value_reads.values())
+        def drift():
+            if sum(fake.value_reads.values()) > baseline_reads + 8:
+                fake.failure = "root"
+        fake.on_value = drift
+        with self.assertRaises(OdooSourceCaptureConsistencyError):
+            publisher.publish(binding, gateway, second_plans, actor=LOCAL_ACTOR)
+        self.assertEqual(repository.get_source_package(draft.data_version_id), published)
+        self.assertEqual(self.test_artifacts.source_snapshot_inventory_bytes(draft.data_version_id), previous_snapshots)
+        self.assertEqual(self.test_observations.inventory_bytes(draft.project_id), previous_protected)
+        fake.on_value = None
+        fake.failure = ""
+        with self.assertRaises(OdooSourceCaptureCancelled):
+            publisher.publish(binding, gateway, second_plans, actor=LOCAL_ACTOR, cancellation=lambda: True)
+        self.assertEqual(repository.get_source_package(draft.data_version_id), published)
+        # Retry after failure produces one new complete pointer, with no stale
+        # records or pages from the rejected attempt in the published manifest.
+        retry = publisher.publish(binding, gateway, second_plans, actor=LOCAL_ACTOR)
+        self.assertEqual(retry.revision, published.revision + 1)
+        self.assertEqual(repository.get_source_package(draft.data_version_id), retry)
+
+    def test_losing_cas_compensates_only_its_attempt_and_lost_reply_retains_winner(self):
+        fake, scopes, captures, binding, repository, draft = self.fixture()
+        gateway = fake.gateway()
+        plan = captures.prepare(binding, gateway, selection=ACCOUNT_SELECTION, actor=LOCAL_ACTOR, expected_package_revision=draft.revision)
+        publisher = CompanyCapturePublicationService(scopes, captures, self.test_artifacts, self.test_observations)
+        original_publish = scopes.publish_capture_set
+        winner = None
+        in_winner = False
+
+        def race(*args, **kwargs):
+            nonlocal winner, in_winner
+            if in_winner:
+                return original_publish(*args, **kwargs)
+            in_winner = True
+            winner = publisher.publish(binding, gateway, (plan,), actor=LOCAL_ACTOR)
+            raise MigrationConflictError("Competing candidate won CAS")
+
+        with patch.object(scopes, "publish_capture_set", side_effect=race):
+            with self.assertRaises(MigrationConflictError):
+                publisher.publish(binding, gateway, (plan,), actor=LOCAL_ACTOR)
+        self.assertEqual(repository.get_source_package(draft.data_version_id), winner)
+        dataset, = winner.datasets
+        manifest = OdooCompanyCaptureManifest.from_dict(dataset.manifest[COMPANY_CAPTURE_MANIFEST_KEY])
+        self.assertEqual(self.test_observations.inventory_bytes(draft.project_id), sum(page.size_bytes for page in manifest.pages))
+        self.assertEqual(self.test_artifacts.source_snapshot_inventory_bytes(draft.data_version_id), self.test_artifacts.source_snapshot_size(draft.data_version_id, dataset.snapshot_storage_key))
+        self.assertEqual(len(tuple(self.test_observations.read(manifest))), 11)
+        new_plan = captures.prepare(binding, gateway, selection=ACCOUNT_SELECTION, actor=LOCAL_ACTOR, expected_package_revision=winner.revision)
+        def lost_reply(*args, **kwargs):
+            original_publish(*args, **kwargs)
+            raise RuntimeError("Lost publication reply")
+        with patch.object(scopes, "publish_capture_set", side_effect=lost_reply):
+            with self.assertRaisesRegex(RuntimeError, "Lost publication reply"):
+                publisher.publish(binding, gateway, (new_plan,), actor=LOCAL_ACTOR)
+        reopened = repository.get_source_package(draft.data_version_id)
+        self.assertEqual(reopened.revision, winner.revision + 1)
+        dataset, = reopened.datasets
+        manifest = OdooCompanyCaptureManifest.from_dict(dataset.manifest[COMPANY_CAPTURE_MANIFEST_KEY])
+        self.assertEqual(len(tuple(self.test_observations.read(manifest))), 11)
+        with self.test_artifacts.materialize_source_snapshot(draft.data_version_id, dataset.snapshot_storage_key, expected_sha256=manifest.snapshot_artifact_hash) as path:
+            self.assertEqual(pl.read_parquet(path).height, 4)
+
+    def test_protected_publication_pages_and_empty_singleton_scope(self):
+        def large_custom(version, mode):
+            fake = _global_fixture(version, mode)
+            fake.rows = {
+                context: [_row(index + 1000, name=f"Shared {index}", factor=0.0, contextual_value=False if context == (7,) else "Scoped") for index in range(501)]
+                for context in fake.rows
+            }
+            return fake
+        fake, scopes, captures, binding, repository, draft = self.fixture(fake_factory=large_custom)
+        gateway = fake.gateway()
+        selection = OdooCompanyCaptureSelection(fake.model, ("name", "factor", "contextual_value"))
+        plan = captures.prepare(binding, gateway, selection=selection, actor=LOCAL_ACTOR, expected_package_revision=draft.revision)
+        publisher = CompanyCapturePublicationService(scopes, captures, self.test_artifacts, self.test_observations)
+        with count_duckdb_statements() as sql, collect_duckdb_request_timings() as timings:
+            publisher.publish(binding, gateway, (plan,), actor=LOCAL_ACTOR)
+        self.assertLessEqual(timings.connection_count, 16)
+        self.assertLessEqual(timings.schema_check_count, 16)
+        self.assertLessEqual(len(sql), 220)
+        dataset, = repository.get_source_package(draft.data_version_id).datasets
+        manifest = OdooCompanyCaptureManifest.from_dict(dataset.manifest[COMPANY_CAPTURE_MANIFEST_KEY])
+        self.assertEqual(manifest.context_row_counts, (501, 501, 501, 501))
+        self.assertEqual(tuple(page.row_count for page in manifest.pages), (500, 500, 500, 500, 4))
+        facts = tuple(self.test_observations.read(manifest))
+        self.assertEqual(len(facts), 2004)
+        self.assertEqual((facts[0].record_id, facts[-1].record_id), (1000, 1500))
+        self.assertIsNone(dict(facts[-2].values)["contextual_value"])
+        def empty_custom(version, mode):
+            fixture = _global_fixture(version, mode)
+            fixture.rows[(3,)] = []
+            return fixture
+        empty, scopes, captures, binding, repository, draft = self.fixture(ids=(3,), fake_factory=empty_custom)
+        gateway = empty.gateway()
+        plan = captures.prepare(binding, gateway, selection=selection, actor=LOCAL_ACTOR, expected_package_revision=draft.revision)
+        publisher = CompanyCapturePublicationService(scopes, captures, self.test_artifacts, self.test_observations)
+        published = publisher.publish(binding, gateway, (plan,), actor=LOCAL_ACTOR)
+        dataset, = published.datasets
+        manifest = OdooCompanyCaptureManifest.from_dict(dataset.manifest[COMPANY_CAPTURE_MANIFEST_KEY])
+        self.assertEqual(dataset.row_count, 0)
+        self.assertEqual(manifest.context_row_counts, (0,))
+        self.assertEqual(tuple(self.test_observations.read(manifest)), ())
+        with self.test_artifacts.materialize_source_snapshot(draft.data_version_id, dataset.snapshot_storage_key, expected_sha256=manifest.snapshot_artifact_hash) as path:
+            self.assertEqual(pl.read_parquet(path).height, 0)
 
     def test_accounts_capture_distinct_records_and_context_observations_on_both_versions(
         self,

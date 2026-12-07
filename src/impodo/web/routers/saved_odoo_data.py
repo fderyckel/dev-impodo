@@ -27,6 +27,7 @@ from impodo.application.destination_matching_service import (
     destination_match_scope_candidates,
 )
 from impodo.application.odoo_saved_data_jobs import SavedOdooActionError
+from impodo.application.odoo_saved_data_retention import saved_version_retention_impact
 from impodo.application.odoo_saved_data_service import SavedOdooDataService
 from impodo.domain.odoo_relationship_scope import OdooRelationshipCaptureAction
 from impodo.domain.odoo_restore import (
@@ -35,7 +36,11 @@ from impodo.domain.odoo_restore import (
     RestoreValuePolicy,
     compile_odoo_restore,
 )
-from impodo.domain.odoo_saved_data import SavedOdooRestoreProfile
+from impodo.domain.odoo_saved_data import (
+    RetiredSavedOdooArchiveError,
+    SavedOdooRestoreProfile,
+    saved_identity_alias_rule_owner,
+)
 from impodo.domain.project.foundation import (
     MigrationFoundationError,
     require_uuid,
@@ -56,7 +61,6 @@ from impodo.web.composition.saved_odoo_data import (
 )
 from impodo.web.composition.saved_odoo_restore import (
     restore_saved_odoo_data,
-    saved_identity_alias_rule_owner,
     saved_identity_alias_rules,
 )
 from impodo.web.context import WebContext
@@ -855,6 +859,46 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
         )
         return RedirectResponse(_location(project_id, definition.saved_data_id), 303)
 
+    @router.get("/projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/compare")
+    async def compare_saved_data(request: Request, project_id: str, saved_data_id: str, version_number: int):
+        require_session(request)
+        if version_number < 1:
+            raise HTTPException(422, "Choose a valid saved version")
+        comparison_service = context.saved_odoo_version_comparison
+        if comparison_service is None:
+            raise HTTPException(503, "Saved version comparison is unavailable in this deployment")
+
+        def compare_page():
+            project = _visible_project(request, context, project_id)
+            actor = request_identity(request, context.identity_resolver).actor
+            comparison = comparison_service.compare_previous(
+                project.project_id, saved_data_id, version_number, actor=actor,
+            )
+            return _render(request, "saved_odoo_data/comparison.html", project=project,
+                saved_data_id=saved_data_id, comparison=comparison)
+
+        return await run_page_read(compare_page)
+
+    @router.get("/projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/retention")
+    async def saved_data_retention(
+        request: Request, project_id: str, saved_data_id: str, version_number: int,
+    ):
+        require_session(request)
+        if version_number < 1:
+            raise HTTPException(422, "Choose a valid saved version")
+
+        def retention_page():
+            project = _visible_project(request, context, project_id)
+            actor = request_identity(request, context.identity_resolver).actor
+            impact = saved_version_retention_impact(
+                _service(context), project.project_id, saved_data_id, version_number,
+                actor=actor,
+            )
+            return _render(request, "saved_odoo_data/retention.html", project=project,
+                           saved_data_id=saved_data_id, impact=impact)
+
+        return await run_page_read(retention_page)
+
     @router.post("/projects/{project_id}/saved-odoo-data/{saved_data_id}/update")
     async def update_saved_data(request: Request, project_id: str, saved_data_id: str):
         form = await request.form()
@@ -1087,7 +1131,10 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
         request: Request, project_id: str, saved_data_id: str, version_number: int
     ):
         form = await request.form()
-        _singleton_form(request, form, {"csrf_token", "package_password"})
+        _singleton_form(request, form, {"csrf_token", "package_password", "include_destination_profiles"})
+        include = _text(form, "include_destination_profiles")
+        if include not in {"", "yes"}:
+            raise HTTPException(422, "Invalid saved destination package choice")
         await run_page_read(_visible_project, request, context, project_id)
         archive = context.saved_odoo_archive
         if archive is None:
@@ -1105,6 +1152,7 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
                 destination=destination,
                 password=_text(form, "package_password"),
                 actor=actor,
+                include_profiles=include == "yes",
             )
             response = FileResponse(
                 path,
@@ -1119,7 +1167,9 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
                 page, request, project_id, selected=saved_data_id
             )
             values["error"] = (
-                "The saved package could not be created. Check its password and retained data, then try again."
+                "The saved package could not be created. Check its password and retained data, or uncheck saved destinations to download only the source records."
+                if include == "yes"
+                else "The saved package could not be created. Check its password and retained data, then try again."
             )
             return await run_page_read(_render_page, request, values, status_code=422)
         finally:
@@ -1140,8 +1190,10 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
         upload = form.get("package_file")
         if not isinstance(upload, UploadFile):
             raise HTTPException(422, "Choose a saved Odoo data package")
-        for capability in (Capability.SOURCE_CONFIGURE, Capability.DATA_VERSION_CREATE):
-            context.authorization.require(actor, capability, project_id=project_id)
+        def authorize_import():
+            for capability in (Capability.SOURCE_CONFIGURE, Capability.DATA_VERSION_CREATE):
+                context.authorization.require(actor, capability, project_id=project_id)
+        await run_local_operation(authorize_import)
         try:
             with _temporary() as directory:
                 path = Path(directory) / "upload.impodo"
@@ -1164,10 +1216,11 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
                     password=_text(form, "package_password"),
                     actor=actor,
                 )
-        except _SAFE_ERRORS:
+        except _SAFE_ERRORS as error:
             values = await run_page_read(page, request, project_id)
             values["error"] = (
-                "The saved package could not be opened. Check its password and use a complete package downloaded from Impodo."
+                str(error) if isinstance(error, RetiredSavedOdooArchiveError)
+                else "The saved package could not be opened. Check its password and use a complete package downloaded from Impodo."
             )
             return await run_page_read(_render_page, request, values, status_code=422)
         finally:

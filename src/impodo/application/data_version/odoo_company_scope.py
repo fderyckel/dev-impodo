@@ -8,6 +8,7 @@ from typing import Protocol
 from impodo.application.data_version.source_packages import (
     DataVersionSourcePackage,
     DataVersionSourcePackageService,
+    SourcePackageDataset,
     SourcePackageOrigin,
     SourcePackageState,
 )
@@ -19,6 +20,10 @@ from impodo.application.shared.local_operations import (
 from impodo.application.workspace.access import (
     WorkspaceAccessService,
     bind_workspace_access_context,
+)
+from impodo.domain.odoo.company_capture_manifest import (
+    COMPANY_CAPTURE_MANIFEST_KEY,
+    OdooCompanyCaptureManifest,
 )
 from impodo.domain.odoo.company_transfer import OdooVerifiedCompanyChoice
 from impodo.domain.odoo.source_company_scope import (
@@ -174,11 +179,12 @@ class DataVersionOdooCompanyScopeService:
         *,
         expected_package_revision: int,
         actor: Actor,
+        publish: bool = False,
     ) -> OdooCompanyCaptureAdmission:
         """Authorize the current protected choice before any remote capture work."""
         expected_package_revision = require_revision(expected_package_revision)
         package = self._run_local(
-            lambda: self._capture_package(binding, expected_package_revision, actor)
+            lambda: self._capture_package(binding, expected_package_revision, actor, publish=publish)
         )
         reference = package.odoo_company_scope
         if reference is None:
@@ -193,7 +199,7 @@ class DataVersionOdooCompanyScopeService:
         ):
             raise MigrationConflictError("The source company authority changed. Review the source again.")
         admission = OdooCompanyCaptureAdmission(scope, reference, package.revision)
-        self.assert_capture_current(binding, admission, actor=actor)
+        self.assert_capture_current(binding, admission, actor=actor, publish=publish)
         return admission
 
     def assert_capture_current(
@@ -202,15 +208,25 @@ class DataVersionOdooCompanyScopeService:
         admission: OdooCompanyCaptureAdmission,
         *,
         actor: Actor,
+        publish: bool = False,
     ) -> None:
         """Discard candidates if the local choice or database authority changed."""
         package = self._run_local(
-            lambda: self._capture_package(binding, admission.package_revision, actor)
+            lambda: self._capture_package(binding, admission.package_revision, actor, publish=publish)
         )
+        self._require_capture_package(binding, admission, package)
+
+    @staticmethod
+    def _require_capture_package(
+        binding: OdooDatabaseBinding,
+        admission: OdooCompanyCaptureAdmission,
+        package: DataVersionSourcePackage,
+    ) -> None:
         if (
             package.project_id != admission.scope.project_id
             or package.data_version_id != admission.scope.data_version_id
             or package.odoo_company_scope != admission.reference
+            or admission.scope.content_hash != admission.reference.logical_hash
             or binding.generation_hash != admission.scope.generation_hash
             or binding.scope_hash != admission.scope.choice.database_scope_hash
         ):
@@ -221,11 +237,15 @@ class DataVersionOdooCompanyScopeService:
         binding: OdooDatabaseBinding,
         expected_package_revision: int,
         actor: Actor,
+        *,
+        publish: bool = False,
     ) -> DataVersionSourcePackage:
         owner = self.access.require(actor, Capability.SOURCE_CAPTURE, workspace_id=binding.workspace_id)
         with bind_workspace_access_context(owner):
             for capability in (Capability.DATA_VERSION_EDIT, Capability.PROTECTED_EVIDENCE_READ):
                 self.access.require(actor, capability, workspace_id=owner.workspace_id)
+            if publish:
+                self.access.require(actor, Capability.PROTECTED_EVIDENCE_MANAGE, workspace_id=owner.workspace_id)
             if binding.role is not OdooDatabaseBindingRole.SOURCE or binding.project_id != owner.project_id:
                 raise MigrationFoundationError("The company choice belongs to another Odoo source.")
             self.bindings.assert_current(binding, actor=actor, capability=Capability.SOURCE_CAPTURE)
@@ -240,6 +260,56 @@ class DataVersionOdooCompanyScopeService:
         ):
             raise MigrationConflictError("The source company choice changed. Review the capture plan again.")
         return package
+
+    def publish_capture_set(
+        self,
+        binding: OdooDatabaseBinding,
+        admission: OdooCompanyCaptureAdmission,
+        datasets: tuple[SourcePackageDataset, ...],
+        *,
+        actor: Actor,
+    ) -> DataVersionSourcePackage:
+        """Promote a complete authenticated candidate set in one local draft CAS."""
+        if not datasets:
+            raise MigrationFoundationError("Choose at least one company capture model")
+
+        def publish() -> DataVersionSourcePackage:
+            current = self._capture_package(
+                binding, admission.package_revision, actor, publish=True,
+            )
+            self._require_capture_package(binding, admission, current)
+            return self.packages.replace_draft(
+                replace(current, revision=current.revision + 1, datasets=datasets, updated_at=utc_now()),
+                actor=actor,
+                expected_package_revision=current.revision,
+            )
+
+        return self._run_local(publish)
+
+    def confirm_unpublished_attempt(
+        self, binding: OdooDatabaseBinding, admission: OdooCompanyCaptureAdmission,
+        publication_id: str, *, actor: Actor,
+    ) -> bool:
+        """Only compensate when the CAS is proven not to have promoted the candidate."""
+        def check() -> bool:
+            owner = self.access.require(actor, Capability.PROTECTED_EVIDENCE_MANAGE, workspace_id=binding.workspace_id)
+            if owner.project_id != admission.scope.project_id or owner.data_version_id != admission.scope.data_version_id:
+                return False
+            current = self.packages.repository.get_source_package(owner.data_version_id)
+            if current is None or current.state is not SourcePackageState.DRAFT:
+                return False
+            if current.revision == admission.package_revision:
+                return True
+            if current.revision != admission.package_revision + 1:
+                # More than one intervening revision cannot establish whether
+                # our candidate was once a successfully promoted capture.
+                return False
+            return not any(
+                OdooCompanyCaptureManifest.from_dict(item.manifest.get(COMPANY_CAPTURE_MANIFEST_KEY)).publication_id == publication_id
+                for item in current.datasets
+            )
+
+        return self._run_local(check)
 
     def read(self, workspace_id: str, *, actor: Actor) -> OdooSourceCompanyScope | None:
         """Read the exact current choice, not a fresh or dynamically broadened list."""

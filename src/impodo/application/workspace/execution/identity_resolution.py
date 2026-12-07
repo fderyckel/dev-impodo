@@ -22,7 +22,60 @@ from impodo.domain.shared.models import (
 )
 from impodo.domain.workspace.errors import WorkspaceError
 
-from .identity_lookups import NestedIdentityLookup
+from .identity_lookups import Domain, NestedIdentityLookup, ReviewedCreateKeys
+
+
+def _reviewed_create_ancestors(
+    rows_by_domain: Mapping[tuple[str, Domain], list[ExecutionRow]],
+    metadata: Mapping[str, ExecutionDataset],
+) -> ReviewedCreateKeys:
+    """Authorize absent branches only for uniquely scheduled incoming rows.
+
+    A portable scope alone supplies no write authority. Each create that uses
+    another create as a scope must already carry the matching incoming field
+    intent, dependency and earlier execution component.
+    """
+    reviewed = {
+        key: rows[0] for key, rows in rows_by_domain.items() if len(rows) == 1
+    }
+    for rows in rows_by_domain.values():
+        for row in rows:
+            dataset = metadata[row.dataset]
+            for field, value in zip(
+                (*dataset.identity_fields, *dataset.scope_fields),
+                (*row.business_identity, *row.business_scope),
+                strict=True,
+            ):
+                if not isinstance(value, BusinessReference):
+                    continue
+                ancestor_domain = identity_domain(
+                    value.target_fields, value.key, value.target_scope_fields, value.scope,
+                )
+                ancestor = reviewed.get((value.model, ancestor_domain))
+                if ancestor is None:
+                    continue
+                if ancestor.schedule_component < 0 or ancestor.schedule_component >= row.schedule_component or not any(
+                    intent.field == field
+                    and intent.action == "SET_VALUE"
+                    and intent.kind == "relation"
+                    and intent.relation_operation == "replace"
+                    and intent.related_model == value.model
+                    and intent.related_identity_fields == value.target_fields
+                    and intent.related_scope_fields == value.target_scope_fields
+                    and not intent.defer_on_create
+                    and not intent.incoming_projection_field
+                    and ancestor.row_id in intent.dependency_row_ids
+                    and isinstance(intent.value, LogicalReference)
+                    and intent.value.origin == "incoming"
+                    and intent.value.dataset == ancestor.dataset
+                    and portable_key(intent.value.key) == portable_key(ancestor.source_identity)
+                    for intent in row.fields
+                ):
+                    raise WorkspaceError(
+                        "An incoming relationship is incomplete",
+                        load_failure_code="LOAD_INCOMING_RELATIONSHIP_INCOMPLETE",
+                    )
+    return frozenset(reviewed)
 
 
 def assert_create_rows_still_absent(
@@ -35,7 +88,8 @@ def assert_create_rows_still_absent(
     nested = NestedIdentityLookup(
         write_rows, metadata, executor.find_ids_many, page_size=MAX_IDENTITY_LOOKUP_KEYS
     )
-    by_model: dict[str, list[tuple[tuple[str, str, Any], ...]]] = {}
+    by_model: dict[str, list[Domain]] = {}
+    rows_by_domain: dict[tuple[str, Domain], list[ExecutionRow]] = {}
     for row in write_rows:
         if row.disposition != "CREATE":
             continue
@@ -47,12 +101,14 @@ def assert_create_rows_still_absent(
             row.business_scope,
         )
         by_model.setdefault(row.target_model, []).append(domain)
+        rows_by_domain.setdefault((row.target_model, domain), []).append(row)
+    reviewed_creates = _reviewed_create_ancestors(rows_by_domain, metadata)
     try:
         for model in sorted(by_model):
             domains = by_model[model]
             for start in range(0, len(domains), MAX_IDENTITY_LOOKUP_KEYS):
                 page = tuple(domains[start : start + MAX_IDENTITY_LOOKUP_KEYS])
-                matches = executor.find_ids_many(model, nested.translate(model, page))
+                matches = nested.find_create_matches(model, page, reviewed_creates=reviewed_creates)
                 if len(matches) != len(page):
                     raise WorkspaceError(
                         "Odoo returned an incomplete create-key check",

@@ -18,7 +18,7 @@
   {% if versions %}
     <div class="table-scroll">
       <table class="data-table">
-        <thead><tr><th scope="col">Version</th><th scope="col">Captured</th><th scope="col">Configuration</th><th scope="col">Models and records</th><th scope="col">Package</th></tr></thead>
+        <thead><tr><th scope="col">Version</th><th scope="col">Captured</th><th scope="col">Configuration</th><th scope="col">Models and records</th><th scope="col">Changes</th><th scope="col">Package</th></tr></thead>
         <tbody>
           {% for version in versions %}
             <tr>
@@ -32,14 +32,21 @@
                 </details>
               </td>
               <td>
+                {% if version.version_number > 1 %}
+                  <a href="/projects/{{ project.project_id }}/saved-odoo-data/{{ definition.saved_data_id }}/versions/{{ version.version_number }}/compare">Compare with previous</a>
+                {% else %}First version{% endif %}
+              </td>
+              <td>
                 <details>
                   <summary>Download protected package</summary>
                   <form method="post" action="/projects/{{ project.project_id }}/saved-odoo-data/{{ definition.saved_data_id }}/versions/{{ version.version_number }}/download">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <label>Package password<input type="password" name="package_password" minlength="8" autocomplete="new-password" required><small>Use at least eight characters. You will need this password to import the package.</small></label>
+                    {% if profiles %}<label class="checkbox"><input type="checkbox" name="include_destination_profiles" value="yes" checked><span>Include saved destinations and reference mappings</span></label>{% endif %}
                     <div class="actions"><button class="button action" type="submit">Download version {{ version.version_number }}</button></div>
                   </form>
                 </details>
+                <a href="/projects/{{ project.project_id }}/saved-odoo-data/{{ definition.saved_data_id }}/versions/{{ version.version_number }}/retention">Retention details</a>
               </td>
             </tr>
           {% endfor %}

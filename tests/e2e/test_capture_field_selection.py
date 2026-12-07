@@ -76,6 +76,16 @@ class CaptureFieldSelectionTests(unittest.TestCase):
                 selected_field_names=["name"],
             )
         )
+        filter_html = (
+            Environment(autoescape=True)
+            .from_string((REPOSITORY_ROOT / "src/impodo/web/templates/_odoo_capture_filter_editor.html").read_text(encoding="utf-8"))
+            .render(
+                current=None,
+                submitted_capture_choices=None,
+                filter_fields=[{"name": "x_filter_code", "label": "Code"}, {"name": "x_due_date", "label": "Date"}],
+                capture_policy={"max_filter_clauses": 8, "max_filter_set_members": 100, "max_filter_bytes": 16384},
+            )
+        )
         styles = "\n".join(
             (STATIC_ROOT / name).read_text(encoding="utf-8")
             for name in (
@@ -103,6 +113,7 @@ class CaptureFieldSelectionTests(unittest.TestCase):
             </form>
             <form id="capture" data-capture-plan-form data-single-submit>
               {advanced_html}
+              {filter_html}
               <label><input type="checkbox" name="include_archived" checked>Include archived</label>
               <label><input type="checkbox" name="remove_filter">Remove saved filter</label>
               {self.fields_html}
@@ -125,6 +136,32 @@ class CaptureFieldSelectionTests(unittest.TestCase):
         return self.page.locator(f"#{form_id}").evaluate(
             'form => new FormData(form).getAll("field_names")'
         )
+
+    def test_add_and_remove_filters_preserve_the_other_predicates(self):
+        add = self.form.get_by_role("button", name="Add another filter")
+        rows = self.form.locator("[data-capture-extra-filter-row]")
+        self.assertTrue(add.is_visible())
+        self.assertTrue(add.is_disabled())
+        self.assertEqual(rows.count(), 0)
+        self.form.locator('[name="filter_field"]').select_option("x_filter_code")
+        self.form.locator('[name="filter_operator"]').select_option("IN_SET")
+        self.form.locator('[name="filter_value"]').fill("A\nB")
+        add.click()
+        self.assertTrue(rows.first.locator("select").first.evaluate("field => field === document.activeElement"))
+        rows.first.locator('[name="additional_filter_field"]').select_option("x_due_date")
+        rows.first.locator('[name="additional_filter_operator"]').select_option("ON_OR_AFTER")
+        rows.first.locator('[name="additional_filter_value"]').fill("2026-12-01")
+        for _ in range(6):
+            add.click()
+        self.assertEqual(rows.count(), 7)
+        self.assertTrue(add.is_disabled())
+        rows.last.get_by_role("button", name="Remove").click()
+        self.assertEqual(rows.count(), 6)
+        self.assertTrue(add.is_enabled())
+        self.assertEqual(self.form.evaluate("form => new FormData(form).get('filter_value')"), "A\nB")
+        self.assertEqual(self.form.evaluate("form => new FormData(form).getAll('additional_filter_value')[0]"), "2026-12-01")
+        self.assertEqual(self.requests, ["GET"])
+        self.assertEqual(self.errors, [])
 
     def test_saved_selection_stays_until_operator_chooses_all_or_clear(self):
         self.assertEqual(self.selected_fields(), ["name"])

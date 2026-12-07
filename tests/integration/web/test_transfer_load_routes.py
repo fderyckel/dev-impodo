@@ -322,6 +322,9 @@ class _Queries:
     def get_odoo_schema_catalog(self, _workspace_id):
         return self.schema
 
+    def get_current_odoo_relationship_scope(self, _workspace_id):
+        return None
+
 
 class _CurrentExecution:
     def __init__(self, run) -> None:

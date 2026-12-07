@@ -77,6 +77,7 @@ class TransferOrderService:
         relation_by_edge: dict[DependencyEdge, DestinationRelationshipMatch] = {}
         incoming_create_by_edge = {}
         edges: list[DependencyEdge] = []
+        models_by_dataset = {item.dataset_id: item for item in models}
         for canonical in canonical_edges:
             if canonical.source is not DependencySource.RELATIONSHIP:
                 continue
@@ -99,9 +100,16 @@ class TransferOrderService:
                 owner_field=canonical.target_field,
                 strength=canonical.strength.value,
             )
-            edges.append(edge)
+            owner = models_by_dataset[relation.dataset_id]
+            if not (
+                owner.hierarchical_identity and owner.dataset_id == relation.related_dataset_id
+                and owner.scope_fields[0] == relation.field_name
+            ):
+                edges.append(edge)
+            # A reviewed recursive identity parent's dependency is between
+            # rows, not a cycle between datasets. The compiler revalidates
+            # the full protected ancestry and its hard row schedule.
             relation_by_edge[edge] = relation
-        models_by_dataset = {item.dataset_id: item for item in models}
         for decision in match_plan.create_field_decisions:
             if (
                 decision.provider_kind != "incoming_reference"

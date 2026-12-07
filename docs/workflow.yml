@@ -249,6 +249,7 @@ stages:
       - tests/domain/recipe/test_source_composition_round_trip.py
       - tests/integration/web/test_file_source_workflow.py
       - tests/integration/web/test_odoo_source_lifecycle.py
+      - tests/integration/web/test_odoo_capture_filter_choices.py
       - tests/integration/web/test_odoo_relationship_review.py
       - tests/integration/web/test_odoo_relationship_capture.py
       - tests/integration/web/test_stage12_page_loading.py
@@ -473,9 +474,11 @@ stages:
       - scripts/capture_matching_rule_screenshots.py::capture_supporting_review
       - scripts/capture_product_supporting_review.py::capture
       - src/impodo/web/routers/saved_odoo_data.py::build_saved_odoo_data_router
+      - src/impodo/application/odoo_saved_data_comparison.py::SavedOdooVersionComparisonService
+      - src/impodo/application/odoo_saved_data_retention.py::saved_version_retention_impact
       - src/impodo/web/composition/saved_odoo_data.py::saved_capture_access
       - src/impodo/web/composition/saved_odoo_restore.py::restore_saved_odoo_data
-      - src/impodo/web/composition/saved_odoo_restore.py::saved_identity_alias_rule_owner
+      - src/impodo/domain/odoo_saved_data.py::saved_identity_alias_rule_owner
       - src/impodo/web/composition/saved_odoo_restore.py::saved_identity_alias_rules
       - src/impodo/application/odoo_saved_data_service.py::SavedOdooDataService
       - src/impodo/application/odoo_saved_data_jobs.py::SavedOdooDataJobManager
@@ -562,6 +565,8 @@ stages:
       - tests/integration/web/test_saved_odoo_archive_lifecycle.py
       - tests/integration/web/test_saved_odoo_data.py
       - tests/integration/web/test_saved_odoo_data_refresh_lifecycle.py
+      - tests/integration/web/test_saved_odoo_version_comparison.py
+      - tests/integration/web/test_saved_odoo_version_retention.py
       - tests/integration/web/test_saved_odoo_restore_flow.py
       - tests/integration/web/test_aliased_saved_restore_flow.py
     contracts:
@@ -1439,6 +1444,8 @@ stages:
       - tests/application/workspace/test_transfer_review.py
       - tests/application/workspace/test_transfer_preflight.py
       - tests/application/workspace/test_transfer_execution.py
+      - tests/application/workspace/test_hierarchy_create_transfer.py
+      - tests/application/workspace/execution/test_create_ancestor_matches.py
       - tests/integration/web/test_odoo_transfer_journey.py
       - tests/integration/web/test_transfer_order_navigation.py
       - tests/integration/web/test_transfer_review_routes.py

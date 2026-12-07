@@ -10,6 +10,7 @@ from typing import Protocol
 
 from impodo.application.data_version.odoo_company_scope import (
     DataVersionOdooCompanyScopeService,
+    OdooCompanyCaptureAdmission,
 )
 from impodo.application.odoo_source_capture_service import OdooSourceCaptureSession
 from impodo.domain.odoo.company_scoped_capture import (
@@ -133,14 +134,11 @@ class CompanyScopedCaptureService:
         *,
         actor: Actor,
         cancellation: CancellationProbe | None = None,
+        admission: OdooCompanyCaptureAdmission | None = None,
     ) -> OdooCompanyScopedCapture:
         """Count first, capture once per context, and independently re-read all facts."""
         require_not_cancelled(cancellation)
-        admission = self._scopes.admit_capture(
-            binding,
-            expected_package_revision=plan.package_revision,
-            actor=actor,
-        )
+        admission = self._admit_plan(binding, plan, actor, admission)
         scope = admission.scope
         plan.require_scope(scope)
         gateway.recheck_scope(scope, cancellation=cancellation)
@@ -206,6 +204,59 @@ class CompanyScopedCaptureService:
             budget.response_bytes,
             budget.normalized_bytes,
         )
+
+
+    def recheck_receipts(
+        self,
+        binding: OdooDatabaseBinding,
+        gateway: CompanyScopedCaptureGateway,
+        plan: OdooCompanyScopedCapturePlan,
+        *,
+        expected_counts: tuple[int, ...],
+        expected_digests: tuple[str, ...],
+        expected_high_water_ids: tuple[int, ...],
+        actor: Actor,
+        cancellation: CancellationProbe | None = None,
+        admission: OdooCompanyCaptureAdmission | None = None,
+    ) -> None:
+        """Recheck a candidate after other models have been read, without retaining rows."""
+        require_not_cancelled(cancellation)
+        admission = self._admit_plan(binding, plan, actor, admission)
+        scope = admission.scope
+        plan.require_scope(scope)
+        gateway.recheck_scope(scope, cancellation=cancellation)
+        _require_proofs(gateway, scope, plan, cancellation)
+        contexts = company_capture_contexts(scope)
+        requests = plan.requests(scope)
+        policy = odoo_source_policy(plan.odoo_major)
+        if policy is None:
+            raise OdooSourceCaptureConsistencyError("The company source policy changed.")
+        counts = _count_contexts(gateway, requests, contexts, policy.max_rows, cancellation)
+        if counts != expected_counts:
+            raise OdooSourceCaptureConsistencyError("Company records changed during capture.")
+        budget = _CaptureBudget(policy.max_snapshot_bytes)
+        for request, context, count, digest, high_water in zip(
+            requests, contexts, counts, expected_digests, expected_high_water_ids, strict=True,
+        ):
+            receipt = _read_context(
+                gateway, request, context, count, budget, consume=None, cancellation=cancellation,
+            )
+            if receipt != _ContextReceipt(digest, high_water):
+                raise OdooSourceCaptureConsistencyError("Company changed during capture. Check the source again.")
+        _require_proofs(gateway, scope, plan, cancellation)
+        gateway.recheck_scope(scope, cancellation=cancellation)
+        self._scopes.assert_capture_current(binding, admission, actor=actor)
+        require_not_cancelled(cancellation)
+
+
+    def _admit_plan(self, binding: OdooDatabaseBinding, plan: OdooCompanyScopedCapturePlan,
+                    actor: Actor, admission: OdooCompanyCaptureAdmission | None) -> OdooCompanyCaptureAdmission:
+        if admission is None:
+            return self._scopes.admit_capture(binding, expected_package_revision=plan.package_revision, actor=actor)
+        if admission.package_revision != plan.package_revision:
+            raise OdooSourceCaptureConsistencyError("Company capture plan revision changed")
+        self._scopes.assert_capture_current(binding, admission, actor=actor)
+        return admission
 
 
 def _probe_contexts(

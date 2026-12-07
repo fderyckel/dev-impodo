@@ -419,7 +419,7 @@
                 Maximum records per Odoo request
                 <select name="page_size">
                   {% for limit in capture_page_sizes %}
-                    <option value="{{ limit }}" {% if current and current.model == selected_model.name and current.page_size == limit %}selected{% elif not current and limit == 100 %}selected{% endif %}>{{ limit }}</option>
+                    <option value="{{ limit }}" {% if submitted_capture_choices %}{% if submitted_capture_choices.page_size == limit|string %}selected{% endif %}{% elif current and current.model == selected_model.name and current.page_size == limit %}selected{% elif not current and limit == 100 %}selected{% endif %}>{{ limit }}</option>
                   {% endfor %}
                 </select>
                 <small>Choose 10 for a constrained demo server, 100 for a cautious default, or 500 for a stronger server. Impodo uses smaller batches if a response is too large, without changing the records or fields included.</small>
@@ -430,27 +430,11 @@
 
           {% if selected_plan_is_root %}
             <p class="notice success"><strong>Main record type.</strong> Impodo keeps this role from the reviewed selection contract. You may optionally limit which matching source records are captured.</p>
-            <div class="form-grid compact-grid">
-              <label>
-                Root record filter (optional)
-                <select name="filter_field">
-                  <option value="">{% if current and (current.protected_filter_artifact_hash or current.filter_clauses) %}Keep saved root filter{% else %}No root filter{% endif %}</option>
-                  {% for field in filter_fields %}
-                    <option value="{{ field.name }}">{{ field.label }} ({{ field.name }})</option>
-                  {% endfor %}
-                </select>
-                <small>Choose one direct Odoo field. Impodo will match its exact value.</small>
-              </label>
-              <label>
-                Exact value
-                <input name="filter_value" maxlength="4096" autocomplete="off" placeholder="Enter a value for the chosen field">
-                <small>For a Boolean field, enter true or false. Use the Odoo code for a selection field.</small>
-              </label>
-            </div>
+            {% include "_odoo_capture_filter_editor.html" %}
             {% if current and (current.protected_filter_artifact_hash or current.filter_clauses) %}
-              <p class="notice warning">This plan has a protected root filter. Saving other changes keeps it. Enter a new field and value to replace it.</p>
+              <p class="notice warning">Saving other changes keeps the protected root filters. Enter a new filter group to replace them.</p>
               <label class="checkbox">
-                <input type="checkbox" name="remove_filter" value="1">
+                <input type="checkbox" name="remove_filter" value="1" {% if submitted_capture_choices and submitted_capture_choices.remove_filter %}checked{% endif %}>
                 Remove the saved root filter
               </label>
             {% endif %}
@@ -487,7 +471,7 @@
 
           {% if selected_plan_is_root %}
             <label class="checkbox">
-              <input type="checkbox" name="include_archived" value="1" {% if current and current.model == selected_model.name and current.filter_policy.value == 'ACTIVE_AND_ARCHIVED_RECORDS' %}checked{% endif %}>
+              <input type="checkbox" name="include_archived" value="1" {% if submitted_capture_choices %}{% if submitted_capture_choices.include_archived %}checked{% endif %}{% elif current and current.model == selected_model.name and current.filter_policy.value == 'ACTIVE_AND_ARCHIVED_RECORDS' %}checked{% endif %}>
               Include archived records as well as active records
             </label>
           {% endif %}

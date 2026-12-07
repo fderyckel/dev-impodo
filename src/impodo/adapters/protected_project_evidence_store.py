@@ -31,6 +31,7 @@ _ARTIFACT_KINDS = frozenset(
         "odoo-source-filters",
         "odoo-discovery-omissions",
         "odoo-source-company-scopes",
+        "odoo-company-observations",
         "destination-create-fields",
         "destination-identity-aliases",
         "destination-identity-alias-rules",
@@ -209,6 +210,34 @@ class ProtectedProjectEvidenceStore:
         if self._hash(encrypted) != expected_artifact_hash:
             raise MigrationCutoverError("Protected Project evidence hash changed")
         return self._decrypt(project_id, storage_key, logical_hash, encrypted)
+
+    def inventory_bytes(self, project_id: str, *, artifact_kind: str) -> int:
+        """Account for retained and orphaned immutable evidence for one kind."""
+        # Validate the same owner/allowed-kind path grammar as ordinary writes.
+        path = self._path(self.artifact_storage_key(
+            project_id, artifact_kind=artifact_kind, artifact_id=project_id,
+            logical_hash="sha256:" + "0" * 64,
+        )).parent
+        return sum(
+            item.stat().st_size for item in (path.iterdir() if path.exists() else ())
+            if item.is_file() and not item.is_symlink()
+        )
+
+    def discard_unpublished_artifact(
+        self, project_id: str, *, artifact_kind: str, artifact_id: str,
+        logical_hash: str, expected_artifact_hash: str,
+    ) -> None:
+        """Delete only a caller-owned unpublished artifact with authenticated bytes."""
+        storage_key = self.artifact_storage_key(
+            project_id, artifact_kind=artifact_kind, artifact_id=artifact_id,
+            logical_hash=logical_hash,
+        )
+        path = self._path(storage_key)
+        if not path.exists():
+            return
+        self.read(project_id, storage_key=storage_key, logical_hash=logical_hash,
+                  expected_artifact_hash=expected_artifact_hash)
+        path.unlink()
 
     def _decrypt(
         self,

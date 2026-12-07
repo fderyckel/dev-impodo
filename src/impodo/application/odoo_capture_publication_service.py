@@ -30,7 +30,7 @@ from impodo.domain.workspace.contracts import (
 )
 from impodo.domain.workspace.errors import WorkspaceError
 
-from ..domain.odoo_capture import OdooCaptureSelection
+from ..domain.odoo_capture import OdooCaptureSelection, odoo_capture_candidate_type
 from ..domain.odoo_provenance import (
     OdooCaptureManifest,
     OdooCaptureOriginHeader,
@@ -214,7 +214,7 @@ class OdooCapturePublicationService:
                             ordinal=index,
                             source_name=projection.name,
                             stable_key=stable_key,
-                            candidate_type=_candidate_type(projection.field_type),
+                            candidate_type=odoo_capture_candidate_type(projection.field_type),
                         )
                         for index, (projection, stable_key) in enumerate(
                             zip(
@@ -522,19 +522,6 @@ def _report_progress(
                 relationship_check_page_count=relationship_check_page_count,
             )
         )
-
-
-def _candidate_type(field_type: str) -> str:
-    return {
-        "boolean": "boolean",
-        "integer": "integer",
-        "float": "decimal",
-        "date": "date",
-        "datetime": "datetime",
-        "char": "string",
-        "selection": "string",
-        "text": "string",
-    }[field_type]
 
 
 def _source_selection(

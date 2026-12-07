@@ -30,10 +30,11 @@ load. Impodo performs the necessary company-specific checks and operations
 behind that review. A successful transfer verifies every selected company,
 rather than merely verifying that Odoo returned a successful write.
 
-**Status:** Implementation has started. The initial local qualification and
+**Status (7 December 2026):** Implementation has started. The initial local qualification and
 read-only company-selection foundation are verified on Odoo 19 and Odoo 20.
 The internal draft company choice also has protected storage and revision
-checks. The multi-company operator journey, persisted capture and coordinated
+checks. The internal model-set publication now retains a complete draft capture.
+The multi-company operator journey, accepted group projection and coordinated
 loads remain planned. This plan extends
 [ordinary Odoo transfer](05-odoo-to-odoo-migration.md) and its
 [shared qualification checklist](32-odoo-transfer-and-restore-checklist.md).
@@ -213,15 +214,55 @@ exception. The draft remained unchanged. The disposable databases and
 trial artifacts were removed; no customer data or existing Odoo service
 was touched.
 
-The candidate is currently internal and in memory. The next increment must
-publish each unique model snapshot and its protected typed columnar
-observations with a scope-bound manifest, then accept the Data version only
-when all required models and contexts are complete and current. Use the
-same publication and acceptance contract throughout. Ordinary single-context
-projection and writing must remain closed until group-aware handling is
-qualified. Real remote and Enterprise qualification, destination matching,
-group writes, recovery, and platform measurements remain open. Do not
-expose an incomplete multi-company browser workflow.
+### Internal model-set publication — 7 December 2026
+
+The [publication service](../../src/impodo/application/data_version/company_capture_publication.py)
+now publishes each reviewed model's unique shared snapshot using the standard
+source snapshot writer. It retains typed company observations in bounded,
+authenticated Parquet pages through the
+[protected observation store](../../src/impodo/adapters/protected_odoo_company_capture.py).
+A [manifest](../../src/impodo/domain/odoo/company_capture_manifest.py) binds
+the model set, source scope, reviewed fields, contexts, row counts and artifact
+hashes to the draft revision. The service rechecks all model receipts before
+replacing the draft pointer. Failed or cancelled attempts discard their own
+unreferenced artifacts; an uncertain committed result preserves its evidence.
+
+The [controlled publication regressions](../../tests/integration/odoo/test_company_scoped_capture.py)
+exercise Odoo 19 and Odoo 20 with local and remote transport, including
+deduplicated accounts, contextual fields on unrelated models, archived rows,
+blank values, relationships, tampering, cancellation, late drift, competing
+publication and a lost response. The single-model publication fixture caps
+local work at 16 database opens, 16 schema checks and 220 SQL statements.
+These are structural fixture ceilings, not live or Windows latency evidence.
+
+The published set remains a draft. A dedicated group acceptance operation
+must authenticate the complete immutable set and persist its generation-bound
+intent before accepting it and enabling group-specific projection. Ordinary
+single-context acceptance, projection and writing remain closed. Real remote
+and Enterprise qualification, destination record matching, group writes,
+recovery and platform measurements remain open. Do not expose an incomplete
+multi-company browser workflow.
+
+### Internal company mapping — 7 December 2026
+
+The first Package 3 prerequisite now validates a complete explicit mapping
+between two independently checked company choices. The
+[mapping contract](../../src/impodo/domain/odoo/company_mapping.py) checks
+that every selected source company has one distinct existing destination
+company. It preserves the selected ancestry and root relationships and binds
+the mapping to the source Data version and destination database generation.
+Changes to either scope, the destination permissions or the company evidence
+require renewed review. A repeated observation of identical destination
+evidence does not change the mapping hash. Numeric IDs are not inferred from
+one database to another and remain in the protected planning path.
+
+The [company access regressions](../../tests/integration/odoo/test_company_transfer_access.py)
+exercise explicit mappings with differently named companies, branch-only
+selection, missing or duplicate assignments, incompatible hierarchy, cross-major rejection
+and stale generations, using controlled JSON-2 transport on both majors and
+both connection modes. This is a transient prerequisite. It does not persist
+a transfer group, approve any business record, establish complete membership,
+or authorize writes. Those responsibilities still belong to Packages 3 and 4.
 
 ## 1. Establish the business meaning
 

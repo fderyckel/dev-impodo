@@ -232,6 +232,25 @@ class LocalArtifactStore:
             raise ArtifactStoreError("Stored source snapshot is missing")
         return path.stat().st_size
 
+    def source_snapshot_inventory_bytes(self, data_version_id: str) -> int:
+        """Account for all retained immutable bytes before admitting a candidate."""
+        root = self._source_snapshot_root(data_version_id, create=True)
+        return sum(
+            path.stat().st_size for path in root.rglob("*.parquet")
+            if path.is_file() and not path.is_symlink()
+        )
+
+    def discard_source_snapshot(
+        self, data_version_id: str, storage_key: str, *, expected_sha256: str,
+    ) -> None:
+        """Discard only the exact attempt-owned snapshot after a refused publication."""
+        path = self._source_snapshot_path(data_version_id, storage_key, create=False)
+        if not path.exists():
+            return
+        if path.is_symlink() or not path.is_file() or _file_sha256(path) != _canonical_sha256(expected_sha256):
+            raise ArtifactStoreError("Unpublished snapshot bytes changed before compensation")
+        path.unlink()
+
     def cleanup_source_snapshots(
         self,
         data_version_id: str,

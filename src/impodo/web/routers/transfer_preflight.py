@@ -28,7 +28,11 @@ from impodo.domain.workspace.workbench import (
 )
 
 from ..composition.identity_aliases import read_destination_identity_aliases
-from ..composition.page_reads import run_page_read
+from ..composition.page_reads import (
+    run_local_operation,
+    run_local_operation_sync,
+    run_page_read,
+)
 from ..context import WebContext
 from ..forms import _revision, _secure_form
 from ..presenters.common import _flash, _render
@@ -172,7 +176,7 @@ def _render_preflight(
 
 def build_transfer_preflight_router(context: WebContext) -> APIRouter:
     router = APIRouter()
-    matching = DestinationMatchingService(context.categorical_coverage)
+    matching = DestinationMatchingService(context.categorical_coverage, local_operation=run_local_operation_sync)
     preflight = TransferPreflightService()
 
     @router.get(
@@ -308,6 +312,7 @@ def build_transfer_preflight_router(context: WebContext) -> APIRouter:
                 )
                 for item in approved_match.model_matches
             )
+            relationship_scope = await run_local_operation(context.queries.get_current_odoo_relationship_scope, workspace_id)
             fresh_match = await run_in_threadpool(
                 matching.check,
                 workspace_state,
@@ -320,6 +325,7 @@ def build_transfer_preflight_router(context: WebContext) -> APIRouter:
                 reader=context.destination_match_reader,
                 recorded_by=actor.identity.display_name,
                 source_origins=source_origins,
+                relationship_scope=relationship_scope,
                 row_inclusion_confirmation_hash=approved_match.row_inclusion_confirmation_hash,
                 excluded_source_rows={
                     item.dataset_id: item.excluded_source_row_numbers

@@ -2,7 +2,7 @@
 
 ## Status and outcome
 
-**Status (2026-12-04):** The bounded transfer engine is implemented. Recorded
+**Status (2026-12-07):** The bounded transfer engine is implemented. Recorded
 live Contact qualification covers Odoo 19 relationships. Odoo 20 scalar
 transfers include interruption and recovery in both LOCAL-to-REMOTE and
 REMOTE-to-LOCAL directions. Broader parent/company identities,
@@ -162,10 +162,17 @@ execution. The shared modules are guarded against literal model dispatch.
 The model-specific native compatibility profiles remain separate from the
 generic matching, compiler, writer and reconciliation paths.
 
-Missing hierarchy records, writes to the hierarchy itself, nonblank additional
-scope and saved restore reuse of this recursive contract remain open. The next
-increment is generic creation of hierarchy records in dependency order, not a
-Category-only extension. Live independent-database qualification remains open.
+The 7 December increment admits missing hierarchy records in an ordinary
+create-only transfer. Impodo keeps existing records unchanged and compiles the
+complete scalar identity and recursive parent relationship into its shared
+row-level dependency schedule. Its [generic hierarchy-create tests](../../tests/application/workspace/test_hierarchy_create_transfer.py)
+cover compound keys, newly created parents and descendants, an unrelated
+dependent model, repeat checks, interruption and original-journal recovery.
+The 24 controlled scenarios cover both majors and both connection modes.
+Tampered identity intents, missing required values, an excluded source row,
+and a newly appeared destination ancestor block the write. Updates to existing
+hierarchy records, nonblank additional scope, saved-restore reuse and live
+independent-database qualification remain open.
 
 The opt-in [Product qualification runner](../../scripts/qualify_odoo_to_odoo_product.py)
 now prepares a fictional shared single-variant Product using separate source fixture
@@ -305,14 +312,19 @@ related record types. The manager reviews the proposal before a complete read.
 - Detect source changes during a multi-model capture and require recapture
   when selected values or relationships cannot be shown consistently.
 
-The capture form now accepts one exact-match direct scalar root filter. Its
-value is stored in an encrypted, selection-bound project artifact, while the
-saved selection carries only the artifact hash. Assessment and capture require
-that artifact. Linked-only capture now derives related IDs inside the protected
-boundary and enforces row, link, and depth limits before promoting the complete
-set. The browser shows model and row counts without exposing source IDs.
-Broader root filters remain to be implemented. Company access is bound to the
-source identity check.
+The capture form now accepts up to eight direct scalar root filters on distinct
+fields. Impodo combines the predicates with AND and admits exact equality,
+sets of exact values and the four date range comparisons under the verified
+major's source policy. Values are stored in an encrypted, selection-bound
+project artifact, while the saved selection carries only its hash. Assessment
+and capture require that artifact. Linked-only capture derives related IDs
+inside the protected boundary and enforces row, link, and depth limits before
+promoting the complete set. The browser shows model and row counts without
+exposing source IDs. Company access is bound to the source identity check.
+The [filter regressions](../../tests/integration/web/test_odoo_capture_filter_choices.py)
+verify exact typed request predicates, protected storage, reopens and rejected
+forms on both majors and both modes. Browser-rendered evidence and ordinary
+rule reuse qualification remain open.
 
 **Historical implementation status (2026-09-23):** The source page first
 presented captured
@@ -664,11 +676,13 @@ choices for saved-data restoration. Verify ordinary migration reuse separately;
 those restore profiles do not establish that every ad hoc transfer can reuse
 the same choices.
 
-Source archives are portable, while destination profiles and protected alias
-rules are currently reused only within their owning installation. Transferring
-those destination choices across installations is unimplemented. After importing
-a source archive elsewhere, create a new destination profile and enter its
-reference aliases again; this is an implementation gap, not only qualification.
+The current encrypted saved-data package can include destination profiles and
+protected alias rules. The receiving installation allocates new local identities
+and encrypts those rules using its own keys. The ordinary transfer engine still
+requires fresh destination checks and approval. Controlled independent import,
+source-off restore and repeat pass on both supported majors and connection
+modes. Joined reset, restart recovery and ordinary ad hoc rule reuse remain
+separate qualification work.
 
 ## Phase 5: qualify model breadth, size, and cutover
 

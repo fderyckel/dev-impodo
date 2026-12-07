@@ -22,6 +22,7 @@ class SavedOdooDataArchivePort(Protocol):
         destination: Path,
         password: str,
         actor: Actor,
+        include_profiles: bool = True,
     ) -> Path: ...
 
     def import_version(
@@ -52,6 +53,7 @@ class OdooSavedDataArchiveService:
         destination: Path,
         password: str,
         actor: Actor,
+        include_profiles: bool = True,
     ) -> Path:
         """Download one version without contacting its original source."""
 
@@ -77,6 +79,7 @@ class OdooSavedDataArchiveService:
             destination=destination,
             password=password,
             actor=actor,
+            include_profiles=include_profiles,
         )
 
     def import_version(
@@ -90,23 +93,27 @@ class OdooSavedDataArchiveService:
         """Validate a package before admitting it to the chosen project."""
 
         project_id = require_uuid(project_id, "project_id")
-        for capability in (
-            Capability.PROJECT_EDIT,
-            Capability.DATA_VERSION_CREATE,
-            Capability.DATA_VERSION_EDIT,
-            Capability.MIGRATION_RUN_CREATE,
-            Capability.MIGRATION_WORKSPACE_CREATE,
-            Capability.MIGRATION_WORKSPACE_EDIT,
-            Capability.PROJECT_REGISTER,
-            Capability.SOURCE_CONFIGURE,
-            Capability.SOURCE_CAPTURE,
-            Capability.SOURCE_SELECT,
-            Capability.SCHEMA_DISCOVER,
-            Capability.PROTECTED_EVIDENCE_MANAGE,
-        ):
-            self.saved_data.authorization.require(
-                actor, capability, project_id=project_id
-            )
+
+        def authorize() -> None:
+            for capability in (
+                Capability.PROJECT_EDIT,
+                Capability.DATA_VERSION_CREATE,
+                Capability.DATA_VERSION_EDIT,
+                Capability.MIGRATION_RUN_CREATE,
+                Capability.MIGRATION_WORKSPACE_CREATE,
+                Capability.MIGRATION_WORKSPACE_EDIT,
+                Capability.PROJECT_REGISTER,
+                Capability.SOURCE_CONFIGURE,
+                Capability.SOURCE_CAPTURE,
+                Capability.SOURCE_SELECT,
+                Capability.SCHEMA_DISCOVER,
+                Capability.PROTECTED_EVIDENCE_MANAGE,
+            ):
+                self.saved_data.authorization.require(
+                    actor, capability, project_id=project_id
+                )
+
+        self.saved_data.local_operation(authorize)
         return self.backend.import_version(
             project_id, path, password=password, actor=actor
         )

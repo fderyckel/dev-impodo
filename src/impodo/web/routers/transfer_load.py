@@ -43,6 +43,7 @@ from impodo.domain.workspace.workbench import (
 )
 
 from ..composition.identity_aliases import read_destination_identity_aliases
+from ..composition.page_reads import run_local_operation, run_local_operation_sync
 from ..context import WebContext
 from ..forms import _revision, _secure_form, _text
 from ..presenters.common import _flash, _render
@@ -329,7 +330,7 @@ def build_transfer_load_router(context: WebContext) -> APIRouter:
     """Build the no-write preparation, explicit confirmation, and load routes."""
 
     router = APIRouter()
-    matching = DestinationMatchingService(context.categorical_coverage)
+    matching = DestinationMatchingService(context.categorical_coverage, local_operation=run_local_operation_sync)
     preflight = TransferPreflightService()
 
     @router.get("/workspaces/{workspace_id}/transfer-load")
@@ -461,6 +462,7 @@ def build_transfer_load_router(context: WebContext) -> APIRouter:
             )
             captured_records = []
 
+            relationship_scope = await run_local_operation(context.queries.get_current_odoo_relationship_scope, workspace_id)
             fresh_match = await run_in_threadpool(
                 matching.check,
                 workspace,
@@ -474,6 +476,7 @@ def build_transfer_load_router(context: WebContext) -> APIRouter:
                 record_snapshot_sink=captured_records.append,
                 recorded_by=actor.identity.display_name,
                 source_origins=source_origins,
+                relationship_scope=relationship_scope,
                 row_inclusion_confirmation_hash=approved_match.row_inclusion_confirmation_hash,
                 excluded_source_rows={
                     item.dataset_id: item.excluded_source_row_numbers

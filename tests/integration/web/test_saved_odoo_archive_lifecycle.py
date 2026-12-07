@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 from dataclasses import replace
+from datetime import UTC, datetime
 from itertools import product
 from pathlib import Path
 from unittest.mock import patch
@@ -23,7 +24,9 @@ from impodo.adapters.protected_evidence.credential_vault import MemorySecretStor
 from impodo.application.odoo_saved_data_archive import OdooSavedDataArchiveService
 from impodo.domain.odoo.company import OdooCompanySelection
 from impodo.domain.odoo_database_binding import OdooDatabaseBindingRole
+from impodo.domain.odoo_saved_data import SavedOdooRestoreProfile
 from impodo.domain.odoo_source_policy import odoo_source_policy_hash
+from impodo.domain.serialization import canonical_json, content_hash
 from impodo.domain.shared.access import AuthorizationError, Capability
 from impodo.domain.shared.models import target_identity_hash
 from impodo.domain.workspace.errors import WorkspaceError
@@ -61,6 +64,7 @@ def _archive(context):
             schemas=context.schema_workspace.schemas,
             provenance=context.odoo_provenance._provenance,
             artifacts=context.sources.artifacts,
+            identity_aliases=context.destination_identity_aliases,
         ),
     )
 
@@ -333,6 +337,79 @@ class SavedOdooArchiveLifecycleTests(ProjectSetupBrowserTestCase):
                 )
                 self.assertFalse(restored.destination_configured)
 
+    def test_source_only_download_does_not_depend_on_stale_destination_mapping(self):
+        definition, version, _ = self._captured_version(19)
+        context = self.app.state.context
+        actor = resolve_local_actor(context)
+        now = datetime.now(UTC)
+        reference = {
+            "rules_id": str(uuid4()),
+            "rules_hash": content_hash("unavailable rules"),
+            "artifact_hash": content_hash("unavailable artifact"),
+            "owner_key": content_hash("earlier source revision"),
+        }
+        profile = SavedOdooRestoreProfile(
+            profile_id=str(uuid4()),
+            project_id=definition.project_id,
+            saved_data_id=definition.saved_data_id,
+            label="Stale destination",
+            revision=1,
+            connection_mode="REMOTE",
+            base_url="https://target.example.test",
+            database="odoo-test",
+            company_name="Destination company",
+            credential_workspace_id=None,
+            settings_json=canonical_json(
+                {"keys": {"res.partner": ["name"]}, "identity_alias_rules": reference}
+            ),
+            created_at=now,
+            updated_at=now,
+        )
+        context.saved_odoo_data.repository.save_restore_profile(
+            profile, expected_revision=None
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaisesRegex(
+                WorkspaceError, "different source or destination"
+            ):
+                _archive(context).export_version(
+                    definition.project_id,
+                    definition.saved_data_id,
+                    version.version_number,
+                    destination=root / "stale.impodo",
+                    password="portable-password",
+                    actor=actor,
+                )
+            with patch.object(
+                context.destination_identity_aliases,
+                "read_rules",
+                side_effect=AssertionError(
+                    "Source-only download must not open destination rules"
+                ),
+            ):
+                path = _archive(context).export_version(
+                    definition.project_id,
+                    definition.saved_data_id,
+                    version.version_number,
+                    destination=root / "source-only.impodo",
+                    password="portable-password",
+                    actor=actor,
+                    include_profiles=False,
+                )
+            decoded = read_saved_odoo_package(
+                path, root / "verified", password="portable-password"
+            )
+            metadata = json.loads(decoded.path("metadata/source.json").read_bytes())
+            self.assertEqual(metadata["restore_profiles"], [])
+            self.assertFalse((root / "stale.impodo").exists())
+        self.assertEqual(
+            context.saved_odoo_data.repository.get_restore_profile(
+                definition.project_id, definition.saved_data_id, profile.profile_id
+            ),
+            profile,
+        )
+
     def test_wrong_password_and_tampering_create_no_data_versions(self):
         definition, version, _publication = self._captured_version(19)
         context = self.app.state.context
@@ -390,6 +467,23 @@ class SavedOdooArchiveLifecycleTests(ProjectSetupBrowserTestCase):
                     password="portable-password",
                     actor=actor,
                 )
+            # A well-authenticated package may still contain malformed choices. Reject
+            # them before creating any source roots, just like altered source evidence.
+            members = {name: member.read_bytes() for name, member in decoded.member_paths}
+            metadata = json.loads(members["metadata/source.json"])
+            metadata["restore_profiles"] = [{"credential_workspace_id": version.workspace_id}]
+            members["metadata/source.json"] = json.dumps(metadata).encode()
+            malformed = root / "malformed-profile.impodo"
+            write_saved_odoo_package(malformed, members, password="portable-password")
+            with self.assertRaisesRegex(WorkspaceError, "metadata is invalid"):
+                facade.import_version(definition.project_id, malformed, password="portable-password", actor=actor)
+            metadata.pop("restore_profiles")
+            metadata["format_version"] = 1
+            members["metadata/source.json"] = json.dumps(metadata).encode()
+            malformed = root / "retired-format.impodo"
+            write_saved_odoo_package(malformed, members, password="portable-password")
+            with self.assertRaisesRegex(WorkspaceError, "retired format"):
+                facade.import_version(definition.project_id, malformed, password="portable-password", actor=actor)
             with self.assertRaises(SavedOdooPackageError):
                 _archive(context).import_version(
                     definition.project_id, path, password="wrong-password", actor=actor

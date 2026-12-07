@@ -103,6 +103,16 @@ class DataVersionSourceArtifactStore(Protocol):
         """Return contained immutable snapshot bytes without rehashing them."""
         ...
 
+    def source_snapshot_inventory_bytes(self, data_version_id: str) -> int:
+        """Count retained immutable snapshot bytes, including unreferenced attempts."""
+        ...
+
+    def discard_source_snapshot(
+        self, data_version_id: str, storage_key: str, *, expected_sha256: str,
+    ) -> None:
+        """Compensate one exact unpublished candidate; never remove a collection."""
+        ...
+
     def cleanup_source_snapshots(
         self,
         data_version_id: str,

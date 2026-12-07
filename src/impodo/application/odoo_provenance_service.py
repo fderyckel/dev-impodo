@@ -297,12 +297,37 @@ class OdooProvenanceService:
         )
         if manifest is None:
             return None
+        return self._decode_current_origin(workspace_id, manifest, context.data_version_id, now=now)
+
+    def read_current_origins_by_dataset(
+        self, workspace_id: str, *, actor: Actor, dataset_ids: Iterable[str],
+        now: datetime | None = None,
+    ) -> dict[str, tuple[OdooOriginBatch, ...]]:
+        """Read requested current manifests once, preserving every sidecar check."""
+        context = self._authorization.require(
+            actor, Capability.PROTECTED_EVIDENCE_READ, workspace_id=workspace_id,
+        )
+        requested = set(dataset_ids)
+        observed_at = now or datetime.now(UTC)
+        return {
+            manifest.dataset_id: self._decode_current_origin(
+                workspace_id, manifest, context.data_version_id, now=observed_at,
+            )[1]
+            for manifest in self._provenance.get_currents(workspace_id)
+            if manifest.dataset_id in requested
+        }
+
+    def _decode_current_origin(
+        self, workspace_id: str, manifest: OdooCaptureManifest, data_version_id: str,
+        *, now: datetime | None,
+    ) -> tuple[OdooCaptureOriginHeader, tuple[OdooOriginBatch, ...]]:
+        """Keep retention, binding, integrity and key checks common to both reads."""
         current_time = now or datetime.now(UTC)
         if current_time.tzinfo is None:
             raise WorkspaceError("Odoo retention time must be timezone-aware")
         if manifest.retention_until <= current_time and not (
             self.retained_data_version is not None
-            and self.retained_data_version(context.data_version_id)
+            and self.retained_data_version(data_version_id)
         ):
             raise WorkspaceError("Protected Odoo provenance has expired")
         encrypted = self._provenance.read_encrypted(workspace_id, manifest)
@@ -312,7 +337,7 @@ class OdooProvenanceService:
             expected_logical_hash=manifest.provenance_logical_hash,
             expected_artifact_hash=manifest.provenance_sha256,
             expected_row_count=manifest.row_count,
-            key=self._data_version_key(context.data_version_id, create=False),
+            key=self._data_version_key(data_version_id, create=False),
         )
 
     def _current_selections(

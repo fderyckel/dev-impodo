@@ -20,6 +20,7 @@ from impodo.domain.workspace.errors import WorkspaceError
 
 Domain = tuple[tuple[str, str, Any], ...]
 Lookup = Callable[[str, Sequence[Domain]], tuple[tuple[int, ...], ...]]
+ReviewedCreateKeys = frozenset[tuple[str, Domain]]
 
 
 class NestedIdentityLookup:
@@ -83,6 +84,61 @@ class NestedIdentityLookup:
     def translate(self, model: str, domains: Sequence[Domain]) -> tuple[Domain, ...]:
         """Replace only reviewed ancestor paths with exact, uniquely resolved IDs."""
 
+        translated = self._translate(model, domains, frozenset())
+        if any(domain is None for domain in translated):
+            raise AssertionError("Strict ancestor translation cannot contain an absent branch")
+        return tuple(domain for domain in translated if domain is not None)
+
+    def find_create_matches(
+        self, model: str, domains: Sequence[Domain], *, reviewed_creates: ReviewedCreateKeys,
+    ) -> tuple[tuple[int, ...], ...]:
+        """Prove absence without querying children of an absent incoming parent.
+
+        The caller qualifies the incoming dependency before authorizing any
+        missing ancestor. A missing branch is not a numeric Odoo predicate.
+        This cache is confined to the read-only create verification operation.
+        """
+        pending = tuple(dict.fromkeys(
+            domain for domain in domains if (model, domain) not in self.cache
+        ))
+        translated = self._translate(model, pending, reviewed_creates)
+        matches = self._lookup_pending(model, pending, translated)
+        if len(matches) != len(pending):
+            raise WorkspaceError(
+                "Odoo returned an incomplete create-key check",
+                load_failure_code="LOAD_ODOO_RETURNED_AN_INCOMPLETE_CREATE_KEY_CHECK",
+            )
+        self.cache.update({(model, domain): result for domain, result in zip(pending, matches, strict=True)})
+        return tuple(self.cache[(model, domain)] for domain in domains)
+
+    def _lookup_pending(
+        self, model: str, originals: Sequence[Domain], domains: Sequence[Domain | None],
+    ) -> tuple[tuple[int, ...], ...]:
+        # Recursive translation may itself have resolved an original in this
+        # batch. Reuse those exact results rather than reading common roots twice.
+        pending = tuple(
+            (original, domain) for original, domain in zip(originals, domains, strict=True)
+            if (model, original) not in self.cache
+        )
+        present = tuple(domain for _, domain in pending if domain is not None)
+        matches = self.lookup(model, present) if present else ()
+        if len(matches) != len(present):
+            # The owning check translates an incomplete result into its
+            # existing actionable failure reason; never align partial rows.
+            return ()
+        results = iter(matches)
+        found = {
+            original: () if domain is None else next(results)
+            for original, domain in pending
+        }
+        return tuple(
+            self.cache[(model, original)] if (model, original) in self.cache else found[original]
+            for original in originals
+        )
+
+    def _translate(
+        self, model: str, domains: Sequence[Domain], reviewed_creates: ReviewedCreateKeys,
+    ) -> tuple[Domain | None, ...]:
         split: list[
             tuple[list[tuple[str, str, Any]], dict[str, list[tuple[str, str, Any]]]]
         ] = []
@@ -120,11 +176,11 @@ class NestedIdentityLookup:
             )
             if not pending:
                 continue
-            translated = self.translate(related_model, pending)
+            translated = self._translate(related_model, pending, reviewed_creates)
             for start in range(0, len(pending), self.page_size):
                 originals = pending[start : start + self.page_size]
-                results = self.lookup(
-                    related_model, translated[start : start + self.page_size]
+                results = self._lookup_pending(
+                    related_model, originals, translated[start : start + self.page_size]
                 )
                 if len(results) != len(originals):
                     raise WorkspaceError(
@@ -132,21 +188,32 @@ class NestedIdentityLookup:
                         load_failure_code="LOAD_ODOO_RETURNED_INCOMPLETE_ANCESTOR_IDENTITIES",
                     )
                 for original, identifiers in zip(originals, results, strict=True):
-                    if len(identifiers) != 1:
-                        raise WorkspaceError(
-                            "An ancestor business key is missing or ambiguous; compare again",
-                            load_failure_code="LOAD_AN_ANCESTOR_BUSINESS_KEY_IS_MISSING_OR_AMBIGUOUS_COMPARE_AGAIN",
-                        )
+                    self._require_ancestor_match(related_model, original, identifiers, reviewed_creates)
                     self.cache[(related_model, original)] = identifiers
-        result = []
+        result: list[Domain | None] = []
         for direct, parents in split:
+            missing = False
             for head, conditions in parents.items():
-                identifiers = self.cache[
-                    (self.relations[(model, head)], tuple(conditions))
-                ]
-                direct.append((head, "=", identifiers[0]))
-            result.append(tuple(direct))
+                related_model = self.relations[(model, head)]
+                original = tuple(conditions)
+                identifiers = self.cache[(related_model, original)]
+                self._require_ancestor_match(related_model, original, identifiers, reviewed_creates)
+                if identifiers:
+                    direct.append((head, "=", identifiers[0]))
+                else:
+                    missing = True
+            result.append(None if missing else tuple(direct))
         return tuple(result)
+
+    @staticmethod
+    def _require_ancestor_match(
+        model: str, original: Domain, identifiers: tuple[int, ...], reviewed_creates: ReviewedCreateKeys,
+    ) -> None:
+        if len(identifiers) != 1 and (identifiers or (model, original) not in reviewed_creates):
+            raise WorkspaceError(
+                "An ancestor business key is missing or ambiguous; compare again",
+                load_failure_code="LOAD_AN_ANCESTOR_BUSINESS_KEY_IS_MISSING_OR_AMBIGUOUS_COMPARE_AGAIN",
+            )
 
 
 def readback_identity_lookup(

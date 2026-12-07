@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid5
 
+from impodo.adapters.protected_destination_identity_aliases import (
+    ProtectedDestinationIdentityAliasStore,
+)
 from impodo.application.data_version.source_packages import (
     DataVersionSourcePackage,
     SourcePackageOrigin,
@@ -19,13 +23,18 @@ from impodo.application.shared.artifacts import DataVersionSourceArtifactStore
 from impodo.domain.data_version.models import DataVersionPurpose
 from impodo.domain.odoo_capture import OdooCaptureSelection
 from impodo.domain.odoo_provenance import OdooCaptureManifest
+from impodo.domain.odoo_saved_data import (
+    SavedOdooDataDefinition,
+    SavedOdooRestoreProfile,
+    saved_identity_alias_rule_owner,
+)
 from impodo.domain.project.foundation import (
     MigrationNotFoundError,
     MigrationOperationState,
 )
 from impodo.domain.run.models import MigrationRunPurpose
-from impodo.domain.serialization import content_hash
-from impodo.domain.shared.access import Actor
+from impodo.domain.serialization import canonical_json, content_hash
+from impodo.domain.shared.access import Actor, Capability
 from impodo.domain.source_snapshot import SourceSnapshot
 from impodo.domain.workspace.contracts import (
     WORKSPACE_EVIDENCE_IDENTITY_CONTRACT_VERSION,
@@ -57,6 +66,7 @@ class OdooSavedDataArchiveImporter:
         schemas: RunAwareSchemaRepository,
         provenance: OdooProvenanceRepository,
         artifacts: DataVersionSourceArtifactStore,
+        identity_aliases: ProtectedDestinationIdentityAliasStore,
     ) -> None:
         self.saved_data = saved_data
         self.factory = workspace_factory
@@ -64,6 +74,7 @@ class OdooSavedDataArchiveImporter:
         self.schemas = schemas
         self.provenance = provenance
         self.artifacts = artifacts
+        self.identity_aliases = identity_aliases
 
     def admit(
         self,
@@ -83,6 +94,7 @@ class OdooSavedDataArchiveImporter:
         except MigrationNotFoundError:
             existing = None
         if existing is not None and existing.latest_version is not None:
+            self._restore_profiles(existing, payload, operation_id, actor)
             return existing
         state, data = self.saved_data.local_operation(
             lambda: self._provision(project_id, payload, operation_id, actor)
@@ -190,7 +202,7 @@ class OdooSavedDataArchiveImporter:
                 state.workspace_id, selection, snapshots, manifests, actor=actor
             )
         )
-        return self.saved_data.local_operation(
+        definition = self.saved_data.local_operation(
             lambda: self.saved_data.retain_imported_version(
                 state.workspace_id,
                 actor=actor,
@@ -205,6 +217,90 @@ class OdooSavedDataArchiveImporter:
                 ),
             )
         )
+
+        self._restore_profiles(definition, payload, operation_id, actor)
+        return definition
+
+    def _restore_profiles(
+        self,
+        definition: SavedOdooDataDefinition,
+        payload: OdooArchivePayload,
+        operation_id: str,
+        actor: Actor,
+    ) -> None:
+        """Re-own portable profiles and protected rule bytes without old approvals."""
+        if not payload.restore_profiles:
+            return
+        repository = self.saved_data.repository
+        profile_ids = tuple(
+            self._child(operation_id, f"destination-profile:{index}")
+            for index in range(len(payload.restore_profiles))
+        )
+
+        def prepare():
+            self.saved_data.access.require(
+                actor,
+                Capability.PROTECTED_EVIDENCE_MANAGE,
+                workspace_id=definition.source_workspace_id,
+            )
+            current = repository.get_definition(
+                definition.project_id, definition.saved_data_id
+            )
+            existing_ids = repository.existing_restore_profile_ids(
+                definition.project_id,
+                definition.saved_data_id,
+                profile_ids,
+            )
+            return current, existing_ids
+
+        current, existing_ids = self.saved_data.local_operation(prepare)
+        candidates = []
+        for index, (profile_id, portable) in enumerate(
+            zip(profile_ids, payload.restore_profiles, strict=True)
+        ):
+            if profile_id in existing_ids:
+                # A repeat import must not undo choices made after the first import.
+                continue
+            if (
+                current.source_target_hash != payload.schema.connection_target_hash
+                or current.source_company_hash != payload.company.binding_hash
+            ):
+                raise WorkspaceError(
+                    "The imported source changed; review its destination choices again"
+                )
+            profile = SavedOdooRestoreProfile(
+                profile_id=profile_id,
+                project_id=definition.project_id,
+                saved_data_id=definition.saved_data_id,
+                label=portable.label,
+                revision=1,
+                connection_mode=portable.connection_mode,
+                base_url=portable.base_url,
+                database=portable.database,
+                company_name=portable.company_name,
+                credential_workspace_id=None,
+                settings_json=portable.settings_json,
+                created_at=definition.created_at,
+                updated_at=definition.created_at,
+            )
+            if portable.aliases:
+                reference = self.identity_aliases.put_rules(
+                    definition.project_id,
+                    owner_key=saved_identity_alias_rule_owner(profile, current),
+                    values=portable.aliases,
+                    rules_id=self._child(operation_id, f"destination-rules:{index}"),
+                )
+                settings = json.loads(profile.settings_json)
+                settings["identity_alias_rules"] = reference.to_dict()
+                profile = replace(profile, settings_json=canonical_json(settings))
+            candidates.append(profile)
+
+        if candidates:
+            self.saved_data.local_operation(
+                lambda: repository.save_imported_restore_profiles(
+                    current, tuple(candidates)
+                )
+            )
 
     def _provision(self, project_id, payload, operation_id, actor):
         project = self.factory.projects.get(project_id, actor=actor)

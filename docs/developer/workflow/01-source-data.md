@@ -481,21 +481,30 @@ cover native metadata distinctions. The
 exercise source capture, company binding, exact review, and compiled load
 values for both supported majors.
 This read-only capture change does not enable float updates to
-the captured source instance. The browser also accepts one exact-match root
-predicate on an eligible direct scalar field. `SourceWorkspaceService` validates
-the field and value against the live schema before storing the value through
+the captured source instance. The browser accepts a group of up to eight
+distinct eligible direct scalar fields as root predicates. The data manager
+can choose an exact value, an exact set of up to 100 values, or one date or
+datetime comparison per field. All predicates must match. `SourceWorkspaceService`
+validates typed values, policy limits and metadata, then orders the clauses
+by field name before storing the group through
 `ProtectedOdooCaptureFilterStore`. The encrypted artifact is bound to the
 selection ID, version, DataVersion, and project. The version-5 selection JSON
-contains only the ciphertext hash; it contains neither the predicate value nor
+contains only the ciphertext hash; it contains neither the predicate values nor
 an Odoo record ID. `OdooSourceCaptureService` requires and verifies the artifact
 before it builds a governed request. Missing or changed artifacts block capture.
 The DuckDB admission check validates the selection's schema reference without
 using its protected value; it discards that temporary validation request and
 cannot use it for a live read.
 Earlier version-4 selections remain readable. Editing a filtered plan reuses
-the protected value and creates a new encrypted artifact for the new selection
-version. The operator must explicitly remove it or enter a replacement to
-change the record scope.
+the protected group and creates a new encrypted artifact for the new selection
+version. The operator must explicitly remove it or enter a replacement group
+to change the record scope. The [filter choice regressions](../../../tests/integration/web/test_odoo_capture_filter_choices.py)
+exercise both Odoo majors, local and remote metadata, custom models, rejected
+and repeated saves, protected filter reuse and the exact bounded JSON-2 count
+domain. The controlled save path stays within six database opens, five schema
+checks and 90 SQL statements in its fixture; a validation rejection and render
+stay within ten opens, nine schema checks and 120 statements. These structural
+budgets are not a platform latency measurement.
 Version-6 selections mark a supporting model as `LINKED_ONLY`. They contain no
 source record IDs and cannot carry a root filter. `OdooSourceCaptureService`
 builds a protected dependency closure from the selected root records. It scans
@@ -685,7 +694,7 @@ the exact complete draft set against the final live schema and relationship
 scope and builds the selections without persisting them. A missing model,
 stale draft, invalid capture role, field mismatch, or incomplete set stops the
 candidate before publication. Automatic root plans deliberately remain visible
-as all-matching plans so the data manager can add an exact root filter before
+as all-matching plans so the data manager can add bounded root filters before
 assessment.
 
 `WorkspaceStateService.update_schema_scope` receives one of two validated

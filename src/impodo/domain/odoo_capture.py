@@ -569,6 +569,20 @@ def odoo_dataset_id(data_version_id: str, model: str, *, slot: str = "primary") 
     return f"dataset:{digest[:24]}"
 
 
+def odoo_capture_candidate_type(field_type: str) -> str:
+    """Map a qualified Odoo scalar to the shared source-column type hint."""
+    return {
+        "boolean": "boolean",
+        "integer": "integer",
+        "float": "decimal",
+        "date": "date",
+        "datetime": "datetime",
+        "char": "string",
+        "selection": "string",
+        "text": "string",
+    }[field_type]
+
+
 def odoo_column_stable_key(model: str, field_name: str) -> str:
     """Derive a stable Odoo column key from technical names, never ordinals."""
 

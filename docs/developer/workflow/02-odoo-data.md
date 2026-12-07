@@ -600,6 +600,8 @@ keys, field rules, and required-value providers. It contains no API key.
 | `POST /projects/{project_id}/saved-odoo-data/configure` | Rechecks the source company and metadata, then creates or revises the capture definition. It does not download business rows. |
 | `POST /projects/{project_id}/saved-odoo-data/{saved_data_id}/update` | Enqueues a complete refresh. The previous complete saved version remains usable if the new attempt fails. |
 | `POST /projects/{project_id}/saved-odoo-data/{saved_data_id}/restore` | Checks the destination under the selected version and policies. `Check destination` is read-only; explicitly confirmed `Restore all` can continue through checked execution and read-back. |
+| `GET /projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/compare` | Compares the saved version with its immediate predecessor when the source identity and capture coverage are comparable. It reads retained evidence only. |
+| `GET /projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/retention` | Shows recorded evidence size and the Data version's retained references. It does not remove evidence or authorize deletion. |
 | `POST /projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/download` | Exports that exact version and configuration inside a password-protected `.impodo` file. |
 | `POST /projects/{project_id}/saved-odoo-data/import` | Authenticates and validates a complete package before admitting new source ownership in the selected project. |
 
@@ -698,7 +700,7 @@ access and non-collapsing population on every restore. This permits a saved
 `account.account.company_ids` Many2many surface, without changing the source or
 writing Company records. It does not establish a complete accounting backup.
 
-[`saved_identity_alias_rule_owner`](../../../src/impodo/web/composition/saved_odoo_restore.py)
+[`saved_identity_alias_rule_owner`](../../../src/impodo/domain/odoo_saved_data.py)
 binds remembered rules to project, saved set, source database/company/major,
 profile, destination company and connection, and chosen keys/scopes.
 `settings_json.identity_alias_rules` stores only a protected reference containing
@@ -713,9 +715,11 @@ a check can save replacement values or deliberately clear them.
 Each fresh restore revalidates the rules against its own data and destination
 and emits new per-read evidence. It carries no prior write approval. The
 [shared alias boundary](06-load-into-odoo.md#reviewed-values-for-existing-reference-records)
-owns review, preflight, compilation and retained recovery semantics. Independent
-fresh-key tests establish controlled rebinding; they are not a complete
-archive-import-and-restore qualification.
+owns review, preflight, compilation and retained recovery semantics. Controlled
+independent-installation tests exercise package import, fresh-key rebinding,
+source-off destination checks, restore, independent read-back and repeat on
+both majors and connection modes. They do not establish live ORM, actual
+database reset or interrupted-restart qualification.
 
 The composition continues through destination matching, dependency order,
 exact transfer review, fresh preflight and `TransferExecutionService`.
@@ -732,9 +736,13 @@ Recovery uses the retained execution snapshot without contacting source Odoo.
 
 `OdooSavedDataArchiveService` authorizes export of the exact saved version and
 its historical configuration. The archive backend selects explicit schema,
-company, selector, filter, scope, Parquet and origin members. It never exports
-workspace databases, source credentials, original encryption keys, destination
-profiles, or prior write authorization.
+company, selector, filter, scope, Parquet and origin members. With **Include
+saved destinations and reference mappings**, it also includes the remembered
+destination fields, matching choices, required values and separately protected
+rules in the encrypted package. It never exports workspace databases, API
+credentials, original encryption keys, credential workspace references or
+prior write authorization. An explicitly source-only download remains available
+when destination choices are stale or should not travel with the data.
 
 The package codec authenticates the encrypted container before exposing its
 members. The payload validator checks its closed metadata shape, complete
@@ -752,12 +760,39 @@ and relationship columns with the new DataVersion key. New manifests retain
 the original capture interval while assigning local retention. Package-bound
 operation identities let a repeated import return its existing saved version.
 
+Archive metadata contract 2 transports closed, bounded portable destination
+choices. Import rejects a retired metadata contract before provisioning and
+asks the operator to download a new package. The importer creates new profile
+IDs, clears credential references and re-encrypts alias rules using the new
+project key and the shared owner-binding policy. It checks the existing profile
+IDs in one bounded query and publishes missing profiles in one transaction.
+An interrupted admission can finish the missing profile publication; repeating
+an import does not undo later edits. Every restore needs fresh destination
+access, matching and approval.
+
 The saved registry pins complete DataVersions. The protected-provenance
 retention callback checks those pins after authorization, so ordinary expiry
 or successful-load cleanup does not remove a reusable restore point.
 Explicit project deletion remains a separate authorized lifecycle action.
 Progress jobs are process-local; accepted versions, operation receipts and
 execution journals are durable evidence.
+
+The [comparison service](../../../src/impodo/application/odoo_saved_data_comparison.py) checks the exact reviewed source generation, capture
+configuration, access context, field and relationship coverage before reading
+two retained versions. Protected source IDs identify the same records within
+that generation only. The comparison joins ordinal pairs using the typed
+columnar snapshots and reports complete added, changed, removed and unchanged
+counts per model. Unavailable or invalid evidence produces no partial counts.
+The private DuckDB comparison disables temporary storage and performs no Odoo
+requests. The [controlled comparison tests](../../../tests/integration/web/test_saved_odoo_version_comparison.py)
+exercise both supported majors and connection modes.
+
+The [read-only retention view](../../../src/impodo/application/odoo_saved_data_retention.py) checks authorization and exact version ownership,
+then obtains a single registry reference snapshot. It reports complete counts
+and at most 50 related run details, including runs that share the Data version
+without a restore binding. The manifest-recorded evidence bytes do not measure
+reclaimable disk space. The [retention tests](../../../tests/integration/web/test_saved_odoo_version_retention.py)
+exercise this bounded read without changing a pin, run or saved version.
 
 Local page reads and commands use bounded synchronous scopes. Source and
 destination network calls and package streaming run after local owners close.

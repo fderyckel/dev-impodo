@@ -51,6 +51,7 @@ from impodo.domain.shared.access import Actor, Capability
 from impodo.domain.workspace.contracts import (
     WORKSPACE_EVIDENCE_IDENTITY_CONTRACT_VERSION,
     OdooSchemaCatalog,
+    SchemaField,
     SchemaOrigin,
     SourceConfiguration,
     SourceDataset,
@@ -94,7 +95,11 @@ from ..domain.odoo_source_capture import (
     is_odoo_capture_value_field,
     plan_odoo_source_capture,
 )
-from ..domain.odoo_source_policy import odoo_source_policy_hash
+from ..domain.odoo_source_policy import (
+    OdooSourcePolicy,
+    odoo_source_policy_from_hash,
+    odoo_source_policy_hash,
+)
 from ..domain.serialization import content_hash
 from ..domain.source_binding import FileSourceBinding, require_file_source
 from ..domain.source_snapshot import (
@@ -111,6 +116,93 @@ def odoo_capture_schema_policy_is_current(schema: OdooSchemaCatalog) -> bool:
         decision.allowed and major is not None
         and schema.policy_hash == odoo_source_policy_hash(major)
     )
+
+
+def _typed_capture_filter_value(value: str, field_type: str) -> bool | int | str:
+    """Convert browser values without coercing literal text or numeric blanks."""
+    if field_type == "boolean":
+        if value not in {"true", "false"}:
+            raise WorkspaceError("Use true or false for a Boolean source filter")
+        return value == "true"
+    if field_type == "integer":
+        if len(value) > 20 or not re.fullmatch(r"-?(0|[1-9][0-9]*)", value):
+            raise WorkspaceError("Use a whole number for this source filter")
+        number = int(value)
+        if not -(2**63) <= number < 2**63:
+            raise WorkspaceError("Source filter number is outside the supported range")
+        return number
+    return value
+
+
+def _capture_filter_clause(
+    *,
+    field: SchemaField,
+    operator: OdooCaptureFilterOperator,
+    value: str,
+    policy: OdooSourcePolicy,
+) -> OdooCaptureFilterClause:
+    """Parse a bounded exact value or a newline-separated set for one field."""
+    raw_values = (
+        value.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n").split("\n")
+        if operator is OdooCaptureFilterOperator.IN_SET else [value]
+    )
+    if not raw_values or any(not item for item in raw_values):
+        raise WorkspaceError("Enter a nonempty value on each filter line")
+    if operator is OdooCaptureFilterOperator.IN_SET and len(raw_values) > policy.max_filter_set_members:
+        raise WorkspaceError(f"Enter at most {policy.max_filter_set_members} source filter values")
+    try:
+        return OdooCaptureFilterClause(
+            field_name=field.name,
+            operator=operator,
+            values=tuple(_typed_capture_filter_value(item, field.type) for item in raw_values),
+        )
+    except OdooCaptureContractError as error:
+        raise WorkspaceError(str(error)) from error
+
+
+def _capture_filter_clauses(
+    rows: tuple[tuple[str, str, str], ...],
+    fields_by_name: Mapping[str, SchemaField],
+    policy_hash: str,
+) -> tuple[OdooCaptureFilterClause, ...]:
+    """Validate distinct bounded predicates before reading or writing filter artifacts."""
+    policy = odoo_source_policy_from_hash(policy_hash)
+    if policy is None:
+        raise WorkspaceError("Refresh the source capture policy before adding filters")
+    if len(rows) > policy.max_filter_clauses:
+        raise WorkspaceError(f"Choose at most {policy.max_filter_clauses} source filters")
+    clauses: dict[str, OdooCaptureFilterClause] = {}
+    value_bytes = 0
+    for field_name, raw_operator, value in rows:
+        if not all(isinstance(item, str) for item in (field_name, raw_operator, value)):
+            raise WorkspaceError("Odoo source filter input is invalid")
+        try:
+            operator = OdooCaptureFilterOperator(raw_operator or "EQUALS")
+        except ValueError as error:
+            raise WorkspaceError("Choose a supported source filter operator") from error
+        if not field_name and not value and operator is OdooCaptureFilterOperator.EQUALS:
+            continue
+        field = fields_by_name.get(field_name)
+        if (
+            field is None
+            or not is_odoo_capture_filter_field(field)
+            or field_name in {"id", "write_date", "active"}
+            or not value
+        ):
+            raise WorkspaceError("Choose an eligible source filter field and value")
+        if field_name in clauses:
+            raise WorkspaceError("Choose a different field for each source filter")
+        if len(value) > policy.max_filter_bytes:
+            raise WorkspaceError("Source filter values exceed the supported size")
+        value_bytes += len(value.encode("utf-8"))
+        if value_bytes > policy.max_filter_bytes:
+            raise WorkspaceError("Source filter values exceed the supported size")
+        clauses[field_name] = _capture_filter_clause(
+            field=field, operator=operator, value=value, policy=policy,
+        )
+    if clauses and not rows[0][0]:
+        raise WorkspaceError("Choose the first source filter before adding another one")
+    return tuple(clauses[name] for name in sorted(clauses))
 
 
 def _dataset_name_violations(name: str) -> tuple[str, ...]:
@@ -626,6 +718,8 @@ class SourceWorkspaceService:
         page_size: int | str,
         filter_field: str = "",
         filter_value: str = "",
+        filter_operator: str = "",
+        additional_filters: tuple[tuple[str, str, str], ...] = (),
         remove_filter: bool = False,
         linked_only: bool = False,
         actor: Actor,
@@ -637,8 +731,6 @@ class SourceWorkspaceService:
             Capability.SOURCE_SELECT,
             workspace_id=workspace_id,
         )
-        if not isinstance(filter_field, str) or not isinstance(filter_value, str):
-            raise WorkspaceError("Odoo source filter input is invalid")
         if not isinstance(remove_filter, bool):
             raise WorkspaceError("Odoo source filter choice is invalid")
         if not isinstance(linked_only, bool):
@@ -729,45 +821,17 @@ class SourceWorkspaceService:
             raise WorkspaceError(
                 "Odoo capture batch size must be 10, 100, or 500 records"
             )
-        clauses: tuple[OdooCaptureFilterClause, ...] = ()
-        if remove_filter and (filter_field or filter_value):
+        clauses = _capture_filter_clauses(
+            ((filter_field, filter_operator, filter_value), *additional_filters),
+            fields_by_name,
+            schema.policy_hash,
+        )
+        if remove_filter and clauses:
             raise WorkspaceError("Choose either a replacement root filter or remove the saved filter")
-        if capture_linked_only and (filter_field or filter_value):
+        if capture_linked_only and clauses:
             raise WorkspaceError("Linked-only records use source relationships, not a root filter")
-        if filter_field or filter_value:
-            field = fields_by_name.get(filter_field)
-            if (
-                field is None
-                or not is_odoo_capture_filter_field(field)
-                or filter_field in {"id", "write_date", "active"}
-                or not filter_value
-            ):
-                raise WorkspaceError("Choose an eligible source filter field and value")
-            if field.type == "boolean":
-                if filter_value not in {"true", "false"}:
-                    raise WorkspaceError("Use true or false for a Boolean source filter")
-                value: bool | int | str = filter_value == "true"
-            elif field.type == "integer":
-                if (
-                    len(filter_value) > 20
-                    or not re.fullmatch(r"-?(0|[1-9][0-9]*)", filter_value)
-                ):
-                    raise WorkspaceError("Use a whole number for this source filter")
-                value = int(filter_value)
-                if not -(2**63) <= value < 2**63:
-                    raise WorkspaceError("Source filter number is outside the supported range")
-            else:
-                value = filter_value
-            try:
-                clauses = (OdooCaptureFilterClause(
-                    field_name=filter_field,
-                    operator=OdooCaptureFilterOperator.EQUALS,
-                    values=(value,),
-                ),)
-            except OdooCaptureContractError as error:
-                raise WorkspaceError(str(error)) from error
-            if self.capture_filters is None:
-                raise WorkspaceError("Protected Odoo source filters are not configured")
+        if clauses and self.capture_filters is None:
+            raise WorkspaceError("Protected Odoo source filters are not configured")
         current_selections = self.sources.get_current_odoo_capture_selections(
             workspace_id
         )

@@ -55,7 +55,11 @@ from impodo.domain.workspace.workbench import (
     transfer_destination_workspace,
 )
 
-from ..composition.page_reads import run_local_operation, run_page_read
+from ..composition.page_reads import (
+    run_local_operation,
+    run_local_operation_sync,
+    run_page_read,
+)
 from ..context import WebContext
 from ..forms import _revision, _secure_form
 from ..presenters.common import _flash, _render
@@ -140,6 +144,38 @@ def _matching_command_evidence(context: WebContext, workspace_id: str, *, actor:
     )
     aliases = {} if replace_aliases else _identity_aliases(context, state, actor=actor, access=access)
     return state, selection, schema, aliases
+
+
+def _matching_source_evidence(context: WebContext, workspace_id: str, selection, *, actor: Actor):
+    """Read all requested protected origins and the current scope in one local phase."""
+    origins = context.odoo_provenance.read_current_origins_by_dataset(
+        workspace_id, actor=actor, dataset_ids=(dataset.dataset_id for dataset in selection.datasets),
+    )
+    return origins, context.queries.get_current_odoo_relationship_scope(workspace_id)
+
+
+def _publish_checked_matching(context: WebContext, workspace_id: str, plan, previous, *, actor: Actor, expected_revision: int):
+    """Carry reviewed choices and publish protected evidence and its plan locally."""
+    access = None
+    if previous is not None:
+        previous_evidence = None
+        if previous.create_field_evidence_id is not None:
+            access = context.workspace_access.resolve(
+                workspace_id, actor=actor, capability=Capability.PROTECTED_EVIDENCE_MANAGE,
+            )
+            previous_evidence = context.destination_create_fields.read(access.project_id, previous)
+        plan = carry_destination_create_field_reviews(plan, previous, previous_evidence)
+    if plan.create_field_evidence is not None and access is None:
+        access = context.workspace_access.resolve(
+            workspace_id, actor=actor, capability=Capability.PROTECTED_EVIDENCE_MANAGE,
+        )
+    plan = context.destination_create_fields.put(access.project_id if access is not None else "", plan)
+    if plan.identity_alias_bindings:
+        owner = _identity_alias_access(context, workspace_id, actor=actor, manage=True)
+        plan = context.destination_identity_aliases.put(owner.project_id, plan)
+    return context.workspace_states.save_destination_match_plan(
+        workspace_id, actor=actor, expected_revision=expected_revision, plan=plan,
+    )
 
 
 def _choice_value(dataset_id: str, source_column_key: str) -> str:
@@ -734,7 +770,7 @@ def _render_matching(
 
 def build_destination_matching_router(context: WebContext) -> APIRouter:
     router = APIRouter()
-    service = DestinationMatchingService(context.categorical_coverage)
+    service = DestinationMatchingService(context.categorical_coverage, local_operation=run_local_operation_sync)
 
     @router.get("/workspaces/{workspace_id}/destination-matching/rows-to-use", response_class=HTMLResponse)
     async def review_rows_to_use(request: Request, workspace_id: str):
@@ -938,16 +974,9 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
                 credential.secret,
                 models,
             )
-            source_origins = {}
-            for dataset in selection.datasets:
-                protected = await run_in_threadpool(
-                    context.odoo_provenance.read_current_origins,
-                    workspace_id,
-                    actor=actor,
-                    dataset_id=dataset.dataset_id,
-                )
-                if protected is not None:
-                    source_origins[dataset.dataset_id] = protected[1]
+            source_origins, relationship_scope = await run_local_operation(
+                _matching_source_evidence, context, workspace_id, selection, actor=actor,
+            )
             plan = await run_in_threadpool(
                 service.check,
                 workspace_state,
@@ -964,52 +993,12 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
                 row_inclusion_confirmation_hash=(
                     previous.row_inclusion_confirmation_hash if previous else None
                 ),
-                relationship_scope=(
-                    context.queries.get_current_odoo_relationship_scope(workspace_id)
-                ),
+                relationship_scope=relationship_scope,
             )
-            access = None
-            if previous is not None:
-                previous_evidence = None
-                if previous.create_field_evidence_id is not None:
-                    access = context.workspace_access.resolve(
-                        workspace_id,
-                        actor=actor,
-                        capability=Capability.PROTECTED_EVIDENCE_MANAGE,
-                    )
-                    previous_evidence = await run_in_threadpool(
-                        context.destination_create_fields.read,
-                        access.project_id,
-                        previous,
-                    )
-                plan = carry_destination_create_field_reviews(
-                    plan,
-                    previous,
-                    previous_evidence,
-                )
-            if plan.create_field_evidence is not None and access is None:
-                access = context.workspace_access.resolve(
-                    workspace_id,
-                    actor=actor,
-                    capability=Capability.PROTECTED_EVIDENCE_MANAGE,
-                )
-            plan = await run_in_threadpool(
-                context.destination_create_fields.put,
-                access.project_id if access is not None else "",
-                plan,
+            workspace_state = await run_local_operation(
+                _publish_checked_matching, context, workspace_id, plan, previous,
+                actor=actor, expected_revision=expected_revision,
             )
-            def save_checked_match():
-                """Protect exact reference choices before publishing their public binding."""
-
-                checked = plan
-                if checked.identity_alias_bindings:
-                    owner = _identity_alias_access(context, workspace_id, actor=actor, manage=True)
-                    checked = context.destination_identity_aliases.put(owner.project_id, checked)
-                return context.workspace_states.save_destination_match_plan(
-                    workspace_id, actor=actor, expected_revision=expected_revision, plan=checked,
-                )
-
-            workspace_state = await run_local_operation(save_checked_match)
         except (
             ConnectorError,
             SecretStoreError,
@@ -1049,7 +1038,7 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
                 else (
                     "Destination matching was checked. Complete the remaining "
                     "decisions below."
-                    if plan.ready
+                    if workspace_state.destination_match_plan is not None and workspace_state.destination_match_plan.ready
                     else "Destination matching was checked. Review the blockers below."
                 )
             ),
@@ -1380,9 +1369,11 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
             },
         )
         actor = request_identity(request, context.identity_resolver).actor
-        workspace_state = context.queries.get(workspace_id)
+        def read_record_scope():
+            return context.queries.get(workspace_id), *_matching_evidence(context, workspace_id)
+
         try:
-            selection, schema = _matching_evidence(context, workspace_id)
+            workspace_state, selection, schema = await run_page_read(read_record_scope)
         except WorkspaceError as error:
             _flash(request, str(error))
             return RedirectResponse(
@@ -1481,16 +1472,9 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
                 credential.secret,
                 models,
             )
-            source_origins = {}
-            for dataset in selection.datasets:
-                protected = await run_in_threadpool(
-                    context.odoo_provenance.read_current_origins,
-                    workspace_id,
-                    actor=actor,
-                    dataset_id=dataset.dataset_id,
-                )
-                if protected is not None:
-                    source_origins[dataset.dataset_id] = protected[1]
+            source_origins, relationship_scope = await run_local_operation(
+                _matching_source_evidence, context, workspace_id, selection, actor=actor,
+            )
             plan = await run_in_threadpool(
                 service.check,
                 workspace_state,
@@ -1505,46 +1489,11 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
                 source_origins=source_origins,
                 excluded_source_rows=exclusions,
                 row_inclusion_confirmation_hash=previous.row_inclusion_confirmation_hash,
+                relationship_scope=relationship_scope,
             )
-            access = None
-            previous_evidence = None
-            if previous.create_field_evidence_id is not None:
-                access = context.workspace_access.resolve(
-                    workspace_id,
-                    actor=actor,
-                    capability=Capability.PROTECTED_EVIDENCE_MANAGE,
-                )
-                previous_evidence = await run_in_threadpool(
-                    context.destination_create_fields.read,
-                    access.project_id,
-                    previous,
-                )
-            plan = carry_destination_create_field_reviews(
-                plan,
-                previous,
-                previous_evidence,
-            )
-            if plan.create_field_evidence is not None and access is None:
-                access = context.workspace_access.resolve(
-                    workspace_id,
-                    actor=actor,
-                    capability=Capability.PROTECTED_EVIDENCE_MANAGE,
-                )
-            plan = await run_in_threadpool(
-                context.destination_create_fields.put,
-                access.project_id if access is not None else "",
-                plan,
-            )
-            if plan.identity_alias_bindings:
-                def protect_identity_aliases():
-                    owner = _identity_alias_access(context, workspace_id, actor=actor, manage=True)
-                    return context.destination_identity_aliases.put(owner.project_id, plan)
-                plan = await run_local_operation(protect_identity_aliases)
-            context.workspace_states.save_destination_match_plan(
-                workspace_id,
-                actor=actor,
-                expected_revision=expected_revision,
-                plan=plan,
+            await run_local_operation(
+                _publish_checked_matching, context, workspace_id, plan, previous,
+                actor=actor, expected_revision=expected_revision,
             )
         except (
             ConnectorError,
@@ -1554,15 +1503,12 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
             WorkspaceStateError,
             ValueError,
         ) as error:
-            return _render_matching(
-                request,
-                context,
-                context.queries.get(workspace_id),
-                selection,
-                schema,
-                actor=actor,
-                error=str(error),
-                status_code=422,
+            message = str(error)
+            return await run_page_read(
+                lambda: _render_matching(
+                    request, context, context.queries.get(workspace_id), selection, schema,
+                    actor=actor, error=message, status_code=422,
+                )
             )
         _flash(
             request,

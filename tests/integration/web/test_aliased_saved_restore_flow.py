@@ -7,14 +7,18 @@ qualification is claimed by these complete local application journeys.
 from __future__ import annotations
 
 import json
+import tempfile
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
 from impodo.adapters.duckdb.odoo_saved_source_company import (
     OdooSavedSourceCompanyRepository,
 )
+from impodo.adapters.odoo_saved_data_package import read_saved_odoo_package
+from impodo.adapters.protected_evidence.credential_vault import MemorySecretStore
 from impodo.domain.mapping.contracts import ValueMapping
 from impodo.domain.odoo.company import OdooCompanySelection
 from impodo.domain.odoo.contracts import MetadataSnapshot, RecordSnapshot
@@ -23,6 +27,7 @@ from impodo.domain.odoo_relationship_scope import (
     OdooRelationshipCaptureAction,
     relationship_scope_decisions,
 )
+from impodo.domain.odoo_saved_data import saved_identity_alias_rule_owner
 from impodo.domain.odoo_source_capture import (
     OdooCaptureAccounting,
     OdooCapturePage,
@@ -36,6 +41,7 @@ from impodo.domain.shared.access import Capability
 from impodo.domain.shared.models import (
     FieldMetadata,
     ModelMetadata,
+    OdooReadIdentity,
     OdooWriteIdentity,
     TargetFingerprint,
     TargetRecord,
@@ -44,13 +50,15 @@ from impodo.domain.shared.models import (
 from impodo.domain.workspace.contracts import OdooModelSummary, SchemaModel
 from impodo.domain.workspace.transfer_identity_aliases import (
     DestinationIdentityAliasRule,
+    ProtectedIdentityAliasRulesReference,
 )
 from impodo.domain.workspace.workbench import OdooConnectionMode
+from impodo.web.app import create_local_app
 from impodo.web.composition.database_bindings import review_database_binding
-from impodo.web.composition.saved_odoo_restore import saved_identity_alias_rule_owner
 from tests.integration.web import test_saved_odoo_restore_flow as restore_fixture
 from tests.support.browser_scenarios import (
     ProjectSetupBrowserTestCase,
+    ProjectWorkspaceBuilder,
     _BrowserOdooCaptureGateway,
 )
 from tests.support.identity import resolve_local_actor
@@ -115,10 +123,10 @@ def _metadata(workspace, schema):
 
 
 class _Session:
-    def __init__(self, request, now):
+    def __init__(self, request, now, *, duplicate_root=False):
         child = request.model == "res.partner"
         ids, names = (
-            ((11, 12), ("Alice", "Bob")) if child else ((7,), (SOURCE_REFERENCE,))
+            ((11, 12), ("Alice", "Alice") if duplicate_root else ("Alice", "Bob")) if child else ((7,), (SOURCE_REFERENCE,))
         )
         self.page = OdooCapturePage(
             first_row_ordinal=1,
@@ -162,17 +170,21 @@ class _Session:
 
 
 class _Gateway(_BrowserOdooCaptureGateway):
+    def __init__(self, workspace_state, schema, *, duplicate_root=False):
+        super().__init__(workspace_state, schema)
+        self.duplicate_root = duplicate_root
+
     def probe_schema(self, request, context, *, cancellation=None):
         return _metadata(self.workspace_state, self.schema)
 
     def open_capture(self, request, context, *, cancellation=None):
-        return _Session(request, self.now)
+        return _Session(request, self.now, duplicate_root=self.duplicate_root)
 
     def count_matching(self, request, context, *, limit, cancellation=None):
         return 2 if request.model == "res.partner" else 1
 
     def scan_origins(self, request, context, *, cancellation=None, observe_page=None):
-        page = _Session(request, self.now).page
+        page = _Session(request, self.now, duplicate_root=self.duplicate_root).page
         if observe_page:
             observe_page(page.row_count, page.response_bytes)
         return (page.origin_batch,)
@@ -206,7 +218,7 @@ class _Writer(restore_fixture._RestoreOdoo):
 
 
 class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
-    def _capture(self, major, mode):
+    def _capture(self, major, mode, *, unreviewed_leaf=False, duplicate_root=False):
         context = self.app.state.context
         actor = resolve_local_actor(context)
         state, schema = self._registered_remote_schema_workspace()
@@ -257,6 +269,9 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
             company_dependent=False,
             exportable=True,
         )
+        reference_fields = fields
+        if unreviewed_leaf:
+            reference_fields = (*fields, replace(relation, name="x_optional_contact_id", relation="res.partner", required=False))
         schema = replace(
             schema,
             connection_mode=mode.value,
@@ -267,13 +282,15 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
             read_context_hash=company.context_hash,
             models=(
                 SchemaModel("res.partner", "Contacts", (*fields, relation)),
-                SchemaModel(REFERENCE, "Reference setup", fields),
+                SchemaModel(REFERENCE, "Reference setup", reference_fields),
             ),
         )
         decisions = relationship_scope_decisions(
             propose_related_odoo_data(schema.models, include_selected=True),
             actions_by_model={REFERENCE: OdooRelationshipCaptureAction.MATCH_EXISTING},
         )
+        if unreviewed_leaf:
+            decisions = tuple(item for item in decisions if item.source_model != REFERENCE)
         if catalog is not None:
             catalog = replace(
                 catalog,
@@ -329,7 +346,7 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
             authorization_receipt=identity.authorization,
         )
         publication = context.odoo_capture_publication.publish(
-            state.workspace_id, _Gateway(state, schema), actor=actor
+            state.workspace_id, _Gateway(state, schema, duplicate_root=duplicate_root), actor=actor
         )
         context.data_version_source_projection.accept_odoo_capture(
             state.workspace_id,
@@ -482,6 +499,207 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
                 "readback_reader_factory": lambda *_args: state["adapter"],
             },
         )
+
+    def test_imported_alias_profiles_restore_and_repeat_without_original_installation(
+        self,
+    ):
+        for major in (19, 20):
+            for mode in (OdooConnectionMode.LOCAL, OdooConnectionMode.REMOTE):
+                with (
+                    self.subTest(major=major, mode=mode),
+                    tempfile.TemporaryDirectory() as directory,
+                ):
+                    self._assert_imported_alias_restore(major, mode, Path(directory))
+
+    def _assert_imported_alias_restore(self, major, mode, root):
+        definition, version, schema = self._capture(major, mode)
+        original_app = self.app
+        original_context = original_app.state.context
+        actor = resolve_local_actor(original_context)
+        profile = self._profile(definition, mode)
+        # Simulate a locally remembered access reference. It must never travel.
+        profile = original_context.saved_odoo_data.repository.save_restore_profile(
+            replace(profile, credential_workspace_id=version.workspace_id),
+            expected_revision=profile.revision,
+        )
+        old_ref = ProtectedIdentityAliasRulesReference.from_dict(
+            json.loads(profile.settings_json)["identity_alias_rules"]
+        )
+        package = original_context.saved_odoo_archive.export_version(
+            definition.project_id,
+            definition.saved_data_id,
+            version.version_number,
+            destination=root / "saved.impodo",
+            password="portable-password",
+            actor=actor,
+        )
+        self.assertNotIn(SOURCE_REFERENCE.encode(), package.read_bytes())
+        decoded = read_saved_odoo_package(
+            package, root / "verified", password="portable-password"
+        )
+        raw_profiles = json.loads(decoded.path("metadata/source.json").read_bytes())[
+            "restore_profiles"
+        ]
+        self.assertEqual(len(raw_profiles), 1)
+        serialized = json.dumps(raw_profiles)
+        self.assertIn(SOURCE_REFERENCE, serialized)
+        self.assertIn(DESTINATION_REFERENCE, serialized)
+        self.assertNotIn(profile.profile_id, serialized)
+        self.assertNotIn("credential_workspace_id", serialized)
+        self.assertNotIn(old_ref.artifact_hash, serialized)
+        self.assertNotIn(old_ref.owner_key, serialized)
+        new_secrets = MemorySecretStore()
+
+        def read_identity(workspace, _key, models):
+            self.assertIsNotNone(workspace.saved_restore_generation_id)
+            return OdooReadIdentity(
+                target_hash=target_identity_hash(
+                    connection_mode=workspace.odoo_connection_mode.value,
+                    base_url=workspace.odoo_base_url,
+                    database=workspace.odoo_database,
+                ),
+                principal_hash="sha256:" + "1" * 64,
+                permission_hash="sha256:" + "3" * 64,
+                context_hash=workspace.odoo_company.context_hash,
+                readable_models=tuple(sorted(models)),
+                observed_at=datetime.now(UTC).isoformat(),
+            )
+
+        independent = create_local_app(
+            root / "independent",
+            secret_store=new_secrets,
+            read_identity_probe=read_identity,
+        )
+        destination = independent.state.context
+        target_actor = resolve_local_actor(destination)
+        workspace = ProjectWorkspaceBuilder(destination).create(
+            name="Imported alias data",
+            source_system="Odoo",
+            source_mode="ODOO",
+        )
+        project_id = destination.migration_workspaces.get(
+            workspace.workspace_id, actor=target_actor
+        ).project_id
+        archive = destination.saved_odoo_archive
+        saved = destination.saved_odoo_data
+        with (
+            patch.object(
+                destination,
+                "read_identity_probe",
+                side_effect=AssertionError("No source access"),
+            ),
+            patch.object(
+                destination,
+                "schema_reader",
+                side_effect=AssertionError("No original schema access"),
+            ),
+        ):
+            imported = archive.import_version(
+                project_id, package, password="portable-password", actor=target_actor
+            )
+            repeated = archive.import_version(
+                project_id, package, password="portable-password", actor=target_actor
+            )
+        self.assertEqual(imported, repeated)
+        imported_version = saved.repository.get_version(
+            project_id, imported.saved_data_id, 1
+        )
+        (imported_profile,) = saved.repository.list_restore_profiles(
+            project_id, imported.saved_data_id
+        )
+        self.assertNotEqual(imported_profile.profile_id, profile.profile_id)
+        self.assertIsNone(imported_profile.credential_workspace_id)
+        self.assertEqual(imported_profile.revision, 1)
+        self.assertNotIn(SOURCE_REFERENCE, imported_profile.settings_json)
+        new_ref = ProtectedIdentityAliasRulesReference.from_dict(
+            json.loads(imported_profile.settings_json)["identity_alias_rules"]
+        )
+        self.assertNotEqual(new_ref.owner_key, old_ref.owner_key)
+        self.assertNotEqual(new_ref.rules_id, old_ref.rules_id)
+        self.assertNotEqual(new_ref.artifact_hash, old_ref.artifact_hash)
+        self.assertEqual(
+            destination.destination_identity_aliases.read_rules(
+                project_id,
+                new_ref,
+                owner_key=saved_identity_alias_rule_owner(imported_profile, imported),
+            ),
+            (
+                DestinationIdentityAliasRule(
+                    REFERENCE,
+                    ("name",),
+                    (ValueMapping(SOURCE_REFERENCE, DESTINATION_REFERENCE),),
+                ),
+            ),
+        )
+        self.assertIsNone(
+            new_secrets.get(f"{definition.project_id}:protected:project-evidence-v1")
+        )
+        self.assertIsNotNone(
+            new_secrets.get(f"{project_id}:protected:project-evidence-v1")
+        )
+        self.app = independent
+        try:
+            state, records, adapters = self._destination(major, mode, schema)
+            with patch.object(
+                destination,
+                "source_capture_factory",
+                side_effect=AssertionError("No original source"),
+            ):
+                checked = restore_fixture.SavedOdooRestoreFlowTests._run(
+                    self,
+                    imported,
+                    imported_version,
+                    imported_profile,
+                    adapters,
+                    check_only=True,
+                )
+                self.assertFalse(checked.verified)
+                self.assertEqual(checked.issues, ())
+                self.assertEqual(state["writer_count"], 0)
+                profile = saved.repository.get_restore_profile(
+                    project_id, imported.saved_data_id, checked.profile_id
+                )
+                result = restore_fixture.SavedOdooRestoreFlowTests._run(
+                    self, imported, imported_version, profile, adapters
+                )
+                self.assertTrue(result.verified, result.issues)
+                current = state["adapter"].records
+                self.assertEqual(len(current), 4)
+                self.assertEqual(
+                    current[REFERENCE, 901], {"name": DESTINATION_REFERENCE}
+                )
+                self.assertEqual(current["res.partner", 40], records["res.partner", 40])
+                links = [
+                    value[RELATION]
+                    for (model, _), value in current.items()
+                    if model == "res.partner" and value["name"] in {"Alice", "Bob"}
+                ]
+                self.assertEqual(links, [901, 901])
+                records.clear()
+                records.update({key: dict(value) for key, value in current.items()})
+                profile = saved.repository.get_restore_profile(
+                    project_id, imported.saved_data_id, result.profile_id
+                )
+                # Reimport must not reset the fresh profile revision or local credential reference.
+                archive.import_version(
+                    project_id,
+                    package,
+                    password="portable-password",
+                    actor=target_actor,
+                )
+                self.assertEqual(
+                    saved.repository.get_restore_profile(
+                        project_id, imported.saved_data_id, result.profile_id
+                    ),
+                    profile,
+                )
+                repeated = restore_fixture.SavedOdooRestoreFlowTests._run(
+                    self, imported, imported_version, profile, adapters
+                )
+                self.assertTrue(repeated.verified, repeated.issues)
+                self.assertEqual(state["adapter"].records, records)
+        finally:
+            self.app = original_app
 
     def test_saved_aliases_restore_offline_and_repeat_without_duplicate_records(self):
         for major in (19, 20):

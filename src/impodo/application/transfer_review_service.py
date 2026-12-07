@@ -154,7 +154,7 @@ class TransferReviewService:
         scalar_write_fields_by_dataset: dict[str, tuple[str, ...]] = {}
         relationship_write_fields_by_dataset: dict[str, tuple[str, ...]] = {}
         for item in match_plan.model_matches:
-            if item.hierarchical_identity:
+            if item.hierarchical_identity and not item.destination_create_key_count:
                 scalar_write_fields_by_dataset[item.dataset_id] = ()
                 relationship_write_fields_by_dataset[item.dataset_id] = ()
                 continue

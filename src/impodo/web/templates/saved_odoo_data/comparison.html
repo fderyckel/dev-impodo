@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Compare saved data · {{ project.display_name }} · Impodo{% endblock %}
+{% block content %}
+  <div class="page-heading">
+    <div>
+      <p class="eyebrow">{{ project.display_name }}</p>
+      <h1>Changes in saved version {{ comparison.current }}</h1>
+      {% if comparison.previous %}<p>Compared with version {{ comparison.previous }}.</p>{% endif %}
+    </div>
+  </div>
+  <section class="form-card" aria-label="Comparison result">
+    {% if comparison.unavailable %}
+      <p class="status review">Comparison unavailable</p>
+      <p>{{ comparison.unavailable }}</p>
+    {% else %}
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead><tr><th scope="col">Model</th><th scope="col">Added</th><th scope="col">Changed</th><th scope="col">Removed</th><th scope="col">Unchanged</th></tr></thead>
+          <tbody>
+            {% for row in comparison.models %}
+              <tr><th scope="row"><code>{{ row.model }}</code></th><td>{{ row.added }}</td><td>{{ row.changed }}</td><td>{{ row.removed }}</td><td>{{ row.unchanged }}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <p><small>Changes cover the saved records and their captured fields and links. A removed record is no longer in the saved scope; it may still exist in Odoo.</small></p>
+    {% endif %}
+  </section>
+  <div class="actions"><a class="button navigation" href="/projects/{{ project.project_id }}/saved-odoo-data?selected={{ saved_data_id }}#saved-data-versions">Back to saved versions</a></div>
+{% endblock %}

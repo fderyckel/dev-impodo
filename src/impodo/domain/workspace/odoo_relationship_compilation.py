@@ -126,7 +126,7 @@ def compile_odoo_relationship_datasets(
                     f"handling for {related.model}"
                 )
         relationships_by_owner[owner.dataset_id].append(
-            _compile_relationship(relationship, related, models_by_dataset)
+            _compile_relationship(relationship, owner, related, models_by_dataset)
         )
 
     return tuple(
@@ -135,7 +135,7 @@ def compile_odoo_relationship_datasets(
             target_model=item.model,
             mode=(
                 MappingTargetMode.REFERENCE
-                if item.hierarchical_identity
+                if item.hierarchical_identity and not item.destination_create_key_count
                 else MappingTargetMode.UPSERT
                 if item.destination_handling == "transfer"
                 else MappingTargetMode.CREATE
@@ -145,7 +145,7 @@ def compile_odoo_relationship_datasets(
             on_existing=(
                 "unchanged"
                 if item.destination_handling in DESTINATION_CREATE_ONLY_HANDLINGS
-                and not item.hierarchical_identity
+                and (not item.hierarchical_identity or item.destination_create_key_count)
                 else None
             ),
             source_identity_column_keys=item.source_column_keys,
@@ -166,7 +166,15 @@ def compile_odoo_relationship_datasets(
                         if item.hierarchical_identity else None
                     ),
                     resolver=RelationshipResolver(
-                        origin=ResolverOrigin.TARGET_CATALOG,
+                        origin=(
+                            _relationship_origin(item)
+                            if item.hierarchical_identity and parent_id == item.dataset_id
+                            else ResolverOrigin.TARGET_CATALOG
+                        ),
+                        dataset_id=(
+                            parent_id if item.hierarchical_identity and parent_id == item.dataset_id
+                            and _relationship_origin(item) is ResolverOrigin.TARGET_THEN_DATASET else None
+                        ),
                         model=models_by_dataset[parent_id].model,
                         key_mappings=tuple(
                             ReferenceKeyMapping(source, target)
@@ -189,14 +197,11 @@ def compile_odoo_relationship_datasets(
 
 def _compile_relationship(
     relationship: DestinationRelationshipMatch,
+    owner: DestinationModelMatch,
     related: DestinationModelMatch,
     models_by_dataset: dict[str, DestinationModelMatch],
 ) -> RelationshipMapping:
-    origin = (
-        ResolverOrigin.TARGET_CATALOG
-        if related.hierarchical_identity
-        else resolver_origin_for_destination_handling(related.destination_handling)
-    )
+    origin = _relationship_origin(related)
     if (
         origin is ResolverOrigin.TARGET_CATALOG
         and relationship.incoming_link_count
@@ -222,7 +227,7 @@ def _compile_relationship(
     )
     # The protected relationship crosswalk supplies the nested parent and optional
     # explicitly empty scope when resolving an admitted hierarchy. The dependency
-    # projection retains those target fields and existing-only lookup meaning.
+    # projection retains those target fields and reviewed lookup meaning.
     scope_mappings = (
         tuple(
             ReferenceKeyMapping(models_by_dataset[scope_dataset].source_column_keys[0], field)
@@ -247,10 +252,23 @@ def _compile_relationship(
             scope_mappings=scope_mappings,
         ),
         required=relationship.required,
-        required_on_create=relationship.required,
+        required_on_create=(
+            relationship.required or (
+                owner.hierarchical_identity and relationship.field_name == owner.scope_fields[0]
+                and owner.dataset_id == related.dataset_id and bool(owner.destination_create_key_count)
+            )
+        ),
         operation="replace",
         categorical_policy=CategoricalCoveragePolicy.EXACT_BUSINESS_KEY,
     )
+
+
+def _relationship_origin(related: DestinationModelMatch) -> ResolverOrigin:
+    """An entirely matched hierarchy needs no incoming write capability."""
+
+    if related.hierarchical_identity and not related.destination_create_key_count:
+        return ResolverOrigin.TARGET_CATALOG
+    return resolver_origin_for_destination_handling(related.destination_handling)
 
 
 def _relationship_scope_decision(

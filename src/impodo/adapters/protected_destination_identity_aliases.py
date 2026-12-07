@@ -105,6 +105,7 @@ class ProtectedDestinationIdentityAliasStore:
         *,
         owner_key: str,
         values: tuple[DestinationIdentityAliasRule, ...],
+        rules_id: str | None = None,
     ) -> ProtectedIdentityAliasRulesReference:
         """Encrypt reusable choices under stable source and destination meaning."""
 
@@ -123,7 +124,7 @@ class ProtectedDestinationIdentityAliasStore:
             "values": [item.to_dict() for item in ordered],
         }
         logical_hash = content_hash(payload)
-        rules_id = str(uuid4())
+        rules_id = rules_id or str(uuid4())
         try:
             ProtectedIdentityAliasRulesReference(
                 rules_id, logical_hash, logical_hash, owner_key

@@ -171,10 +171,15 @@ class TransferReviewDataset:
         if self.model_policy == "reuse_only" and self.destination_create_record_count:
             raise ValueError("Reuse-only models cannot have missing destination records")
         if self.hierarchical_identity and (
-            self.model_policy == "upsert" or self.destination_create_record_count
-            or self.scalar_write_fields or self.relationship_write_fields or self.excluded_source_record_count
+            self.model_policy == "upsert" or self.excluded_source_record_count
+            or (not self.destination_create_record_count and (self.scalar_write_fields or self.relationship_write_fields))
+            or (self.destination_create_record_count and (
+                self.model_policy != "create_if_missing"
+                or not set(self.key_fields).issubset(self.scalar_write_fields)
+                or not set(self.scope_fields).issubset(self.relationship_write_fields)
+            ))
         ):
-            raise ValueError("Hierarchical review permits only existing unchanged records")
+            raise ValueError("Hierarchical review requires existing unchanged records and complete create-only identities")
         if self.create_field_providers != tuple(
             sorted(set(self.create_field_providers), key=lambda item: item[0])
         ) or any(

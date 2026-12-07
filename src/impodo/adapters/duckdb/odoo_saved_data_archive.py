@@ -1,7 +1,8 @@
 """Export exact retained Odoo evidence and admit password-protected archives.
 
 Metadata is selected explicitly; workspace databases, credentials, source
-encryption keys and destination approvals never enter the transport package.
+encryption keys and destination approvals never enter the transport package. Reusable
+destination choices are included, never credentials or approved checks.
 """
 
 from __future__ import annotations
@@ -17,20 +18,38 @@ from impodo.adapters.odoo_saved_data_package import (
     read_saved_odoo_package,
     write_saved_odoo_package,
 )
+from impodo.adapters.protected_destination_identity_aliases import (
+    ProtectedDestinationIdentityAliasStore,
+)
 from impodo.application.data_version.source_snapshots import (
     validate_source_snapshot_path,
 )
 from impodo.application.odoo_saved_data_service import SavedOdooDataService
 from impodo.application.odoo_saved_data_workspaces import OdooSavedDataWorkspaceService
 from impodo.application.shared.artifacts import DataVersionSourceArtifactStore
-from impodo.domain.odoo_saved_data import SavedOdooDataDefinition, SavedOdooDataVersion
+from impodo.domain.odoo_saved_data import (
+    SavedOdooDataDefinition,
+    SavedOdooDataVersion,
+    SavedOdooRestoreProfile,
+    saved_identity_alias_rule_owner,
+)
 from impodo.domain.serialization import canonical_json, content_hash
 from impodo.domain.shared.access import Actor, Capability
 from impodo.domain.workspace.errors import WorkspaceError
+from impodo.domain.workspace.transfer_identity_aliases import (
+    ProtectedIdentityAliasRulesReference,
+)
 
 from .odoo_provenance_repository import OdooProvenanceRepository
 from .odoo_saved_data_archive_import import OdooSavedDataArchiveImporter
-from .odoo_saved_data_archive_payload import decode_payload, encode_origins
+from .odoo_saved_data_archive_payload import (
+    ARCHIVE_METADATA_VERSION,
+    MAX_ARCHIVE_METADATA_BYTES,
+    MAX_ARCHIVE_PROFILES,
+    OdooArchiveRestoreChoices,
+    decode_payload,
+    encode_origins,
+)
 from .run_aware_schema_repository import RunAwareSchemaRepository
 from .source_repository import SourceRepository
 
@@ -47,6 +66,7 @@ class OdooSavedDataArchiveBackend:
         schemas: RunAwareSchemaRepository,
         provenance: OdooProvenanceRepository,
         artifacts: DataVersionSourceArtifactStore,
+        identity_aliases: ProtectedDestinationIdentityAliasStore,
     ) -> None:
         self.saved_data = saved_data
         self.workspace_factory = workspace_factory
@@ -54,6 +74,7 @@ class OdooSavedDataArchiveBackend:
         self.schemas = schemas
         self.provenance = provenance
         self.artifacts = artifacts
+        self.identity_aliases = identity_aliases
 
     def export_version(
         self,
@@ -63,6 +84,7 @@ class OdooSavedDataArchiveBackend:
         destination: Path,
         password: str,
         actor: Actor,
+        include_profiles: bool = True,
     ) -> Path:
         """Encrypt selected frozen evidence without a source connection."""
         with (
@@ -70,8 +92,10 @@ class OdooSavedDataArchiveBackend:
             ExitStack() as stack,
         ):
             root = Path(directory)
-            metadata, snapshots, members = self.saved_data.local_operation(
-                lambda: self._export_metadata(definition, version, actor, root)
+            metadata, snapshots, members, profiles = self.saved_data.local_operation(
+                lambda: self._export_metadata(
+                    definition, version, actor, root, include_profiles=include_profiles
+                )
             )
             for index, snapshot in enumerate(snapshots):
                 members[f"payload/model-{index}.parquet"] = stack.enter_context(
@@ -81,11 +105,29 @@ class OdooSavedDataArchiveBackend:
                         expected_sha256=snapshot.parquet_sha256,
                     )
                 )
-            members["metadata/source.json"] = metadata
+            portable_profiles = []
+            metadata["restore_profiles"] = portable_profiles
+            remaining = MAX_ARCHIVE_METADATA_BYTES - len(
+                canonical_json(metadata).encode("utf-8")
+            )
+            for profile in profiles:
+                portable = self._export_profile(definition, profile).to_dict()
+                remaining -= len(canonical_json(portable).encode("utf-8")) + 1
+                if remaining < 0:
+                    raise WorkspaceError(
+                        "The saved Odoo archive metadata exceeds its size limit"
+                    )
+                portable_profiles.append(portable)
+            encoded = canonical_json(metadata).encode("utf-8")
+            if len(encoded) > MAX_ARCHIVE_METADATA_BYTES:
+                raise WorkspaceError(
+                    "The saved Odoo archive metadata exceeds its size limit"
+                )
+            members["metadata/source.json"] = encoded
             write_saved_odoo_package(Path(destination), members, password=password)
         return Path(destination)
 
-    def _export_metadata(self, definition, version, actor, root):
+    def _export_metadata(self, definition, version, actor, root, *, include_profiles):
         owner = self.saved_data.access.require(
             actor, Capability.PROTECTED_EVIDENCE_READ, workspace_id=version.workspace_id
         )
@@ -159,24 +201,71 @@ class OdooSavedDataArchiveBackend:
                 }
             )
             ordered_snapshots.append(snapshot)
-        metadata = canonical_json(
+        profiles = (
+            self.saved_data.repository.list_restore_profiles(
+                definition.project_id,
+                definition.saved_data_id,
+                limit=MAX_ARCHIVE_PROFILES + 1,
+            )
+            if include_profiles
+            else ()
+        )
+        if len(profiles) > MAX_ARCHIVE_PROFILES:
+            raise WorkspaceError(
+                "The saved Odoo archive exceeds its destination profile limit"
+            )
+        if profiles:
+            self.saved_data.access.require(
+                actor,
+                Capability.PROTECTED_EVIDENCE_READ,
+                workspace_id=definition.source_workspace_id,
+            )
+        metadata = {
+            "format_version": ARCHIVE_METADATA_VERSION,
+            "label": definition.label,
+            "all_fields": json.loads(definition.config_json).get("all_fields") is True,
+            "source_system": state.source_system,
+            "source_mode": state.odoo_connection_mode.value,
+            "source_url": state.odoo_base_url,
+            "source_database": state.odoo_database,
+            "company": state.odoo_company.to_json(),
+            "schema": schema.to_json(),
+            "scope": scope.to_json() if scope is not None else None,
+            "source_selection": source.to_json(),
+            "datasets": datasets,
+        }
+        return metadata, tuple(ordered_snapshots), members, profiles
+
+    def _export_profile(
+        self, definition: SavedOdooDataDefinition, profile: SavedOdooRestoreProfile
+    ) -> OdooArchiveRestoreChoices:
+        """Strip local references; decrypt only the matching reusable rules."""
+        settings = json.loads(profile.settings_json)
+        raw_reference = settings.pop("identity_alias_rules", None)
+        if set(settings) - {"keys", "scopes", "rules", "defaults"}:
+            raise WorkspaceError(
+                "Review the saved destination choices before downloading this package"
+            )
+        for kind in ("keys", "scopes", "rules", "defaults"):
+            settings.setdefault(kind, {})
+        aliases = ()
+        if raw_reference is not None:
+            aliases = self.identity_aliases.read_rules(
+                definition.project_id,
+                ProtectedIdentityAliasRulesReference.from_dict(raw_reference),
+                owner_key=saved_identity_alias_rule_owner(profile, definition),
+            )
+        return OdooArchiveRestoreChoices.from_dict(
             {
-                "format_version": 1,
-                "label": definition.label,
-                "all_fields": json.loads(definition.config_json).get("all_fields")
-                is True,
-                "source_system": state.source_system,
-                "source_mode": state.odoo_connection_mode.value,
-                "source_url": state.odoo_base_url,
-                "source_database": state.odoo_database,
-                "company": state.odoo_company.to_json(),
-                "schema": schema.to_json(),
-                "scope": scope.to_json() if scope is not None else None,
-                "source_selection": source.to_json(),
-                "datasets": datasets,
+                "label": profile.label,
+                "connection_mode": profile.connection_mode,
+                "base_url": profile.base_url,
+                "database": profile.database,
+                "company_name": profile.company_name,
+                "settings": settings,
+                "aliases": [rule.to_dict() for rule in aliases],
             }
-        ).encode("utf-8")
-        return metadata, tuple(ordered_snapshots), members
+        )
 
     def import_version(
         self,
@@ -193,9 +282,12 @@ class OdooSavedDataArchiveBackend:
             )
             paths = dict(contents.member_paths)
             try:
-                payload = decode_payload(
-                    contents.path("metadata/source.json").read_bytes(), paths
-                )
+                metadata_path = contents.path("metadata/source.json")
+                if metadata_path.stat().st_size > MAX_ARCHIVE_METADATA_BYTES:
+                    raise WorkspaceError(
+                        "Saved Odoo metadata exceeds its supported size"
+                    )
+                payload = decode_payload(metadata_path.read_bytes(), paths)
                 evidence = {item.name: item for item in contents.manifest.members}
                 for dataset in payload.datasets:
                     member = evidence[dataset.data_member]
@@ -234,6 +326,7 @@ class OdooSavedDataArchiveBackend:
                 schemas=self.schemas,
                 provenance=self.provenance,
                 artifacts=self.artifacts,
+                identity_aliases=self.identity_aliases,
             )
             return importer.admit(
                 project_id, payload, package_hash=package_hash, actor=actor

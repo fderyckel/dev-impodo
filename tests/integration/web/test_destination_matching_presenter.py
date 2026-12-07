@@ -328,7 +328,7 @@ class DestinationMatchingPresenterTests(unittest.TestCase):
         self.assertNotIn("Return to the source data and capture Complete Name", html)
         self.assertIn("disabled>Check destination matches", html)
 
-    def test_native_shared_category_hierarchy_requires_only_existing_rows(self) -> None:
+    def test_native_shared_category_hierarchy_defaults_to_reuse_and_offers_missing_creates(self) -> None:
         fixture = SharedCategoryTransferFixture()
         rows = _matching_rows(fixture.workspace, fixture.selection, fixture.schema)
         category = next(row for row in rows if row["model"] == "product.category")
@@ -346,7 +346,8 @@ class DestinationMatchingPresenterTests(unittest.TestCase):
         self.assertIn("Category name within its shared hierarchy", html)
         self.assertIn("Additional blank scope", html)
         self.assertIn("Every captured record and its ancestors are included", html)
-        self.assertIn("Each captured record must already exist in the same hierarchy", html)
+        self.assertIn("Every captured record must already exist in the same hierarchy", html)
+        self.assertIn("Reuse existing; create missing hierarchy records", html)
         self.assertNotIn("Transfer missing records using selected fields", html)
         self.assertNotIn("Use different destination values", html)
 

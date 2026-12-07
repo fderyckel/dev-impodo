@@ -37,6 +37,10 @@ from impodo.domain.odoo.contracts import (
     record_snapshot_payload,
 )
 from impodo.domain.odoo_provenance import OdooOriginBatch, OdooRelationshipOriginColumn
+from impodo.domain.odoo_relationship_scope import (
+    OdooRelationshipCaptureAction, OdooRelationshipScope, OdooRelationshipScopeDecision,
+)
+from impodo.domain.odoo_source_scope import RelatedDataHandling
 from impodo.domain.preparation.source import SourceRow
 from impodo.domain.serialization import content_hash
 from impodo.domain.shared.access import CapabilityAuthorizationPolicy, LOCAL_ACTOR
@@ -241,7 +245,7 @@ class ScopedTransferFixture:
             requested,
         )
 
-    def match(self):
+    def match(self, relationship_scope=None):
         self.captured.clear()
         self.match_plan = DestinationMatchingService(self).check(
             self.workspace,
@@ -254,6 +258,7 @@ class ScopedTransferFixture:
             reader=self.reader,
             recorded_by="Data manager",
             source_origins=self.origins,
+            relationship_scope=relationship_scope,
             record_snapshot_sink=self.captured.append,
         )
         self.records = self.captured[0]
@@ -318,6 +323,48 @@ class ScopedTransferFixture:
 
 
 class ScopedOdooTransferTests(TestCase):
+    def test_matching_preserves_reviewed_edges_without_inventing_leaf_links(self):
+        for major in (19, 20):
+            for mode in ("LOCAL", "REMOTE"):
+                for inverse in (False, True):
+                    with self.subTest(major=major, mode=mode, inverse=inverse):
+                        fixture = ScopedTransferFixture(major, mode)
+                        child, parent = fixture.schema.models
+                        optional = _relation("optional_record_id", "Optional record", "many2one", child.name)
+                        excluded = replace(optional, name="excluded_record_id")
+                        inverse_field = _relation("z_children_ids", "Children", "one2many", child.name, relation_field="parent_id")
+                        other_inverse = replace(inverse_field, name="a_other_children_ids")
+                        fixture.schema = replace(fixture.schema, models=(child, replace(parent, fields=(*parent.fields, optional, excluded, inverse_field, other_inverse))))
+                        reviewed = OdooRelationshipScopeDecision(
+                            source_model=parent.name if inverse else child.name,
+                            field_name=inverse_field.name if inverse else "parent_id",
+                            relation_model=child.name if inverse else parent.name,
+                            required=not inverse,
+                            handling=RelatedDataHandling.NEEDS_DECISION,
+                            action=OdooRelationshipCaptureAction.CAPTURE_LINKED,
+                            relationship_type="one2many" if inverse else "many2one",
+                        )
+                        excluded_decision = OdooRelationshipScopeDecision(
+                            source_model=parent.name, field_name=excluded.name, relation_model=child.name,
+                            required=False, handling=RelatedDataHandling.NEEDS_DECISION,
+                            action=OdooRelationshipCaptureAction.DO_NOT_CAPTURE, relationship_type="many2one",
+                        )
+                        scope = OdooRelationshipScope.create(
+                            scope_id=str(uuid4()), version=1, decisions=tuple(sorted((reviewed, excluded_decision), key=lambda item: item.identity)),
+                            recorded_at=fixture.now, recorded_by="Data manager",
+                        )
+                        plan = fixture.match(scope)
+                        self.assertTrue(plan.ready)
+                        self.assertEqual(tuple(item.field_name for item in plan.relationship_matches), ("parent_id",))
+                        if inverse:
+                            self.assertEqual(plan.relationship_matches[0].inverse_field, inverse_field.name)
+                        parent_match = next(item for item in plan.model_matches if item.model == parent.name)
+                        self.assertNotIn(optional.name, parent_match.compatible_fields + parent_match.missing_fields + parent_match.incompatible_fields)
+                        self.assertNotIn(excluded.name, parent_match.compatible_fields + parent_match.missing_fields + parent_match.incompatible_fields)
+                        compiled = compile_odoo_relationship_datasets(plan, relationship_scope=scope)
+                        self.assertEqual(sum(len(item.relationships) for item in compiled), 1)
+                        self.assertEqual(DestinationMatchPlan.from_json(plan.to_json()), plan)
+
     def test_repeated_scalar_keys_match_within_portable_parents_for_both_majors_and_modes(
         self,
     ):

@@ -380,7 +380,8 @@ projection. For another recommended identity whose scalar value is unique only
 inside a related record, Stage 4 requires an admitted **Match within** choice
 or a deliberately selected standalone scalar identity, such as an approved
 external code. The direct existing-parent slice above defines the admitted
-scope; the recursive existing-reference contract is a distinct admitted shape.
+scope; a recursive hierarchy within its own selected dataset is a distinct
+admitted shape.
 
 The [generic hierarchy identity contract](../../../src/impodo/domain/workspace/hierarchical_transfer_identity.py)
 accepts one to three reviewed scalar fields, a nullable stored searchable
@@ -390,9 +391,13 @@ crosswalk and actual field metadata, not model or field names. Protected source
 origins must cover the entire ancestor chain. The optional additional scope
 requires a selected existing-only dataset even when its captured row count is
 zero. Matching reconstructs exact literal identities and nested
-`BusinessReference` values and reads bounded candidate groups; incomplete,
-ambiguous, missing or nonblank additional scope evidence blocks matching.
-The hierarchy is reference-only: no creates, updates, or row omissions.
+`BusinessReference` values and reads bounded candidate groups. Incomplete or
+ambiguous ancestry, or a nonblank additional scope, blocks matching.
+With the `reuse_or_create` handling an ordinary transfer can create missing
+hierarchy records using compatible scalar keys, every scope relationship,
+and required create values. Existing records stay unchanged. No row omission
+or hierarchical upsert is admitted. Saved-data restore compilation does not
+admit this hierarchy shape.
 
 Odoo 20 Product Categories qualify through this same contract, with the native
 metadata-specific key recommendation and an explicitly blank Company link.
@@ -402,17 +407,33 @@ not in matching, ordering, review or execution.
 
 The compiler independently reconstructs the same hierarchy and exact
 destination binding before building the execution snapshot. A dependent record
-uses its nested reference and reviewed target binding. Preflight compares
-hierarchy-owned relationship evidence without granting write authority; the
-shared writer and reconciliation services resolve ancestors and verify that
-binding again. A previously staged snapshot with an unqualified mandatory
-identity cannot start a new journal. The original journal remains the recovery
-authority for an already-started operation.
+uses its nested reference and reviewed target binding or an incoming reference
+to the exact ancestor's portable row identity. The reviewed model wave retains
+the recursive parent relationship as a hard dependency, and the shared row
+scheduler separates parent and child writes. Execution admission checks that
+the create values reproduce the exact reviewed key and scope. Preflight
+rechecks both classifications and hierarchy-owned relationship evidence. The
+writer verifies absence before journalling and again after a prior wave: a
+branch whose reviewed incoming ancestor is absent need not be queried using
+an invented target ID, while an existing ancestor must resolve exactly. An
+unqualified mandatory identity cannot start a new journal. The original
+journal remains the recovery authority for an already-started operation.
 The [assembled transfer tests](../../../tests/application/workspace/test_category_transfer_execution.py)
 exercise both the native Category example and unrelated custom records with
 arbitrary field names through matching, order, review, preflight, compilation,
 execution, interruption recovery and independent read-back in controlled local
 and remote cases on both supported majors. The
+[hierarchy creation suite](../../../tests/application/workspace/test_hierarchy_create_transfer.py)
+checks a missing compound-key root and child, an unrelated dependent record,
+an explicitly blank external scope, unchanged existing siblings, write
+interruption before and after root acceptance, repeat matching, required
+values, classification drift and tampered create-intent rejection. These are
+controlled fixtures on both majors and connection modes, not live ORM or
+Windows performance evidence. The
+[create-ancestor lookup tests](../../../tests/application/workspace/execution/test_create_ancestor_matches.py)
+check that an approved absent parent propagates absence without an invented
+numeric destination identifier and that unresolved or ambiguous unreviewed
+ancestors still block loading. The
 [model-independence test](../../../tests/architecture/test_odoo_transfer_model_independence.py)
 guards the shared transfer modules against literal business-model dispatch.
 

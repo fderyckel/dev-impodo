@@ -737,7 +737,7 @@ class DestinationModelMatch:
 
     @property
     def hierarchical_identity(self) -> bool:
-        """Recognize a reviewed recursive existing-only hierarchical identity."""
+        """Recognize a reviewed recursive hierarchical identity."""
 
         return is_hierarchical_identity_scope(
             key_fields=self.key_fields or (self.key_field,), scope_fields=self.scope_fields,
@@ -789,8 +789,14 @@ class DestinationModelMatch:
         if self.destination_limit_reached:
             reasons.append("DESTINATION_MATCH_LIMIT_REACHED")
         if (
-            (self.destination_handling in DESTINATION_NO_WRITE_HANDLINGS or self.hierarchical_identity)
-            and self.destination_create_key_count
+            self.destination_create_key_count
+            and (
+                self.destination_handling in DESTINATION_NO_WRITE_HANDLINGS
+                or (self.hierarchical_identity and (
+                    not set(self.key_fields).issubset(self.minimum_create_fields)
+                    or not set(self.scope_fields).issubset(self.minimum_create_relationship_fields)
+                ))
+            )
         ):
             reasons.append("DESTINATION_REUSE_RECORD_MISSING")
         return tuple(reasons)

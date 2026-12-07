@@ -37,10 +37,9 @@ from impodo.domain.odoo_restore import (
     compile_odoo_restore,
 )
 from impodo.domain.odoo_saved_data import (
-    SavedOdooDataDefinition,
     SavedOdooRestoreProfile,
+    saved_identity_alias_rule_owner,
 )
-from impodo.domain.serialization import content_hash
 from impodo.domain.shared.access import Actor, Capability
 from impodo.domain.shared.tenancy import AuthorizationReceipt, RequestOrganizationScope
 from impodo.domain.source_binding import OdooSourceBinding
@@ -79,27 +78,6 @@ class SavedRestoreResult:
     issues: tuple[str, ...] = ()
     field_rows: tuple[dict[str, object], ...] = ()
     default_rows: tuple[dict[str, object], ...] = ()
-
-
-def saved_identity_alias_rule_owner(
-    profile: SavedOdooRestoreProfile, definition: SavedOdooDataDefinition
-) -> str:
-    """Bind reusable rules to source meaning and reviewed destination choices."""
-
-    if profile.project_id != definition.project_id or profile.saved_data_id != definition.saved_data_id:
-        raise WorkspaceError("The reference mappings belong to another saved data set")
-    settings = json.loads(profile.settings_json)
-    return content_hash({
-        "project_id": profile.project_id,
-        "saved_data_id": profile.saved_data_id,
-        "profile_id": profile.profile_id,
-        "source_target_hash": definition.source_target_hash,
-        "source_company_hash": definition.source_company_hash,
-        "source_major": definition.odoo_major,
-        "destination": (profile.connection_mode, profile.base_url, profile.database, profile.company_name),
-        "keys": {model: tuple(fields) for model, fields in sorted(settings.get("keys", {}).items())},
-        "scopes": {model: tuple(fields) for model, fields in sorted(settings.get("scopes", {}).items())},
-    })
 
 
 def saved_identity_alias_rules(context: WebContext, profile, definition, *, actor: Actor, manage: bool = False):
@@ -680,7 +658,7 @@ def restore_saved_odoo_data(
         if protected is None:
             raise WorkspaceError("A saved relationship artifact is missing")
         origins[dataset.dataset_id] = protected[1]
-    matching = DestinationMatchingService(context.categorical_coverage)
+    matching = DestinationMatchingService(context.categorical_coverage, local_operation=run_local_operation_sync)
     records = []
 
     def compare(current):

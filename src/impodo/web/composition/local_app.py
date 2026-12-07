@@ -29,6 +29,9 @@ from impodo.adapters.duckdb.odoo_database_binding_repository import (
     DuckDbOdooDatabaseBindingRepository,
 )
 from impodo.adapters.duckdb.odoo_saved_data_archive import OdooSavedDataArchiveBackend
+from impodo.adapters.duckdb.odoo_saved_data_comparison import (
+    DuckDbSavedOdooSnapshotComparison,
+)
 from impodo.adapters.duckdb.odoo_saved_data_projection import (
     OdooSavedDataProjectionRepository,
 )
@@ -50,6 +53,9 @@ from impodo.adapters.odoo.local_reader import LocalOdooMetadataReader
 from impodo.adapters.odoo.local_stack import LocalStackService
 from impodo.application.odoo_database_binding_service import OdooDatabaseBindingService
 from impodo.application.odoo_saved_data_archive import OdooSavedDataArchiveService
+from impodo.application.odoo_saved_data_comparison import (
+    SavedOdooVersionComparisonService,
+)
 from impodo.application.odoo_saved_data_jobs import SavedOdooDataJobManager
 from impodo.application.odoo_saved_data_service import SavedOdooDataService
 from impodo.application.odoo_saved_data_workspaces import OdooSavedDataWorkspaceService
@@ -895,9 +901,14 @@ def create_local_app(
             workspace_factory=cast(OdooSavedDataWorkspaceService, context.saved_odoo_data.workspaces),
             sources=source_repository, schemas=schema_repository,
             provenance=odoo_provenance_repository, artifacts=artifacts,
+            identity_aliases=destination_identity_aliases,
         ),
     )
     context.odoo_provenance.retained_data_version = saved_odoo_repository.retained_data_version
+    context.saved_odoo_version_comparison = SavedOdooVersionComparisonService(
+        context.saved_odoo_data,
+        DuckDbSavedOdooSnapshotComparison(artifacts, database.connection_factory),
+    )
     if preparation_jobs is not None:
         preparation_jobs.set_result_reader(
             lambda job, actor: context.preparation_recovery.current(

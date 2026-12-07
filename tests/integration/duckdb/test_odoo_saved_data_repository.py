@@ -524,6 +524,99 @@ class SavedOdooDataRegistryTests(unittest.TestCase):
             replace(profile, settings_json='{"api_key":"must not be stored"}')
 
 
+    def test_imported_profiles_publish_in_one_registry_batch_and_preserve_local_edits(
+        self,
+    ):
+        original = self.repository.create_definition(
+            self.definition, source_binding_hash=None
+        )
+        self._accept_fixture_data()
+        definition, _version = self.repository.append_version(
+            self._version(),
+            expected_revision=original.revision,
+            source_binding_hash=None,
+        )
+        now = datetime.now(UTC)
+        profiles = tuple(
+            SavedOdooRestoreProfile(
+                profile_id=str(uuid4()),
+                project_id=definition.project_id,
+                saved_data_id=definition.saved_data_id,
+                label=f"Imported destination {index}",
+                revision=1,
+                connection_mode="REMOTE",
+                base_url="https://odoo.example.test",
+                database="odoo-test",
+                company_name="Fictional company",
+                credential_workspace_id=None,
+                settings_json='{"keys":{"x.fixture":["name"]}}',
+                created_at=now,
+                updated_at=now,
+            )
+            for index in range(12)
+        )
+        identifiers = tuple(item.profile_id for item in profiles)
+        with (
+            count_duckdb_statements() as statements,
+            collect_duckdb_request_timings() as timings,
+        ):
+            self.repository.save_imported_restore_profiles(definition, profiles)
+        self.assertEqual((timings.connection_count, timings.schema_check_count), (1, 1))
+        # Four schema statements, exact definition and one bounded ID lookup.
+        # The insert uses one executemany batch (not included by this probe).
+        self.assertLessEqual(len(statements), 6)
+        with (
+            count_duckdb_statements() as statements,
+            collect_duckdb_request_timings() as timings,
+        ):
+            found = self.repository.existing_restore_profile_ids(
+                definition.project_id, definition.saved_data_id, identifiers
+            )
+        self.assertEqual(found, frozenset(identifiers))
+        self.assertEqual((timings.connection_count, timings.schema_check_count), (1, 1))
+        self.assertLessEqual(len(statements), 6)
+        changed = self.repository.save_restore_profile(
+            replace(profiles[0], label="Locally changed destination"),
+            expected_revision=1,
+        )
+        self.repository.save_imported_restore_profiles(definition, profiles)
+        self.assertEqual(
+            self.repository.get_restore_profile(
+                definition.project_id, definition.saved_data_id, changed.profile_id
+            ),
+            changed,
+        )
+        self.assertEqual(
+            len(
+                self.repository.list_restore_profiles(
+                    definition.project_id, definition.saved_data_id
+                )
+            ),
+            12,
+        )
+        missing_profile = replace(profiles[0], profile_id=str(uuid4()))
+        with self.assertRaises(MigrationConflictError):
+            self.repository.save_imported_restore_profiles(
+                replace(definition, label="Stale source"), (missing_profile,)
+            )
+        self.assertNotIn(
+            missing_profile.profile_id,
+            self.repository.existing_restore_profile_ids(
+                definition.project_id,
+                definition.saved_data_id,
+                (missing_profile.profile_id,),
+            ),
+        )
+        other = self.repository.create_definition(
+            replace(original, saved_data_id=str(uuid4())), source_binding_hash=None
+        )
+        with self.assertRaises(MigrationOperationReplayError):
+            self.repository.existing_restore_profile_ids(
+                other.project_id, other.saved_data_id, (identifiers[0],)
+            )
+
+
+
 class SavedOdooRegistryUpgradeTests(unittest.TestCase):
     def test_recognized_registry_v1_upgrades_without_changing_existing_data(
         self,

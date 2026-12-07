@@ -604,7 +604,7 @@ class CategoryTransferIdentityTests(unittest.TestCase):
             category.destination_key_binding_hash,
         )
 
-    def test_missing_category_blocks_even_preserve_linked_and_reference_only(self):
+    def test_missing_category_can_create_only_under_preserve_linked_policy(self):
         for handling in ("reuse_or_create", "reference_only"):
             with self.subTest(handling=handling):
                 fixture = SharedCategoryTransferFixture()
@@ -633,10 +633,13 @@ class CategoryTransferIdentityTests(unittest.TestCase):
                 )
                 self.assertEqual(category.source_row_count, 5)
                 self.assertEqual(category.destination_create_key_count, 1)
-                self.assertIn(
-                    "DESTINATION_REUSE_RECORD_MISSING", category.blocking_reasons
-                )
-                self.assertFalse(plan.ready)
+                if handling == "reference_only":
+                    self.assertIn("DESTINATION_REUSE_RECORD_MISSING", category.blocking_reasons)
+                    self.assertFalse(plan.ready)
+                else:
+                    self.assertTrue(plan.ready)
+                    self.assertEqual(category.minimum_create_fields, ("name",))
+                    self.assertEqual(category.minimum_create_relationship_fields, ("company_id", "parent_id"))
                 self.assertFalse(
                     any(
                         item.dataset_id == fixture.category.dataset_id
@@ -900,7 +903,7 @@ class CategoryTransferIdentityTests(unittest.TestCase):
             )
         )
         with self.assertRaisesRegex(
-            WorkspaceError, "Choose existing destination records for Product Category"
+            WorkspaceError, "Existing hierarchy records must stay unchanged"
         ):
             fixture.check(choices=choices, reader=reader)
         reader.assert_not_called()

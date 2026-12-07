@@ -47,10 +47,19 @@ version. Saved destination profiles retain field policies and reviewed defaults.
 Encrypted package download and independent-installation import preserve source
 data with new local ownership and keys.
 
-The package excludes destination profiles and protected identity-alias rules.
-Their reuse works locally; transferring them across installations is
-unimplemented. An independent import currently requires a new destination
-profile and re-entered reference aliases before checking and restoring.
+The current encrypted package can also include saved destination profiles and
+protected identity-alias rules. An independent import creates new local profile
+identities and encrypts the imported rules with the receiving installation's
+keys. The data manager can exclude saved destinations when downloading a source
+package. Credentials and previous destination approvals are never transferred.
+The imported choices still require fresh destination checks and approval.
+
+The [independent-installation regression](../../tests/integration/web/test_aliased_saved_restore_flow.py)
+passed on 7 December 2026 with controlled Odoo 19 and Odoo 20 local and remote
+transports. Each case imported a captured package without source access,
+restored through its imported reference aliases, independently read back the
+intended records and links, and repeated the restore without duplicate creates.
+The joined reset and interrupted-restart acceptance remains open.
 
 The delivered field surface remains bounded by the qualified capture policy.
 Company-dependent property fields, translations, binary content and attachments
@@ -336,12 +345,12 @@ instead of silently deleting the last usable version.
 
 | Responsibility | Delivered behavior | Remaining boundary |
 | --- | --- | --- |
-| Capture configuration and refresh | [Saved-data service](../../src/impodo/application/odoo_saved_data_service.py) creates configuration revisions and publishes complete immutable versions with durable retry evidence. | Added, changed and removed record comparisons are still required. Reviewed source rebind after a reset needs an explicit contract and acceptance coverage. |
-| Immutable ownership and portability | [Saved workspaces](../../src/impodo/application/odoo_saved_data_workspaces.py) project retained source data into fresh runs. Source package export/import assigns new local ownership and keys. | Destination-profile and protected-alias-rule transfer across installations is unimplemented. Today create a new profile and re-enter aliases after import. Implement that transfer before qualifying a joined import with remembered choices, restore, read-back and repeat without source access. |
+| Capture configuration and refresh | [Saved-data service](../../src/impodo/application/odoo_saved_data_service.py) creates configuration revisions and publishes complete immutable versions with durable retry evidence. The [comparison service](../../src/impodo/application/odoo_saved_data_comparison.py) compares added, changed, removed and unchanged records between adjacent versions within the same reviewed source generation, configuration and read scope. | Comparisons outside that identity boundary remain explicitly unavailable. Live reset and source-rebind acceptance remain open. |
+| Immutable ownership and portability | [Saved workspaces](../../src/impodo/application/odoo_saved_data_workspaces.py) project retained source data into fresh runs. The current encrypted package can include destination profiles and protected reference aliases, and the receiving installation assigns new local ownership and keys. The controlled source-off import, restore, read-back and repeat pass on both majors and both connection modes. | Qualify the joined interrupted-restart and database-reset scenario, conflicting target scopes, and real ORM behavior. |
 | Capture eligibility | The qualified capture policy exposes excluded coverage and supports admitted fields. | Company-dependent properties, translations, binary content and attachments remain excluded capability extensions. The first version does not establish a complete Chart of Accounts backup. |
-| Destination policies | [Restore compilation](../../src/impodo/domain/odoo_restore.py) and [restore composition](../../src/impodo/web/composition/saved_odoo_restore.py) apply field policies, schema decisions and effective verification through the shared transfer engine. Profiles retain one admitted direct existing-parent matching scope and protected scalar aliases for existing-only references, including Company A to Company B. | Broader parent/company identities and composite/scoped alias datasets remain unsupported. The matching-scope parent must currently be unscoped and uniquely present in the destination. Live qualification and the full package-import/restore journey remain separate. |
+| Destination policies | [Restore compilation](../../src/impodo/domain/odoo_restore.py) and [restore composition](../../src/impodo/web/composition/saved_odoo_restore.py) apply field policies, schema decisions and effective verification through the shared transfer engine. Profiles retain one admitted direct existing-parent matching scope and protected scalar aliases for existing-only references, including Company A to Company B. | Broader parent/company identities and composite/scoped alias datasets remain unsupported. The matching-scope parent must currently be unscoped and uniquely present in the destination. Live qualification remains separate. |
 | Database reset and recovery | Restores use fresh workspaces, destination evidence and journals. Retained data can be opened without source access. | A local restore operation identity does not prove database generation. Qualify explicit reset declaration, stale-journal rejection, reused numeric IDs and source rebind at the same endpoint. |
-| Retention | Complete saved versions are pinned against ordinary expiry and successful-load cleanup. Retained versions currently block project deletion. | Add deliberate saved-version removal, affected-run disclosure and visible storage-budget resolution. |
+| Retention | Complete saved versions are pinned against ordinary expiry and successful-load cleanup. Retained versions currently block project deletion. The [retention view](../../src/impodo/application/odoo_saved_data_retention.py) discloses the retained evidence size and references from the owning Data version and runs. | Deliberate removal needs a durable retirement and admission fence, monotonic version numbers, protected cleanup and a recoverable storage-budget resolution. The read-only view does not authorize deletion or establish reclaimable disk bytes. |
 | Operator and release qualification | Controlled route and application tests cover both majors and local/remote fixtures. | Complete fresh browser visual review, live ORM round trips, joined restart/recovery cases and applicable platform/performance evidence. |
 
 Use the shared checklist for priorities and exit conditions. Preserve the

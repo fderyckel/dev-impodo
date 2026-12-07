@@ -87,6 +87,12 @@ the previous complete version. Capture during a quiet period: the Odoo API
 reads models over an interval, rather than taking a simultaneous database
 snapshot. Impodo stops when its checks detect changes during the capture.
 
+Select **Retention details** beside a saved version to review its recorded
+capture size and the runs that use its Data version. Impodo lists the first
+50 runs and shows the total, including runs that have not completed a restore.
+This view does not remove data. The recorded capture size is not a measure of
+how much disk space deletion could recover.
+
 ### Check and restore a version
 
 1. Under **Restore a saved version**, choose the **Saved data version**.
@@ -185,11 +191,16 @@ rebuild their links. It does not include Odoo API keys or earlier permission
 to write into a destination. You need destination access when restoring.
 The package password is required when importing.
 
-The package does not include saved destinations or their reference mappings.
-After importing on another Impodo installation, create a new destination profile
-and enter any **Use different destination values** mappings again before checking
-and restoring the data. Existing saved destinations and mappings can be reused
-in their original local project; the package does not carry them elsewhere.
+Keep **Include saved destinations and reference mappings** selected to carry
+remembered matching fields, field policies, required values, and reference
+mappings into the other installation. Uncheck it if you only need the source
+records, or if the destination choices no longer fit the saved version.
+
+After importing, select a saved destination and enter its API key. Check the
+destination again before confirming **Restore all**. Reimporting the same
+package does not replace changes you have made to those saved destinations.
+If Impodo reports a retired package format, keep that file and download a new
+protected package from its original saved version.
 
 ## What to check
 

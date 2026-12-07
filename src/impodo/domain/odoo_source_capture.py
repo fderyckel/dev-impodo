@@ -921,11 +921,12 @@ def is_odoo_capture_value_field(field: SchemaField | None) -> bool:
 
 
 def is_odoo_capture_filter_field(field: SchemaField | None) -> bool:
-    """Return whether a capturable value may also bound record membership."""
+    """Return whether a capturable value has an admitted filter value type."""
 
     return bool(
         field is not None
         and is_odoo_capture_value_field(field)
+        and field.type in {"boolean", "char", "date", "datetime", "integer", "selection", "text"}
         and field.searchable is True
     )
 

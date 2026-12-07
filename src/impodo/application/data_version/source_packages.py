@@ -23,7 +23,12 @@ from impodo.application.shared.artifacts import (
     ArtifactStoreError,
     DataVersionSourceArtifactStore,
 )
+from impodo.domain.odoo.company_capture_manifest import (
+    COMPANY_CAPTURE_MANIFEST_KEY,
+    OdooCompanyCaptureManifest,
+)
 from impodo.domain.odoo.source_company_scope import OdooSourceCompanyScopeReference
+from impodo.domain.odoo_source_policy import odoo_source_policy_hash
 from impodo.domain.preparation.source import SourceLoadError
 from impodo.domain.project.foundation import (
     FaultInjector,
@@ -40,6 +45,11 @@ from impodo.domain.source_binding import (
     FileSourceBinding,
     OdooSourceBinding,
     SourceBinding,
+)
+from impodo.domain.source_snapshot import (
+    SourceSnapshot,
+    SourceSnapshotColumn,
+    SourceSnapshotSchema,
 )
 from impodo.domain.workspace.contracts import SourceDataset, SourceDatasetColumn
 
@@ -238,6 +248,10 @@ class SourcePackageDataset:
     def to_mapping_dataset(self) -> SourceDataset:
         """Return the exact dataset contract consumed by mapping services."""
 
+        if COMPANY_CAPTURE_MANIFEST_KEY in self.manifest:
+            raise MigrationFoundationError(
+                "Company-scoped datasets require the group-aware transfer workflow."
+            )
         return SourceDataset(
             dataset_id=self.dataset_id,
             name=self.display_name,
@@ -343,9 +357,10 @@ class DataVersionSourcePackage:
                 raise MigrationFoundationError(
                     "Company choices require an Odoo source package"
                 )
-            # No multi-context dataset contract has yet been qualified.
             if self.datasets:
-                self.require_single_context_source()
+                self._validate_company_capture_set()
+        elif any(COMPANY_CAPTURE_MANIFEST_KEY in dataset.manifest for dataset in self.datasets):
+            raise MigrationFoundationError("Company capture requires its reviewed company scope")
         files = _unique(self.files, lambda item: item.file_id, "Source files")
         catalogs = _unique(
             self.catalogs,
@@ -442,6 +457,69 @@ class DataVersionSourcePackage:
             raise MigrationFoundationError(
                 "A draft source package cannot have a freeze time"
             )
+
+    def _validate_company_capture_set(self) -> None:
+        """Reject a partial, mixed or stale set of company-scoped draft datasets."""
+        scope = self.odoo_company_scope
+        if scope is None:
+            raise MigrationFoundationError("Company capture requires its reviewed company scope")
+        if any(COMPANY_CAPTURE_MANIFEST_KEY not in dataset.manifest for dataset in self.datasets):
+            self.require_single_context_source()
+        manifests = tuple(
+            OdooCompanyCaptureManifest.from_dict(item.manifest.get(COMPANY_CAPTURE_MANIFEST_KEY))
+            for item in self.datasets
+        )
+        plan_hashes = tuple(sorted(item.plan_hash for item in manifests))
+        first = manifests[0]
+        if (
+            len({item.model for item in manifests}) != len(manifests)
+            or any(
+                item.set_plan_hashes != plan_hashes
+                or item.scope_hash != scope.logical_hash
+                or item.project_id != self.project_id
+                or item.data_version_id != self.data_version_id
+                or item.plan_revision + 1 != self.revision
+                or item.publication_id != first.publication_id
+                or item.odoo_major != first.odoo_major
+                or item.context_hashes != first.context_hashes
+                for item in manifests
+            )
+        ):
+            raise MigrationFoundationError("Company capture model set is incomplete or stale")
+        for dataset, manifest in zip(self.datasets, manifests, strict=True):
+            if (
+                not isinstance(dataset.source, OdooSourceBinding)
+                or dataset.source.model != manifest.model
+                or dataset.source.capture_selection_hash != manifest.plan_hash
+                or dataset.source.policy_hash != odoo_source_policy_hash(manifest.odoo_major)
+                or dataset.source.context_hash != manifest.context_hashes[0]
+                or dataset.dataset_id != manifest.dataset_id
+                or dataset.row_count != manifest.row_count
+                or dataset.snapshot_hash != manifest.snapshot_hash
+                or dataset.manifest.get("parquet_sha256") != manifest.snapshot_artifact_hash
+                or dataset.manifest.get("physical_selection_hash") != manifest.capture_set_hash
+            ):
+                raise MigrationFoundationError("Company capture snapshot bindings are incomplete")
+            try:
+                SourceSnapshot(
+                    data_version_id=self.data_version_id, dataset_id=dataset.dataset_id,
+                    dataset_name=dataset.display_name, source=dataset.source,
+                    physical_selection_hash=manifest.capture_set_hash,
+                    reader_contract_version=int(str(dataset.manifest["reader_contract_version"])),
+                    schema=SourceSnapshotSchema.create(SourceSnapshotColumn.create(
+                        ordinal=column.ordinal, stable_key=column.stable_key,
+                        source_name=column.source_name, candidate_type=column.candidate_type,
+                    ) for column in dataset.columns),
+                    row_count=dataset.row_count,
+                    data_logical_hash=str(dataset.manifest["data_logical_hash"]),
+                    logical_hash=dataset.snapshot_hash,
+                    parquet_storage_key=dataset.snapshot_storage_key,
+                    parquet_sha256=manifest.snapshot_artifact_hash,
+                    created_at=self.updated_at,
+                )
+            except (KeyError, ValueError, TypeError) as error:
+                raise MigrationFoundationError("Company capture snapshot manifest is invalid") from error
+
 
     def require_acceptance_ready(self) -> None:
         """Reject an incomplete draft before DataVersion acceptance."""

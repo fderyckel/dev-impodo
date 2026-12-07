@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Saved version retention · {{ project.display_name }} · Impodo{% endblock %}
+{% block content %}
+  {% set references = impact.references %}
+  <div class="page-heading">
+    <div>
+      <p class="eyebrow">{{ project.display_name }}</p>
+      <h1>Retention details for version {{ impact.version_number }}</h1>
+      {% if references.latest %}<span class="status current">Latest version</span>{% endif %}
+      {% if references.saved_version_count == 1 %}<span class="status review">Only saved version</span>{% endif %}
+    </div>
+  </div>
+  <section class="form-card" aria-label="Saved evidence">
+    <h2>Saved evidence</h2>
+    {% if impact.captured_payload_bytes is not none %}
+      <p>{{ "{:,}".format(impact.captured_payload_bytes) }} bytes of recorded capture data and protected source evidence.</p>
+      <p><small>This is the size recorded at capture, not the disk space that could be recovered.</small></p>
+    {% else %}
+      <p class="status review">Capture size unavailable</p>
+      <p>The saved evidence could not be matched to its recorded size.</p>
+    {% endif %}
+    <dl class="summary-list">
+      <div><dt>Saved versions using this Data version</dt><dd>{{ references.data_version_saved_references }}</dd></div>
+      <div><dt>Capture operations</dt><dd>{{ references.capture_operation_count }}</dd></div>
+      <div><dt>Restore generations</dt><dd>{{ references.restore_binding_count }}</dd></div>
+      <div><dt>Child Data versions</dt><dd>{{ references.child_data_version_count }}</dd></div>
+      <div><dt>Destination profiles using these workspaces</dt><dd>{{ references.credential_profile_count }}</dd></div>
+    </dl>
+  </section>
+  <section class="form-card" aria-label="Runs sharing saved evidence">
+    <h2>Runs sharing this Data version</h2>
+    <p>{{ references.run_count }} runs · {{ references.workspace_count }} workspaces</p>
+    {% if references.runs %}
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead><tr><th scope="col">Run</th><th scope="col">Status</th><th scope="col">Use</th></tr></thead>
+          <tbody>
+            {% for run in references.runs %}
+              <tr><th scope="row">Run {{ run.run_number }}</th><td>{{ run.status.value|lower|capitalize }}</td><td>{% if run.capture_run %}Capture{% else %}Uses saved Data version{% endif %}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% if references.run_count > references.runs|length %}
+        <p>Showing the first {{ references.runs|length }} of {{ references.run_count }} runs.</p>
+      {% endif %}
+    {% endif %}
+  </section>
+  <p class="muted">This read-only view describes direct references. It does not remove data or determine what can be safely deleted.</p>
+  <div class="actions"><a class="button navigation" href="/projects/{{ project.project_id }}/saved-odoo-data?selected={{ saved_data_id }}#saved-data-versions">Back to saved versions</a></div>
+{% endblock %}

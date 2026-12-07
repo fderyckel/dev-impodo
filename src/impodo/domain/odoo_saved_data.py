@@ -24,6 +24,7 @@ from impodo.domain.project.foundation import (
 )
 from impodo.domain.run.setup import OdooConnectionMode, validate_odoo_base_url
 from impodo.domain.serialization import canonical_json, content_hash
+from impodo.domain.workspace.errors import WorkspaceError
 
 MAX_SAVED_ODOO_CONFIG_BYTES = 2 * 1024 * 1024
 MAX_SAVED_ODOO_MODELS = 100
@@ -31,6 +32,15 @@ _MODEL = re.compile(r"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*\Z")
 _FORBIDDEN_CONFIG_KEYS = frozenset(
     {"api_key", "password", "secret", "credentials", "access_token", "refresh_token"}
 )
+
+
+class RetiredSavedOdooArchiveError(WorkspaceError):
+    """The package needs a fresh export; keep its original source evidence."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This saved Odoo package uses a retired format. Keep the original package and download a new protected package from its saved version."
+        )
 
 
 def _validate_config(value: object, *, depth: int = 0) -> None:
@@ -58,7 +68,9 @@ def _reject_json_constant(value: str) -> object:
     raise MigrationFoundationError(f"Saved Odoo configuration contains {value}")
 
 
-def _canonical_config(encoded: str) -> str:
+def canonical_saved_odoo_config(encoded: str) -> str:
+    """Validate and canonicalize reusable settings without credentials."""
+
     if len(encoded.encode("utf-8")) > MAX_SAVED_ODOO_CONFIG_BYTES:
         raise MigrationFoundationError(
             "Saved Odoo configuration exceeds its size limit"
@@ -133,7 +145,9 @@ class SavedOdooDataDefinition:
         require_aware(self.updated_at, "updated_at")
         if self.updated_at < self.created_at:
             raise MigrationFoundationError("Saved Odoo update predates its creation")
-        object.__setattr__(self, "config_json", _canonical_config(self.config_json))
+        object.__setattr__(
+            self, "config_json", canonical_saved_odoo_config(self.config_json)
+        )
 
     @property
     def content_hash(self) -> str:
@@ -271,13 +285,52 @@ class SavedOdooRestoreProfile:
             raise MigrationFoundationError(
                 "Restore profile update predates its creation"
             )
-        object.__setattr__(self, "settings_json", _canonical_config(self.settings_json))
+        object.__setattr__(
+            self, "settings_json", canonical_saved_odoo_config(self.settings_json)
+        )
 
     @property
     def content_hash(self) -> str:
         """Bind the exact remembered destination and portable policy settings."""
 
         return content_hash(asdict(self))
+
+
+def saved_identity_alias_rule_owner(
+    profile: SavedOdooRestoreProfile, definition: SavedOdooDataDefinition
+) -> str:
+    """Bind reusable rules to source meaning and reviewed destination choices."""
+
+    if (
+        profile.project_id != definition.project_id
+        or profile.saved_data_id != definition.saved_data_id
+    ):
+        raise WorkspaceError("The reference mappings belong to another saved data set")
+    settings = json.loads(profile.settings_json)
+    return content_hash(
+        {
+            "project_id": profile.project_id,
+            "saved_data_id": profile.saved_data_id,
+            "profile_id": profile.profile_id,
+            "source_target_hash": definition.source_target_hash,
+            "source_company_hash": definition.source_company_hash,
+            "source_major": definition.odoo_major,
+            "destination": (
+                profile.connection_mode,
+                profile.base_url,
+                profile.database,
+                profile.company_name,
+            ),
+            "keys": {
+                model: tuple(fields)
+                for model, fields in sorted(settings.get("keys", {}).items())
+            },
+            "scopes": {
+                model: tuple(fields)
+                for model, fields in sorted(settings.get("scopes", {}).items())
+            },
+        }
+    )
 
 
 @dataclass(frozen=True, slots=True)

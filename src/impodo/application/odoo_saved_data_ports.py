@@ -12,6 +12,7 @@ from impodo.domain.odoo_saved_data import (
     SavedOdooRestoreProfile,
     SavedOdooSetSummary,
 )
+from impodo.domain.odoo_saved_data_retention import SavedOdooRetentionReferences
 
 
 class SavedOdooDataRepository(Protocol):
@@ -72,6 +73,10 @@ class SavedOdooDataRepository(Protocol):
         self, project_id: str, saved_data_id: str, version_number: int
     ) -> SavedOdooDataVersion: ...
 
+    def retention_impact_references(
+        self, version: SavedOdooDataVersion
+    ) -> SavedOdooRetentionReferences: ...
+
     def get_version_for_operation(
         self, project_id: str, saved_data_id: str, operation_id: str
     ) -> SavedOdooDataVersion | None: ...
@@ -113,6 +118,16 @@ class SavedOdooDataRepository(Protocol):
     def list_project_restore_bindings(
         self, project_id: str, *, limit: int = 100, offset: int = 0
     ) -> tuple[SavedOdooRestoreBinding, ...]: ...
+
+    def existing_restore_profile_ids(
+        self, project_id: str, saved_data_id: str, profile_ids: tuple[str, ...]
+    ) -> frozenset[str]: ...
+
+    def save_imported_restore_profiles(
+        self,
+        definition: SavedOdooDataDefinition,
+        profiles: tuple[SavedOdooRestoreProfile, ...],
+    ) -> None: ...
 
     def save_restore_profile(
         self, profile: SavedOdooRestoreProfile, *, expected_revision: int | None

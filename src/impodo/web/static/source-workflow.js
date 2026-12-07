@@ -2,6 +2,34 @@
 
 document.addEventListener("DOMContentLoaded", () => {
   for (const form of document.querySelectorAll("[data-capture-plan-form]")) {
+    const filterControls = form.querySelector("[data-capture-filter-controls]");
+    if (filterControls) {
+      const firstField = filterControls.querySelector('[name="filter_field"]');
+      const rows = filterControls.querySelector("[data-capture-extra-filter-rows]");
+      const template = filterControls.querySelector("[data-capture-filter-template]");
+      const add = filterControls.querySelector("[data-add-capture-filter]");
+      const maximum = Number(filterControls.dataset.maxExtraFilters);
+      const updateFilters = () => {
+        add.disabled = !firstField.value || rows.children.length >= maximum;
+      };
+      add.addEventListener("click", () => {
+        if (add.disabled) return;
+        rows.appendChild(template.content.cloneNode(true));
+        rows.lastElementChild.querySelector('select').focus();
+        updateFilters();
+      });
+      rows.addEventListener("click", (event) => {
+        const remove = event.target.closest("[data-remove-capture-filter]");
+        if (!remove) return;
+        remove.closest("[data-capture-extra-filter-row]").remove();
+        updateFilters();
+        (add.disabled ? firstField : add).focus();
+      });
+      firstField.addEventListener("change", updateFilters);
+      form.addEventListener("reset", () => queueMicrotask(updateFilters));
+      updateFilters();
+      add.hidden = false;
+    }
     form.addEventListener("invalid", (event) => {
       const advancedOptions = event.target.closest("[data-capture-advanced-options]");
       if (advancedOptions) advancedOptions.open = true;

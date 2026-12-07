@@ -23,6 +23,11 @@ from impodo.domain.odoo_saved_data import (
     SavedOdooRestoreProfile,
     SavedOdooSetSummary,
 )
+from impodo.domain.odoo_saved_data_retention import (
+    MAX_RETENTION_RUN_DETAILS,
+    SavedOdooRetentionReferences,
+    SavedOdooRunReference,
+)
 from impodo.domain.project.foundation import (
     MigrationConflictError,
     MigrationFoundationError,
@@ -33,6 +38,7 @@ from impodo.domain.project.foundation import (
     require_revision,
     require_uuid,
 )
+from impodo.domain.run.models import MigrationRunState
 from impodo.domain.serialization import canonical_json
 
 from .migration_foundation_database import MigrationFoundationDatabase
@@ -483,6 +489,74 @@ class DuckDbSavedOdooDataRepository:
                 connection, project_id, saved_data_id, version_number
             )
 
+    def retention_impact_references(
+        self, version: SavedOdooDataVersion
+    ) -> SavedOdooRetentionReferences:
+        """Read exact direct references and a bounded run page in one snapshot."""
+
+        with self._connect() as connection:
+            connection.begin()
+            try:
+                definition = self._get_definition(
+                    connection, version.project_id, version.saved_data_id
+                )
+                current = self._get_version(
+                    connection, version.project_id, version.saved_data_id,
+                    version.version_number,
+                )
+                if current != version:
+                    raise MigrationConflictError("Saved version changed; reload")
+                self._workspace(
+                    connection, version.project_id, version.workspace_id,
+                    data_version_id=version.data_version_id, frozen=True,
+                )
+                counts = connection.execute(
+                    """WITH scope(project_id, saved_data_id, data_version_id) AS
+                         (VALUES (?, ?, ?))
+                       SELECT
+                         (SELECT COUNT(*) FROM saved_odoo_data_version v WHERE v.project_id = s.project_id AND v.saved_data_id = s.saved_data_id),
+                         (SELECT COUNT(*) FROM saved_odoo_data_version v WHERE v.project_id = s.project_id AND v.data_version_id = s.data_version_id),
+                         (SELECT COUNT(*) FROM saved_odoo_capture_operation o WHERE o.project_id = s.project_id AND o.data_version_id = s.data_version_id),
+                         (SELECT COUNT(*) FROM saved_odoo_restore_binding b WHERE b.project_id = s.project_id AND b.data_version_id = s.data_version_id),
+                         (SELECT COUNT(*) FROM data_version d WHERE d.project_id = s.project_id AND d.parent_data_version_id = s.data_version_id),
+                         (SELECT COUNT(*) FROM saved_odoo_restore_profile p JOIN migration_workspace w ON w.workspace_id = p.credential_workspace_id WHERE p.project_id = s.project_id AND w.project_id = s.project_id AND w.data_version_id = s.data_version_id),
+                         (SELECT COUNT(*) FROM migration_run r WHERE r.project_id = s.project_id AND r.data_version_id = s.data_version_id),
+                         (SELECT COUNT(*) FROM migration_workspace w WHERE w.project_id = s.project_id AND w.data_version_id = s.data_version_id)
+                         FROM scope s""",
+                    [version.project_id, version.saved_data_id, version.data_version_id],
+                ).fetchone()
+                if counts is None:
+                    raise self._corruption()
+                rows = connection.execute(
+                    """SELECT r.run_number, r.state,
+                              EXISTS(SELECT 1 FROM migration_workspace w
+                                     WHERE w.workspace_id = ? AND w.migration_run_id = r.migration_run_id)
+                       FROM migration_run r
+                       WHERE r.project_id = ? AND r.data_version_id = ?
+                       ORDER BY r.run_number LIMIT ?""",
+                    [version.workspace_id, version.project_id, version.data_version_id,
+                     MAX_RETENTION_RUN_DETAILS],
+                ).fetchall()
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return SavedOdooRetentionReferences(
+            latest=definition.latest_version == version.version_number,
+            saved_version_count=int(counts[0]),
+            data_version_saved_references=int(counts[1]),
+            capture_operation_count=int(counts[2]),
+            restore_binding_count=int(counts[3]),
+            child_data_version_count=int(counts[4]),
+            credential_profile_count=int(counts[5]),
+            run_count=int(counts[6]),
+            workspace_count=int(counts[7]),
+            runs=tuple(
+                SavedOdooRunReference(int(row[0]), MigrationRunState(str(row[1])), bool(row[2]))
+                for row in rows
+            ),
+        )
+
     def append_version(
         self,
         version: SavedOdooDataVersion,
@@ -839,6 +913,86 @@ class DuckDbSavedOdooDataRepository:
         if any(item.project_id != project_id for item in bindings):
             raise self._corruption()
         return bindings
+
+    def existing_restore_profile_ids(
+        self, project_id: str, saved_data_id: str, profile_ids: tuple[str, ...]
+    ) -> frozenset[str]:
+        """Locate only the bounded imported identity set, regardless of pagination."""
+        self._identifiers(project_id, saved_data_id)
+        if (
+            not profile_ids
+            or len(profile_ids) > 100
+            or len(set(profile_ids)) != len(profile_ids)
+        ):
+            raise MigrationFoundationError(
+                "Imported destination profile identities are invalid"
+            )
+        for identifier in profile_ids:
+            require_uuid(identifier, "profile_id")
+        with self._connect() as connection:
+            self._get_definition(connection, project_id, saved_data_id)
+            return self._existing_profile_ids(
+                connection, project_id, saved_data_id, profile_ids
+            )
+
+    @staticmethod
+    def _existing_profile_ids(connection, project_id, saved_data_id, profile_ids):
+        rows = connection.execute(
+            """SELECT profile_id, project_id, saved_data_id
+               FROM saved_odoo_restore_profile WHERE profile_id = ANY(?)""",
+            [list(profile_ids)],
+        ).fetchall()
+        if any(
+            (project, saved) != (project_id, saved_data_id)
+            for _, project, saved in rows
+        ):
+            raise MigrationOperationReplayError(
+                "Imported destination profile identity is already used"
+            )
+        return frozenset(str(identifier) for identifier, _, _ in rows)
+
+    def save_imported_restore_profiles(
+        self,
+        definition: SavedOdooDataDefinition,
+        profiles: tuple[SavedOdooRestoreProfile, ...],
+    ) -> None:
+        """Publish missing portable profiles together; never replace later edits."""
+        identifiers = tuple(profile.profile_id for profile in profiles)
+        if (
+            definition.latest_version is None
+            or not profiles
+            or len(profiles) > 100
+            or len(set(identifiers)) != len(identifiers)
+            or any(
+                profile.project_id != definition.project_id
+                or profile.saved_data_id != definition.saved_data_id
+                or profile.revision != 1
+                or profile.credential_workspace_id is not None
+                for profile in profiles
+            )
+        ):
+            raise MigrationFoundationError("Imported destination profiles are invalid")
+        with self._connect(write=True) as connection:
+            current = self._get_definition(
+                connection, definition.project_id, definition.saved_data_id
+            )
+            if current != definition:
+                raise MigrationConflictError(
+                    "The imported source changed; retry admission"
+                )
+            existing = self._existing_profile_ids(
+                connection, definition.project_id, definition.saved_data_id, identifiers
+            )
+            values = [
+                self._profile_values(profile)
+                for profile in profiles
+                if profile.profile_id not in existing
+            ]
+            if values:
+                connection.executemany(
+                    "INSERT INTO saved_odoo_restore_profile VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    values,
+                )
 
     def save_restore_profile(
         self, profile: SavedOdooRestoreProfile, *, expected_revision: int | None

@@ -10,8 +10,10 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from impodo.adapters.duckdb.request_timing import collect_duckdb_request_timings
+from impodo.adapters.duckdb.unit_of_work import _read_databases
 from impodo.application.destination_matching_service import DestinationMatchKeyChoice
-from impodo.domain.odoo.contracts import ConnectorTransportError
+from impodo.domain.odoo.contracts import ConnectorTransportError, RecordSnapshot
+from impodo.domain.shared.models import TargetRecord
 from impodo.domain.odoo_database_binding import OdooDatabaseBindingRole
 from impodo.domain.workspace.destination_matching import DestinationMatchPlan
 from impodo.domain.workspace.workbench import (
@@ -23,6 +25,7 @@ from impodo.web.routers.destination_matching import _matching_rows
 from impodo.web.target_credentials import TargetCredentialRole, store_target_credential
 from tests.application.workspace import test_destination_matching as domain_fixtures
 from tests.integration.web import test_transfer_page_reads as fixtures
+from tests.integration.web import test_aliased_saved_restore_flow as linked_fixture
 from tests.support import browser_scenarios
 from tests.support.database_probe import count_duckdb_statements
 from tests.support.hierarchy_correction import MappingForm
@@ -30,6 +33,117 @@ from tests.support.identity import resolve_local_actor
 
 
 class DestinationMatchingRecoveryTests(unittest.TestCase):
+    def test_frozen_linked_scope_matching_and_recovery_share_local_database_owners(self):
+        for major in (19, 20):
+            for mode in OdooConnectionMode:
+                with self.subTest(major=major, mode=mode):
+                    fixture = linked_fixture.AliasedSavedRestoreFlowTests("runTest")
+                    fixture.setUp()
+                    try:
+                        self._exercise_linked_matching(fixture, major, mode)
+                    finally:
+                        fixture.tearDown()
+
+    def _exercise_linked_matching(self, fixture, major, mode):
+        definition, _, schema = fixture._capture(major, mode, unreviewed_leaf=True, duplicate_root=True)
+        ws = definition.source_workspace_id
+        context = fixture.app.state.context
+        actor = resolve_local_actor(context)
+        state = context.queries.get(ws)
+        configured = context.workspace_states.configure_transfer_destination(
+            ws, actor=actor, expected_revision=state.revision, odoo_connection_mode=mode,
+            odoo_base_url="http://127.0.0.1:9877" if mode is OdooConnectionMode.LOCAL else "https://destination.example.test",
+            odoo_database="destination",
+        )
+        identity = context.identity_resolver.resolve({"authenticated": True})
+        review_database_binding(context, configured, OdooDatabaseBindingRole.DESTINATION,
+            actor=actor, scope=identity.organization_scope, authorization_receipt=identity.authorization,
+            base_url=configured.destination_odoo_base_url, database=configured.destination_odoo_database)
+        credential = store_target_credential(fixture.secrets, configured, TargetCredentialRole.DESTINATION_TRANSFER,
+            "fixture-destination-key", persistent=False)
+        verified = context.workspace_states.verify_transfer_destination(ws, actor=actor,
+            expected_revision=configured.revision, target_hash=transfer_destination_identity_hash(configured),
+            credential_binding_hash=credential.binding_hash, read_principal_hash="sha256:" + "1" * 64,
+            odoo_version=f"{major}.0")
+        selection = context.queries.get_source_selection(ws)
+        scope = context.queries.get_current_odoo_relationship_scope(ws)
+        self.assertFalse(any(item.field_name == "x_optional_contact_id" for item in scope.decisions))
+        self.assertEqual(len(selection.datasets), 2)
+        original_probe = context.read_identity_probe
+        def identity_probe(*args):
+            self.assertIsNone(getattr(_read_databases, "connections", None))
+            return original_probe(*args)
+        failed = False
+        def reader(destination, _key, metadata_requests, record_requests):
+            self.assertIsNone(getattr(_read_databases, "connections", None))
+            if failed:
+                raise ConnectorTransportError("Controlled unavailable destination")
+            metadata = linked_fixture._metadata(destination, schema)
+            requested = {request.model: request.fields for request in record_requests}
+            self.assertNotIn("x_optional_contact_id", next(item.fields for item in metadata_requests if item.model == linked_fixture.REFERENCE))
+            records = {model: (TargetRecord(model, 901, {"name": linked_fixture.SOURCE_REFERENCE}),) if model == linked_fixture.REFERENCE else () for model in requested}
+            return metadata, RecordSnapshot(metadata.fingerprint, records, requested)
+        data = {"csrf_token": fixture.csrf, "revision": str(verified.revision),
+            "match_key": [f"{item.dataset_id}::{item.columns[0].stable_key}" for item in selection.datasets],
+            "destination_handling": [f"{item.dataset_id}::{'reference_only' if item.source.model == linked_fixture.REFERENCE else 'transfer'}" for item in selection.datasets]}
+        path = f"/workspaces/{ws}/destination-matching"
+        with patch.object(context, "read_identity_probe", identity_probe), patch.object(context, "destination_match_reader", reader):
+            with count_duckdb_statements() as statements, collect_duckdb_request_timings() as timings:
+                response = fixture._post(path, data)
+            self.assertEqual(response.status_code, 303, response.text[-3000:])
+            checked = context.queries.get(ws)
+            plan = checked.destination_match_plan
+            self.assertIsNotNone(plan)
+            self.assertEqual(tuple((item.model, item.field_name) for item in plan.relationship_matches), (("res.partner", linked_fixture.RELATION),))
+            self.assertFalse(plan.ready)
+            self.assertEqual(next(item for item in plan.model_matches if item.model == "res.partner").source_duplicate_key_count, 1)
+            self.assertEqual(context.queries.get(ws).destination_match_plan, plan)
+            # Admission, origins, local plan, local relationships and save each
+            # retain at most one owner per distinct database path/configuration.
+            self.assertLessEqual(timings.connection_count, 25)
+            self.assertLessEqual(timings.schema_check_count, 21)
+            self.assertLessEqual(len(statements), 305)
+            self.assertEqual(sum("duckdb_columns()" in sql for sql in statements), timings.schema_check_count)
+            self.assertEqual(timings.lock_retry_count, 0)
+            reopened = fixture.client.get(path, follow_redirects=False)
+            self.assertEqual(reopened.status_code, 200)
+            failed = True
+            data["revision"] = str(checked.revision)
+            with count_duckdb_statements() as statements, collect_duckdb_request_timings() as timings:
+                rejected = fixture._post(path, data)
+            self.assertEqual(rejected.status_code, 422, rejected.text[-3000:])
+            self.assertIn("Controlled unavailable destination", rejected.text)
+            self.assertEqual(context.queries.get(ws), checked)
+            self.assertLessEqual(timings.connection_count, 21)
+            self.assertLessEqual(timings.schema_check_count, 18)
+            self.assertLessEqual(len(statements), 243)
+            self.assertEqual(sum("duckdb_columns()" in sql for sql in statements), timings.schema_check_count)
+            self.assertEqual(timings.lock_retry_count, 0)
+            failed = False
+            retried = fixture._post(path, data)
+            self.assertEqual(retried.status_code, 303, retried.text[-3000:])
+            self.assertEqual(context.queries.get(ws).destination_match_plan.relationship_matches, plan.relationship_matches)
+            current = context.queries.get(ws)
+            root = next(item for item in current.destination_match_plan.model_matches if item.model == "res.partner")
+            for action in ("exclude", "restore"):
+                changed = fixture._post(f"{path}/record-scope", {
+                    "csrf_token": fixture.csrf, "revision": str(current.revision),
+                    "match_plan_hash": current.destination_match_plan.content_hash,
+                    "dataset_id": root.dataset_id, "row_number": "1", "record_action": action,
+                })
+                self.assertEqual(changed.status_code, 303, changed.text[-3000:])
+                current = context.queries.get(ws)
+                root = next(item for item in current.destination_match_plan.model_matches if item.model == "res.partner")
+                self.assertEqual(root.excluded_source_row_numbers, (1,) if action == "exclude" else ())
+                self.assertEqual(tuple(item.field_name for item in current.destination_match_plan.relationship_matches), (linked_fixture.RELATION,))
+                self.assertEqual(current.destination_match_plan.ready, action == "exclude")
+                if action == "exclude":
+                    ordered = fixture._post(f"/workspaces/{ws}/transfer-order", {"csrf_token": fixture.csrf, "revision": str(current.revision)})
+                    self.assertEqual(ordered.status_code, 303, ordered.text[-3000:])
+                    current = context.queries.get(ws)
+                    self.assertTrue(current.transfer_order_plan.ready)
+            self.assertIsNone(current.transfer_order_plan)
+
     def test_pending_identifiers_are_limited_to_captured_fields(self):
         now = datetime.now(UTC)
         workspace = domain_fixtures._workspace(now)

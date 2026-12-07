@@ -230,9 +230,9 @@ class TransferPreflightService:
         hierarchy_dataset_ids = {
             item.dataset_id for item in package.datasets if item.hierarchical_identity
         }
-        # Hierarchy-owned relationships are protected identity evidence, not
-        # approved writes. Require that evidence to remain unchanged rather
-        # than treating it as a new write relationship on every recheck.
+        # Every hierarchy-owned relationship contributes protected evidence.
+        # Check the entire read scope, including links outside approved writes;
+        # approved minimum-create links are also compared below.
         prior_hierarchy_relations = {
             (item.dataset_id, item.field_name): item
             for item in approved_match.relationship_matches
@@ -353,7 +353,7 @@ def _restored_field_name(plan: OdooRestorePlan | None, name: str) -> str:
 def _effective_write_fields(item: DestinationModelMatch, plan: OdooRestorePlan | None = None) -> tuple[str, ...]:
     """Return the exact fields the approved model policy could write."""
 
-    if item.hierarchical_identity:
+    if item.hierarchical_identity and not item.destination_create_key_count:
         return ()
     if item.destination_handling not in DESTINATION_CREATE_ONLY_HANDLINGS:
         return tuple(sorted(_restored_field_name(plan, name) for name in item.compatible_fields))

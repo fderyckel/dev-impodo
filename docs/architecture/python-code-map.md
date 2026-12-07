@@ -124,8 +124,9 @@ mapped business identities and references.
 
 `web/composition/identity_aliases.py` authorizes protected replay before source
 or target I/O. `web/presenters/identity_alias_forms.py` bounds editable drafts.
-The saved-restore composition binds reusable rules to source and destination
-meaning and revalidates them for each fresh run. This supports explicit company
+`domain/odoo_saved_data.py` binds reusable rules to source and destination
+meaning for both the saved-restore composition and package portability. The
+composition revalidates them for each fresh run. This supports explicit company
 name/code mapping and an aliased existing parent of a scoped child. It does not
 add writes to reference records or admit composite/scoped alias datasets.
 
@@ -134,8 +135,16 @@ add writes to reference records or admit composite/scoped alias datasets.
 The DuckDB archive backend selects exact retained members;
 `odoo_saved_data_archive_payload.py` validates semantic coverage, and
 `odoo_saved_data_archive_import.py` gives imported data new local ownership and
-encryption keys. No original credential or destination write approval is
-transported.
+encryption keys. Optional portable destination profiles and protected alias
+rules receive new local owners and encryption bindings; prior credential
+references and destination write approval are not transported.
+
+`application/odoo_saved_data_comparison.py` checks stable source identity and
+coverage for adjacent retained versions. Its DuckDB adapter compares typed
+snapshot rows and protected relationship changes within one reviewed generation.
+`application/odoo_saved_data_retention.py` projects the authorized version's
+recorded evidence size and bounded registry references; neither read-only
+view changes saved data or execution authority.
 
 The [developer Odoo workflow](../developer/workflow/02-odoo-data.md#saved-odoo-data-and-repeat-restoration)
 owns route, retention, consistency, compatibility and verification details.

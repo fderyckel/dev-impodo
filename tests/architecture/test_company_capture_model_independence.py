@@ -12,6 +12,9 @@ SHARED_MODULES = (
     "domain/odoo/company_scoped_capture.py",
     "adapters/odoo/company_scoped_capture.py",
     "application/data_version/company_scoped_capture.py",
+    "application/data_version/company_capture_publication.py",
+    "domain/odoo/company_capture_manifest.py",
+    "adapters/protected_odoo_company_capture.py",
 )
 MODEL_IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+")
 

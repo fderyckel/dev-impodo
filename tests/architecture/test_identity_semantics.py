@@ -59,6 +59,9 @@ CANONICAL_IDENTITY_FIELDS = {
     ("src/impodo/domain/odoo_database_binding.py", "OdooDatabaseBinding"): {
         "project_id", "workspace_id", "organization_id",
     },
+    ("src/impodo/domain/odoo/company_capture_manifest.py", "OdooCompanyCaptureManifest"): {
+        "project_id", "data_version_id",
+    },
     ("src/impodo/domain/odoo/source_company_scope.py", "OdooSourceCompanyScope"): {
         "project_id", "data_version_id",
     },
@@ -83,6 +86,7 @@ TRUE_PROJECT_ID_TYPES = frozenset(
         # The protected Project evidence belongs to the named DataVersion,
         # not to the workspace requesting it.
         "domain/odoo/source_company_scope.py::OdooSourceCompanyScope",
+        "domain/odoo/company_capture_manifest.py::OdooCompanyCaptureManifest",
         "domain/cutover/models.py::ApplicationQualificationEvidence",
         "domain/cutover/models.py::CutoverPlan",
         "domain/cutover/models.py::CutoverPlanQualification",
