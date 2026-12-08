@@ -59,6 +59,7 @@ class MigrationFoundationDatabase:
                 {
                     ".project-evidence-protected",
                     ".recipes-protected",
+                    ".saved-odoo-archive-holders",
                     "artifacts",
                     "projects",
                     "registry.duckdb",
@@ -77,6 +78,7 @@ class MigrationFoundationDatabase:
                     in {
                         ".project-evidence-protected",
                         ".recipes-protected",
+                        ".saved-odoo-archive-holders",
                         "artifacts",
                         "projects",
                     }

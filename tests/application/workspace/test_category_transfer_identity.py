@@ -20,6 +20,12 @@ from impodo.domain.odoo_relationship_scope import (
     OdooRelationshipScope,
     OdooRelationshipScopeDecision,
 )
+from impodo.domain.odoo_restore import (
+    CompiledRestoreField,
+    OdooRestorePlan,
+    RestoreLinkPolicy,
+    RestoreValuePolicy,
+)
 from impodo.domain.odoo_source_scope import RelatedDataHandling
 from impodo.domain.preparation.source import SourceRow
 from impodo.domain.shared.models import (
@@ -870,7 +876,7 @@ class CategoryTransferIdentityTests(unittest.TestCase):
             fixture.check(reader=reader)
         reader.assert_not_called()
 
-    def test_saved_restore_requires_ordinary_migration_for_native_shared_hierarchy(
+    def test_saved_restore_hierarchy_rejects_creation_policy(
         self,
     ):
         fixture = SharedCategoryTransferFixture()
@@ -884,9 +890,18 @@ class CategoryTransferIdentityTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(
             WorkspaceError,
-            "Use an ordinary Odoo migration for this hierarchy",
+            "Saved restore hierarchy records must use the reviewed existing-only policy",
         ):
-            fixture.check(reader=reader)
+            fixture.check(reader=reader, restore_plans={
+                model.name: OdooRestorePlan(
+                    model.name, fixture.schema.odoo_version, fixture.schema.odoo_version,
+                    tuple(CompiledRestoreField(
+                        field, field, RestoreValuePolicy.USE_SAVED, RestoreLinkPolicy.REPLACE,
+                    ) for field in model.fields),
+                    model.fields, (), (), (), (),
+                )
+                for model in fixture.schema.models if model.name != "res.company"
+            })
         reader.assert_not_called()
 
     def test_category_update_policy_cannot_prepare_new_category_writes(self):

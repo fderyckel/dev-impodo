@@ -13,8 +13,8 @@ from impodo.adapters.duckdb.request_timing import collect_duckdb_request_timings
 from impodo.adapters.duckdb.unit_of_work import _read_databases
 from impodo.application.destination_matching_service import DestinationMatchKeyChoice
 from impodo.domain.odoo.contracts import ConnectorTransportError, RecordSnapshot
-from impodo.domain.shared.models import TargetRecord
 from impodo.domain.odoo_database_binding import OdooDatabaseBindingRole
+from impodo.domain.shared.models import TargetRecord
 from impodo.domain.workspace.destination_matching import DestinationMatchPlan
 from impodo.domain.workspace.workbench import (
     OdooConnectionMode,
@@ -24,8 +24,8 @@ from impodo.web.composition.database_bindings import review_database_binding
 from impodo.web.routers.destination_matching import _matching_rows
 from impodo.web.target_credentials import TargetCredentialRole, store_target_credential
 from tests.application.workspace import test_destination_matching as domain_fixtures
-from tests.integration.web import test_transfer_page_reads as fixtures
 from tests.integration.web import test_aliased_saved_restore_flow as linked_fixture
+from tests.integration.web import test_transfer_page_reads as fixtures
 from tests.support import browser_scenarios
 from tests.support.database_probe import count_duckdb_statements
 from tests.support.hierarchy_correction import MappingForm
@@ -67,7 +67,14 @@ class DestinationMatchingRecoveryTests(unittest.TestCase):
             odoo_version=f"{major}.0")
         selection = context.queries.get_source_selection(ws)
         scope = context.queries.get_current_odoo_relationship_scope(ws)
-        self.assertFalse(any(item.field_name == "x_optional_contact_id" for item in scope.decisions))
+        self.assertFalse(any(
+            item.field_name in {"x_optional_contact_id", "x_optional_predecessor_id"}
+            for item in scope.decisions
+        ))
+        leaf = next(item for item in selection.datasets if item.source.model == linked_fixture.REFERENCE)
+        origin = context.odoo_provenance.read_current_origins(ws, actor=actor, dataset_id=leaf.dataset_id)
+        self.assertIsNotNone(origin)
+        self.assertEqual(origin[1][0].relationships, ())
         self.assertEqual(len(selection.datasets), 2)
         original_probe = context.read_identity_probe
         def identity_probe(*args):
@@ -80,7 +87,11 @@ class DestinationMatchingRecoveryTests(unittest.TestCase):
                 raise ConnectorTransportError("Controlled unavailable destination")
             metadata = linked_fixture._metadata(destination, schema)
             requested = {request.model: request.fields for request in record_requests}
-            self.assertNotIn("x_optional_contact_id", next(item.fields for item in metadata_requests if item.model == linked_fixture.REFERENCE))
+            self.assertTrue(
+                {"x_optional_contact_id", "x_optional_predecessor_id"}.isdisjoint(
+                    next(item.fields for item in metadata_requests if item.model == linked_fixture.REFERENCE)
+                )
+            )
             records = {model: (TargetRecord(model, 901, {"name": linked_fixture.SOURCE_REFERENCE}),) if model == linked_fixture.REFERENCE else () for model in requested}
             return metadata, RecordSnapshot(metadata.fingerprint, records, requested)
         data = {"csrf_token": fixture.csrf, "revision": str(verified.revision),

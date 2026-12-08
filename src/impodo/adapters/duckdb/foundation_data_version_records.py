@@ -61,7 +61,11 @@ class FoundationDataVersionRecords(FoundationRepositoryMixin):
                     """SELECT d.*, EXISTS(
                            SELECT 1 FROM saved_odoo_version_retirement
                            WHERE data_version_id = d.data_version_id
-                       ) AS saved_version_retired
+                       ) AS saved_version_retired,
+                       EXISTS(SELECT 1 FROM project_operation_intent i
+                              WHERE i.owner_id = d.data_version_id AND i.owner_kind = 'DATA_VERSION'
+                                AND i.project_id = d.project_id AND i.kind = 'COMPANY_ARCHIVE_SOURCE_ROOT'
+                                AND i.state IN ('PENDING', 'COMMITTED')) AS archive_source_reserved
                        FROM data_version d WHERE d.data_version_id = ?""",
                     [data_version_id],
                 )
@@ -70,6 +74,8 @@ class FoundationDataVersionRecords(FoundationRepositoryMixin):
                 row = rows[0]
                 if row.pop("saved_version_retired"):
                     raise SavedOdooVersionRetiredError()
+                if row.pop("archive_source_reserved"):
+                    raise MigrationConflictError("An archived company DataVersion requires the archive group restore workflow")
             else:
                 row = self._exact_row(
                     connection,
@@ -130,6 +136,13 @@ class FoundationDataVersionRecords(FoundationRepositoryMixin):
                        source_package_hash = ?, optimistic_revision = ?,
                        updated_at = ?, frozen_at = ?
                  WHERE data_version_id = ? AND optimistic_revision = ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM project_operation_intent archive
+                        WHERE archive.owner_kind = 'DATA_VERSION'
+                          AND archive.owner_id = data_version.data_version_id
+                          AND archive.kind = 'COMPANY_ARCHIVE_SOURCE_ROOT'
+                          AND archive.state IN ('PENDING', 'COMMITTED')
+                   )
                    AND NOT EXISTS (
                        SELECT 1 FROM project_operation_intent intent
                         WHERE intent.owner_kind = 'DATA_VERSION'

@@ -1,22 +1,24 @@
 from __future__ import annotations
 
+import time
+import unittest
 from dataclasses import replace
 from threading import Event
-import time
 from types import SimpleNamespace
-import unittest
 
-from impodo.domain.shared.access import LOCAL_ACTOR
-from impodo.application.odoo_capture_job_service import OdooCaptureJobManager
-from impodo.domain.odoo_source_capture import OdooSourceCaptureCancelled
+from impodo.application.odoo_capture_job_service import (
+    OdooCaptureJobManager,
+    OdooCaptureJobStateError,
+)
+from impodo.application.workspace.access import WorkspaceAccessContext
 from impodo.application.workspace.odoo_capture_jobs import (
     OdooCaptureJobStatus,
     OdooCapturePhase,
     OdooCaptureProgress,
 )
+from impodo.domain.odoo_source_capture import OdooSourceCaptureCancelled
 from impodo.domain.project.foundation import MigrationIdentifierConfusionError
-from impodo.application.workspace.access import WorkspaceAccessContext
-
+from impodo.domain.shared.access import LOCAL_ACTOR
 
 PROJECT_ID = "10000000-0000-4000-8000-000000000001"
 WORKSPACE_ID = "20000000-0000-4000-8000-000000000001"
@@ -51,6 +53,34 @@ class OdooCaptureJobManagerTests(unittest.TestCase):
             )
 
         self.assertIsNone(self.manager.active(WORKSPACE_ID))
+
+    def test_group_work_serializes_with_ordinary_capture_and_cancels(self) -> None:
+        self.manager = OdooCaptureJobManager(_Publication())
+        started = Event()
+
+        def group_work(cancellation, progress):
+            started.set()
+            progress(OdooCaptureProgress(OdooCapturePhase.FINALIZING, 0, 0, 0, 0, 0))
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if cancellation():
+                    raise OdooSourceCaptureCancelled("cancelled")
+                time.sleep(0.005)
+            raise AssertionError("Expected cancellation")
+
+        first = self.manager.enqueue_group(WORKSPACE_ID, "Group", group_work, access_context=_access_context())
+        self.assertTrue(started.wait(2))
+        self.assertTrue(first.group_capture)
+        duplicate = self.manager.enqueue_group(WORKSPACE_ID, "Group", group_work, access_context=_access_context())
+        self.assertEqual(duplicate.job_id, first.job_id)
+        with self.assertRaisesRegex(OdooCaptureJobStateError, "Another capture"):
+            self.manager.enqueue(WORKSPACE_ID, "Ordinary", 1, object(), access_context=_access_context(), actor=LOCAL_ACTOR)
+        other = replace(_access_context(), workspace_id="50000000-0000-4000-8000-000000000001")
+        queued = self.manager.enqueue(other.workspace_id, "Ordinary", 1, object(), access_context=other, actor=LOCAL_ACTOR)
+        self.assertEqual(queued.status, OdooCaptureJobStatus.QUEUED)
+        self.manager.cancel(WORKSPACE_ID, first.job_id)
+        self.assertEqual(_wait_for_terminal(self.manager, WORKSPACE_ID, first.job_id).status, OdooCaptureJobStatus.CANCELLED)
+        self.assertEqual(_wait_for_terminal(self.manager, other.workspace_id, queued.job_id).status, OdooCaptureJobStatus.SUCCEEDED)
 
     def test_reports_stream_counters_and_published_manifest(self) -> None:
         publication = _Publication()

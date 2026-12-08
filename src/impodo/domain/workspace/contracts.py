@@ -35,7 +35,8 @@ WORKSPACE_EVIDENCE_IDENTITY_CONTRACT_VERSION = 2
 class SourceDatasetSet(Protocol):
     """Expose dataset shape without inventing an owning workspace identity."""
 
-    datasets: tuple[SourceDataset, ...]
+    @property
+    def datasets(self) -> tuple[SourceDataset, ...]: ...
 
 
 @dataclass(frozen=True, slots=True)

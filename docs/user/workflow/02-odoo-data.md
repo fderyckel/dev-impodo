@@ -296,6 +296,15 @@ then keeps dated versions of those records. **Update saved data** captures the
 complete configured scope; **Restore all** checks and restores a selected
 version into the chosen same-major destination.
 
+For an accepted multi-company capture, the saved-data page can retain that
+group, compare complete adjacent versions, and download an encrypted group
+package. **Capture a fresh version** opens a new source review; save only a
+complete accepted successor. Earlier versions stay unchanged. When importing
+an encrypted group package, choose **Multi-company package**. The receiving
+Project owns the accepted historical data; it does not inherit the old
+source key or a destination approval. Group archive restoration remains
+separate from the ordinary **Restore all** action.
+
 Restoration can use a retained version without contacting the original source.
 For source-company choices, field policies, schema differences, protected
 downloads and importing on another installation, follow

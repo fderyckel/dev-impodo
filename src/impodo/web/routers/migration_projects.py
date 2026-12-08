@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from uuid import uuid4
 
 from fastapi import APIRouter, Request
@@ -10,21 +11,32 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from impodo.adapters.odoo.local_stack import LocalStackError
+from impodo.application.data_version.company_archive_coordinator import (
+    CompanyArchiveRestoreCoordinator,
+)
+from impodo.application.data_version.company_mapping_selection_contracts import (
+    company_mapping_group_id,
+)
 from impodo.application.shared.identity import ResolvedRequestIdentity
 from impodo.application.shared.secrets import SecretStoreError
+from impodo.domain.data_version.models import DataVersionPurpose, DataVersionState
 from impodo.domain.project.foundation import (
     MigrationConflictError,
     MigrationFoundationError,
     MigrationNotFoundError,
 )
-from impodo.domain.shared.access import AuthorizationError, Capability
+from impodo.domain.project.models import MigrationProjectStatus
+from impodo.domain.run.models import MigrationRunPurpose, MigrationRunState
+from impodo.domain.shared.access import Actor, AuthorizationError, Capability
 from impodo.domain.workspace.workbench import SourceMode
 
 from ...domain.recipe.models import RecipeError, RecipeIntegrityError
+from ..company_destination_review import CompanyDestinationReviewKey
 from ..composition.page_reads import run_local_operation, run_page_read
 from ..context import WebContext
 from ..forms import _form_values, _revision, _secure_form, _text
 from ..presenters.common import _flash, _render
+from ..presenters.company_destination import company_destination_project_action
 from ..presenters.project_history import project_authoring_history
 from ..presenters.project_outcome import project_outcome_snapshot
 from ..presenters.project_overview import project_overview_action
@@ -33,6 +45,7 @@ from ..presenters.project_saved_data import (
     project_saved_data_overview,
     saved_data_action,
 )
+from ..presenters.project_workspace_action import ProjectOverviewAction
 from ..presenters.recipes import build_recipe_change_view, build_recipe_definition_view
 from ..request_identity import request_identity
 from ..security import require_session
@@ -40,6 +53,7 @@ from ..target_credentials import (
     TargetCredentialRemovalReason,
     delete_target_credentials,
 )
+from .company_archive_destination import company_archive_destination_href
 from .recipe_revision import build_recipe_revision_router, can_revise_recipe
 
 
@@ -412,6 +426,62 @@ def _render_recipe_detail(
     )
 
 
+def _accepted_company_overview_action(
+    context: WebContext,
+    project_id: str,
+    source_workspace_id: str,
+    *,
+    actor: Actor,
+    session_token: str,
+) -> ProjectOverviewAction:
+    """Read one selected group's value-free local control status, never its rows."""
+    base = company_destination_project_action(project_id, source_workspace_id, actor=actor)
+    group = context.company_transfer_group
+    if group is None or base.href is None:
+        return base
+    jobs = context.company_group_review_jobs
+    active = jobs.active(
+        CompanyDestinationReviewKey(actor, session_token, project_id, source_workspace_id)
+    ) if jobs is not None else None
+    if active is not None:
+        return company_destination_project_action(
+            project_id, source_workspace_id, actor=actor, active=active
+        )
+    try:
+        mapping = group.mapping_selection.current_receipt(source_workspace_id, actor=actor)
+        if mapping is None:
+            return base
+        group_id = company_mapping_group_id(source_workspace_id)
+        draft = group.drafts.load_revision(project_id, group_id, actor=actor)
+        if (
+            draft.request.owner != mapping.request.owner
+            or draft.request.mapping_selection_receipt_hash != mapping.content_hash
+        ):
+            return base
+    except (AuthorizationError, MigrationFoundationError):
+        return base
+    # The actual destination and source authorities are reauthenticated on
+    # entry to matching. This landing page presents recorded control evidence
+    # only and does not read protected row artifacts or contact either Odoo.
+    review = execution = None
+    try:
+        review = group.approvals.current_review(
+            project_id, group_id, actor=actor, expected_draft_revision=draft.revision
+        )
+        if review.compilation is not None:
+            execution = group.execution.current_status(
+                project_id, group_id, actor=actor, expected_draft_revision=draft.revision
+            )
+    except AuthorizationError:
+        pass  # A user who cannot perform this action sees only prior permitted status.
+    except MigrationFoundationError:
+        return base
+    return company_destination_project_action(
+        project_id, source_workspace_id, actor=actor, has_saved_draft=True,
+        review=review, execution=execution,
+    )
+
+
 def _render_project_overview(
     request: Request,
     context: WebContext,
@@ -447,6 +517,44 @@ def _render_project_overview(
     data_version_by_id = {
         item.data_version_id: item for item in data_versions
     }
+    # Archive-origin AUTHORING versions have no ordinary authoring run. Ask
+    # the value-free archive registry only when one such version exists; the
+    # usual live/file overview does not pay an additional lookup.
+    authoring_versions = {
+        run.data_version_id for run in runs
+        if run.purpose is MigrationRunPurpose.AUTHORING
+        and run.migration_run_id != CompanyArchiveRestoreCoordinator.identity(run.data_version_id, "run")
+    }
+    archive_candidates = {
+        version.data_version_id for version in data_versions
+        if version.purpose is DataVersionPurpose.AUTHORING
+        and version.state is DataVersionState.FROZEN
+        and version.data_version_id not in authoring_versions
+    }
+    archive_sources = {}
+    archive = context.saved_odoo_company_archive
+    if archive_candidates and archive is not None and identity.actor.has(Capability.PROTECTED_EVIDENCE_READ):
+        try:
+            archive_sources = archive.project_restore_sources(project_id, actor=identity.actor)
+        except AuthorizationError:
+            pass
+    archive_hrefs = {
+        version_id: company_archive_destination_href(project_id, version_id)
+        for version_id in archive_sources if version_id in archive_candidates
+    } if (
+        project.status not in {MigrationProjectStatus.CLOSED, MigrationProjectStatus.ARCHIVED}
+        and identity.actor.has(Capability.PROJECT_EDIT)
+        and context.company_transfer_group is not None
+    ) else {}
+    # These deterministic group-only coordinator identities never enter
+    # ordinary Test/Recipe navigation, including for view-only actors.
+    coordinator_runs = {
+        CompanyArchiveRestoreCoordinator.identity(version_id, "run")
+        for version_id in archive_candidates
+    }
+    if coordinator_runs:
+        runs = tuple(run for run in runs if run.migration_run_id not in coordinator_runs)
+        workspaces = tuple(item for item in workspaces if item.migration_run_id not in coordinator_runs)
     run_by_id = {item.migration_run_id: item for item in runs}
     workspace_by_id = {item.workspace_id: item for item in workspaces}
     saved_data_overview = project_saved_data_overview(
@@ -460,10 +568,41 @@ def _render_project_overview(
             for item in workspaces
             if item.workspace_id not in saved_data_overview.internal_workspace_ids
         )
+    accepted_group_sources = (
+        context.company_transfer_group.destination_setup.project_sources(project_id, actor=identity.actor)
+        if context.company_transfer_group is not None and any(
+            item.state is DataVersionState.FROZEN and item.purpose is DataVersionPurpose.AUTHORING
+            for item in data_versions
+        ) else {}
+    )
+    # Group-owned child workspaces cannot be opened as ordinary authoring or
+    # Recipe sources or Test-run actions. Keep only each group's exact accepted
+    # source and its owner run in the ordinary project overview.
+    if accepted_group_sources:
+        source_run_ids = {
+            workspace_by_id[workspace_id].migration_run_id
+            for workspace_id in accepted_group_sources.values()
+            if workspace_id in workspace_by_id
+        }
+        runs = tuple(
+            run for run in runs
+            if run.data_version_id not in accepted_group_sources
+            or run.migration_run_id in source_run_ids
+        )
+        run_by_id = {item.migration_run_id: item for item in runs}
+        workspaces = tuple(
+            item for item in workspaces
+            if item.data_version_id not in accepted_group_sources
+            or item.workspace_id == accepted_group_sources[item.data_version_id]
+        )
     correction_journeys = context.corrections.project_overview_journeys(
         project_id, workspaces=workspace_by_id,
     )
     history = project_authoring_history(workspaces, data_version_by_id, run_by_id, correction_journeys)
+    if accepted_group_sources:
+        history = replace(history, recipe_sources=tuple(
+            item for item in history.recipe_sources if item.data_version_id not in accepted_group_sources
+        ))
     authoring_workspace = next(iter(history.open_workspaces), None)
     selected_recipe_workspace = recipe_workspace_id or request.query_params.get(
         "recipe_workspace", ""
@@ -503,6 +642,14 @@ def _render_project_overview(
                 pass
         source_mode = source[0] if source else None
     else:
+        accepted_company_action = (
+            _accepted_company_overview_action(
+                context, project_id, authoring_workspace.workspace_id, actor=identity.actor,
+                session_token=str(request.session.get("csrf_token", "")),
+            )
+            if authoring_workspace is not None and accepted_group_sources.get(authoring_workspace.data_version_id) == authoring_workspace.workspace_id
+            else None
+        )
         workspace_action = project_overview_action(
             project=project,
             authoring_workspace=authoring_workspace,
@@ -522,7 +669,22 @@ def _render_project_overview(
             draft_source=context.data_versions.repository.draft_source_summary,
             active_jobs=context,
             protected_results=protected_results,
+            accepted_company_action=accepted_company_action,
         )
+        if archive_hrefs and authoring_workspace is None and not any(
+            run.purpose is not MigrationRunPurpose.AUTHORING
+            and run.state not in {MigrationRunState.COMPLETED, MigrationRunState.CLOSED}
+            for run in runs
+        ):
+            latest = max(
+                (data_version_by_id[version_id] for version_id in archive_hrefs),
+                key=lambda version: (version.updated_at, version.version_number),
+            )
+            workspace_action = ProjectOverviewAction(
+                "current", "Preparation", "Prepare archived company destination",
+                f"Data version {latest.version_number} · Accepted archive source",
+                "Continue archive preparation", archive_hrefs[latest.data_version_id], SourceMode.ODOO,
+            )
         source_mode = workspace_action.source_mode
         overview_action = saved_data_action(
             workspace_action, saved_data_overview, project, context=context, actor=identity.actor,
@@ -546,6 +708,7 @@ def _render_project_overview(
         "project_business_overview.html",
         project=project,
         data_versions=data_versions,
+        archive_preparation_hrefs=archive_hrefs,
         runs=runs,
         recipes=recipes,
         cutover_selection=cutover_selection,

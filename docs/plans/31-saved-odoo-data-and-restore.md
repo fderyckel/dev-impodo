@@ -21,8 +21,9 @@ The first version is complete within the delivered scope below. The broader
 accepted design remains partially implemented and separately qualified.
 
 The [shared transfer and restore checklist](32-odoo-transfer-and-restore-checklist.md)
-owns the remaining work and its evidence. [Plan 05](05-odoo-to-odoo-migration.md)
-owns the shared capture, portable identity, matching, dependency and execution
+owns the remaining work and its evidence. The existing
+[shared load workflow](../developer/workflow/06-load-into-odoo.md#odoo-to-odoo-transfer-boundary-in-stage-6)
+owns the current capture, portable identity, matching, dependency and execution
 engine. This plan owns reusable capture configurations, dated data versions,
 restore policies, reset admission, archives and retention. Shared engine
 changes need acceptance coverage through both ordinary transfer and saved-data
@@ -59,7 +60,28 @@ passed on 7 December 2026 with controlled Odoo 19 and Odoo 20 local and remote
 transports. Each case imported a captured package without source access,
 restored through its imported reference aliases, independently read back the
 intended records and links, and repeated the restore without duplicate creates.
-The joined reset and interrupted-restart acceptance remains open.
+The [joined generation and recovery regression](../../tests/integration/web/test_saved_restore_generation_recovery.py)
+now uses actual persisted local stores and reconstructed application services
+in all four Odoo 19/20 local/remote controlled cases. It interrupts a native
+fictional write after its commit and before receipt, resumes the same journal
+with its original credential envelope, independently verifies no duplicate
+write, declares same-endpoint replacement with reused numeric IDs, and fences
+old approval/operation replays before Odoo. A fresh restore preserves the
+unrelated reused record. The source remains unavailable throughout restore.
+The internal [lost-session recovery check](../../src/impodo/web/composition/transfer_recovery_review.py)
+now prepares a replacement key without committing it, fences the original
+approval, snapshot, journal and generation, compares fresh exact metadata
+and read/write identity, and classifies actual recovery read-back. Its
+[regression](../../tests/integration/web/test_transfer_recovery_reauthorization_review.py)
+passes both majors and modes, including changed relationship metadata,
+stale revisions and declared reset rejection. The existing strict resume
+check is unchanged. An explicit [replacement-key confirmation and resume](../../src/impodo/web/composition/transfer_recovery_session.py)
+now binds the original journal, approval, generation, actor and revision;
+controlled Odoo 19/20 LOCAL/REMOTE tests verify recovery without duplicate
+writes and with no retained DuckDB owner during native calls. The comparable
+19 LOCAL worker reduced physical opens from 239 to 89, schema checks from
+187 to 87 and SQL statements from 1,356 to 986. Live ORM qualification and
+source rebind after actual database recreation remain separate.
 
 The delivered field surface remains bounded by the qualified capture policy.
 Company-dependent property fields, translations, binary content and attachments
@@ -346,11 +368,11 @@ instead of silently deleting the last usable version.
 | Responsibility | Delivered behavior | Remaining boundary |
 | --- | --- | --- |
 | Capture configuration and refresh | [Saved-data service](../../src/impodo/application/odoo_saved_data_service.py) creates configuration revisions and publishes complete immutable versions with durable retry evidence. The [comparison service](../../src/impodo/application/odoo_saved_data_comparison.py) compares added, changed, removed and unchanged records between adjacent versions within the same reviewed source generation, configuration and read scope. | Comparisons outside that identity boundary remain explicitly unavailable. Live reset and source-rebind acceptance remain open. |
-| Immutable ownership and portability | [Saved workspaces](../../src/impodo/application/odoo_saved_data_workspaces.py) project retained source data into fresh runs. The current encrypted package can include destination profiles and protected reference aliases, and the receiving installation assigns new local ownership and keys. The controlled source-off import, restore, read-back and repeat pass on both majors and both connection modes. | Qualify the joined interrupted-restart and database-reset scenario, conflicting target scopes, and real ORM behavior. |
+| Immutable ownership and portability | [Saved workspaces](../../src/impodo/application/odoo_saved_data_workspaces.py) project retained source data into fresh runs. The current encrypted package can include destination profiles and protected reference aliases, and the receiving installation assigns new local ownership and keys. The controlled source-off import, restore, read-back and repeat pass on both majors and both connection modes. | Controlled joined preserved-credential restart/reset coverage passed. Explicit replacement-key review, confirmation and receipt-bound same-journal resume passed controlled cases. Complete remaining conflicting target scopes and live ORM behavior. |
 | Capture eligibility | The qualified capture policy exposes excluded coverage and supports admitted fields. | Company-dependent properties, translations, binary content and attachments remain excluded capability extensions. The first version does not establish a complete Chart of Accounts backup. |
-| Destination policies | [Restore compilation](../../src/impodo/domain/odoo_restore.py) and [restore composition](../../src/impodo/web/composition/saved_odoo_restore.py) apply field policies, schema decisions and effective verification through the shared transfer engine. Profiles retain one admitted direct existing-parent matching scope and protected scalar aliases for existing-only references, including Company A to Company B. | Broader parent/company identities and composite/scoped alias datasets remain unsupported. The matching-scope parent must currently be unscoped and uniquely present in the destination. Live qualification remains separate. |
+| Destination policies | [Restore compilation](../../src/impodo/domain/odoo_restore.py) and [restore composition](../../src/impodo/web/composition/saved_odoo_restore.py) apply field policies, schema decisions and effective verification through the shared transfer engine. Profiles retain one admitted direct existing-parent matching scope and protected single or ordered two/three-component text/selection aliases for unscoped existing-only references, including Company A to Company B. | Broader parent/company identities, scoped/hierarchical aliases, unsupported composite field types, and group alias expansion remain unsupported. The matching-scope parent must currently be unscoped and uniquely present in the destination. Live qualification remains separate. |
 | Database reset and recovery | Restores use fresh workspaces, destination evidence and journals. Retained data can be opened without source access. | A local restore operation identity does not prove database generation. Qualify explicit reset declaration, stale-journal rejection, reused numeric IDs and source rebind at the same endpoint. |
-| Retention | Complete saved versions are pinned against ordinary expiry and successful-load cleanup. Retained versions currently block project deletion. The [retention view](../../src/impodo/application/odoo_saved_data_retention.py) discloses the retained evidence size and references. The confirmed browser retirement command atomically fences an expressly selected older version after checking its exact revision, hash, and isolated closed capture lineage. The immutable retirement receipt preserves the original version number and keeps the payload cleanup-pinned. | A qualified close-and-retire flow for open internal capture workspaces, wider reviewed historical-reference handling, protected cleanup and recoverable storage-budget resolution remain open. Retirement does not reclaim disk space or remove evidence. The latest complete restore point cannot retire through this bounded command. |
+| Retention | Complete saved versions are pinned against ordinary expiry and successful-load cleanup. Retained versions currently block project deletion. The [retention view](../../src/impodo/application/odoo_saved_data_retention.py) discloses the retained evidence size and references. The confirmed browser retirement command atomically fences an expressly selected older version after checking its exact revision, hash, and isolated closed capture lineage. The immutable retirement receipt preserves the original version number and keeps the payload cleanup-pinned. | A separately confirmed closure is available for a verified unused internal refresh capture; retirement rechecks availability afterward. Durable reader/worker claims now fence retirement and close. A recorded dry-run cleanup plan verifies exact retired evidence and references but does not release claims, unpin or unlink evidence. Registry v12 permits explicitly verified local saved-data read recovery using the exact original OS lock, with atomic adjacent comparison pairs and ordinary restore materialization held until durable run references. Older unproved claims, broader worker fences, protected cleanup and recoverable storage-budget resolution remain open. The latest complete restore point cannot retire through this bounded command. |
 | Operator and release qualification | Controlled route and application tests cover both majors and local/remote fixtures. | Complete fresh browser visual review, live ORM round trips, joined restart/recovery cases and applicable platform/performance evidence. |
 
 Use the shared checklist for priorities and exit conditions. Preserve the
@@ -380,10 +402,103 @@ The **Retention details** page now shows exact blockers and an explicit
 The browser route rechecks the configuration revision, selected version hash,
 actor and active saved action without silently closing a workspace. Controlled
 route tests cover both Odoo majors and local/remote configuration modes.
-A later qualified close-and-retire flow and protected cleanup workflow must
-prove the disposition of all remaining evidence and recover interrupted
-cleanup before releasing storage. Do not interpret the retirement
-receipt as authority to silently remove the final usable version.
+An older unused internal refresh capture can now be explicitly closed through
+a separate browser confirmation. The command verifies capture-operation and
+workspace lineage, frozen parent, current and historical source references,
+workspace and workbench revisions, pending project operations and active
+workspace jobs. Its registry mutation shares the ordinary workspace lifecycle
+CAS and event, and retains the saved version and every capture artifact.
+Retirement requires a separate fresh confirmation. Registry v9 now records
+durable exact reader/worker claims across archive, comparison and restore
+preparation; active claims fence retirement and closure, without elapsed-time
+expiry. Registry v10 introduces a [dry-run cleanup plan](../../src/impodo/application/odoo_saved_cleanup.py)
+for an explicitly retired version, rechecking exact immutable ownership and
+artifact metadata. It does not read or remove source rows, report reclaimable
+bytes, silently release an interrupted worker, or unpin evidence. Registry v11 added local archive-read holder proof. Registry v12
+extends the same contract to ordinary and group comparisons and ordinary
+restore materialization. All exact claims enter the registry before the
+protected read; one holder covers the complete comparison pair and the
+restore holder remains until the durable restore binding. Recovery requires
+the original unchanged file identity, exclusive lock and complete exact
+claim group, then records release and actor for each claim. Existing claims
+without holder evidence remain pinned. General DataVersion artifact readers
+outside these saved-data operations still need an authoritative exclusion
+proof for physical cleanup. Protected unlink and storage reclaim remain open.
+
+On 8 December, the controlled registry claim/retirement/upgrade suite passed
+11 tests and 6 subtests. The [group archive service](../../src/impodo/application/odoo_saved_company_archive.py)
+uses the existing encrypted codec and exact retained company capture under an
+archive claim. Both majors and modes passed the controlled group archive and
+shared package tests (11 tests, 25 subtests); export stays within 7 database
+opens/checks and 69 SQL statements, and independent offline verification has
+zero local database or Odoo calls. It grants no live generation or restore
+authority. The [retained group archive importer](../../src/impodo/adapters/duckdb/odoo_saved_company_archive_import.py)
+now re-encrypts verified members under an independently authorized receiving
+Project and immutable import receipt, with no borrowed source generation or
+credential. The controlled four-case matrix verifies exact replay, reopening
+without the original package, zero source RPC, and a shared project deletion
+reservation that fences concurrent filesystem staging. Reopen uses one database
+open and one SQL statement. It does not create a live accepted DataVersion or
+restore authorization. The offline typed source projection now reuses the
+same logical/context row accumulator as live group capture, with a distinct
+receiving archive receipt and historical source evidence. All four combined
+major/mode cases verify exact typed row equality, stale/denied/tampered checks,
+and 2 database opens and 2 SQL statements, without source RPC. Actual
+receiver-owned archived DataVersion acceptance now publishes an independently
+authenticated frozen source under the receiving Project. The registry reserves
+the creation intent and inserts the DataVersion atomically; a concurrent
+unrelated Project revision can advance without stranding that source. The
+real application composition uses the existing group projection, saved-data
+registry and protected artifact publisher. The four-mode composition test
+includes source-key deletion, group retention, protected export, independent
+import and accepted receiver-owned row verification, without source calls.
+A dedicated deterministic archive restore coordinator can now reserve its
+run/workspace atomically, replay after interruption and concurrent Project
+changes, and retain the exact historical source without a SOURCE database
+binding. Controlled four-mode acceptance/reopen tests and the composed browser
+retain, export, independent import and replay pass (including rejected wrong
+password). The saved-data group action can start a new reviewed source
+capture through the shared restart service, append only a compatible accepted
+successor, and compare the adjacent versions without contacting the old source.
+Destination restore admission for archive origin remains separate from live
+source admission.
+
+The first live Odoo 20 LOCAL saved Product round-trip trial on 8 December
+completed the ordinary transfer and saved capture. The archive exporter
+correctly rejected the runner's incomplete portable default decision
+(`odoo_default` lacked the required null value); the runner also omitted the
+explicit scopes object. Both fixture databases were cleaned up. The runner
+now uses the full closed profile shape, with a real exporter regression;
+the second live run of the corrected candidate (application build
+`sha256:3ce173ae8be83e5005b890e988aa100cb9a8080fd31956518e0362c80eba1873`)
+again verified the ordinary transfer, repeat match, read-only source and saved
+capture, then stopped at the explicit `archive_export` stage with
+`WorkspaceError` before the source was stopped or an archive imported. Both
+disposable databases were cleaned up. The four-model capture/export
+reproduction isolates the incompatibility: a governed hierarchical identity
+retains both its self-parent and additional external scope, whereas the
+archive/profile restore validator accepted only one scope. A generic shared
+hierarchy scope contract must preserve both components or reject an unsupported
+shape; dropping the second scope is not a fix. The next native Product candidate
+(`sha256:4674753005f2a381d1b1a4df49c62a114cd417517797fcd08b8792f9a6bf4262`)
+successfully exported, independently imported and physically stopped the
+original source; it failed at the destination schema check because the
+destination projection deliberately clears source UI model choices. The
+corrected restore uses the exact captured dataset models, including empty
+and linked providers, for both identity and schema. It moves the existing
+local projection read, without another database call. A strict controlled
+native-reader regression verifies that exact model-set admission and
+source-off repeat. Native offline destination write/read-back still requires
+the next live check. The exporter now streams complete
+origin packets from one shared manifest lookup, checking the exact manifest
+before encoding each model, including empty datasets; missing evidence prevents
+publication. The matching/restore batch API reuses the same decoder. A measured equivalent
+four-model (including empty Company) LOCAL export compared the former
+per-model origin lookup to the streamed implementation: manifest queries
+5→2, SQL statements 124→112, physical opens and schema inspections 6 in
+both, zero lock retries. All nine decrypted archive member hashes matched
+exactly. This is controlled call-count evidence, not a latency or platform
+speedup claim.
 
 ## Original implementation sequence
 

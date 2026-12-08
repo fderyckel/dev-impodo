@@ -23,6 +23,7 @@ from impodo.domain.workspace.destination_matching import (
 from impodo.domain.workspace.errors import WorkspaceError
 from impodo.domain.workspace.transfer_order import TransferOrderPlan
 from impodo.domain.workspace.transfer_review import (
+    TRANSFER_HIERARCHY_UPSERT_POLICY,
     TRANSFER_MODEL_POLICIES,
     TRANSFER_REVIEW_POLICY_VERSION,
     TransferReviewDataset,
@@ -31,6 +32,7 @@ from impodo.domain.workspace.transfer_review import (
     transfer_review_actions_hash,
     transfer_review_totals,
 )
+from impodo.domain.workspace.transfer_review_fields import transfer_review_field_scope
 from impodo.domain.workspace.workbench import WorkspaceState
 
 
@@ -79,6 +81,8 @@ class TransferReviewService:
                 if item.destination_handling in DESTINATION_NO_WRITE_HANDLINGS
                 else "create_if_missing"
                 if item.destination_handling in DESTINATION_CREATE_ONLY_HANDLINGS
+                else TRANSFER_HIERARCHY_UPSERT_POLICY
+                if item.hierarchy_update_or_create
                 else "upsert"
             )
             model_policy = policies.get(item.model, default_policy)
@@ -104,6 +108,8 @@ class TransferReviewService:
                     f"{item.model_label} was checked for existing hierarchy value updates. "
                     "To reuse records unchanged, check the destination again with that policy."
                 )
+            if item.hierarchy_update_or_create != (model_policy == TRANSFER_HIERARCHY_UPSERT_POLICY):
+                raise WorkspaceError("The hierarchy create-and-update policy must be explicitly checked in destination matching")
             if model_policy == "reuse_only" and item.destination_create_key_count:
                 raise WorkspaceError(
                     f"{item.model_label} has {item.destination_create_key_count} missing "
@@ -111,7 +117,7 @@ class TransferReviewService:
                 )
             will_write = (
                 item.destination_create_key_count > 0
-                or (model_policy == "upsert" and item.destination_existing_key_count > 0)
+                or (model_policy in {"upsert", TRANSFER_HIERARCHY_UPSERT_POLICY} and item.destination_existing_key_count > 0)
             )
             if will_write and item.requires_workflow_handler:
                 raise WorkspaceError(
@@ -139,7 +145,7 @@ class TransferReviewService:
                 )
         for item in match_plan.model_matches:
             if (
-                item.destination_handling in DESTINATION_CREATE_ONLY_HANDLINGS
+                (item.destination_handling in DESTINATION_CREATE_ONLY_HANDLINGS or item.hierarchy_update_or_create)
                 and item.destination_create_key_count
             ):
                 if not set(item.minimum_create_relationship_fields).issubset(
@@ -159,51 +165,11 @@ class TransferReviewService:
         scalar_write_fields_by_dataset: dict[str, tuple[str, ...]] = {}
         relationship_write_fields_by_dataset: dict[str, tuple[str, ...]] = {}
         for item in match_plan.model_matches:
-            if item.hierarchy_update_only:
-                relationship_names = set(relationships_by_owner[item.dataset_id])
-                if (
-                    item.destination_create_key_count
-                    or not item.compatible_fields
-                    or relationship_names.intersection(item.compatible_fields)
-                ):
-                    raise WorkspaceError("Hierarchy updates require existing records and reviewed non-identity scalar fields")
-                scalar_write_fields_by_dataset[item.dataset_id] = item.compatible_fields
-                relationship_write_fields_by_dataset[item.dataset_id] = ()
-                continue
-            if item.hierarchical_identity and not item.destination_create_key_count:
-                scalar_write_fields_by_dataset[item.dataset_id] = ()
-                relationship_write_fields_by_dataset[item.dataset_id] = ()
-                continue
-            if item.destination_handling in DESTINATION_CREATE_ONLY_HANDLINGS:
-                if not item.destination_create_key_count:
-                    scalar_write_fields_by_dataset[item.dataset_id] = ()
-                    relationship_write_fields_by_dataset[item.dataset_id] = ()
-                    continue
-                scalar_write_fields_by_dataset[item.dataset_id] = tuple(
-                    sorted(
-                        (
-                            set(item.minimum_create_fields)
-                            & set(item.compatible_fields)
-                        )
-                        - set(relationships_by_owner[item.dataset_id])
-                    )
-                )
-                relationship_write_fields_by_dataset[item.dataset_id] = tuple(
-                    sorted(
-                        set(item.minimum_create_relationship_fields)
-                        & set(item.compatible_fields)
-                    )
-                )
-                continue
-            scalar_write_fields_by_dataset[item.dataset_id] = tuple(
-                sorted(
-                    set(item.compatible_fields)
-                    - set(relationships_by_owner[item.dataset_id])
-                )
+            scope = transfer_review_field_scope(
+                item, relationships_by_owner[item.dataset_id]
             )
-            relationship_write_fields_by_dataset[item.dataset_id] = tuple(
-                sorted(relationships_by_owner[item.dataset_id])
-            )
+            scalar_write_fields_by_dataset[item.dataset_id] = scope.scalar_write_fields
+            relationship_write_fields_by_dataset[item.dataset_id] = scope.relationship_write_fields
         order_by_dataset = {item.dataset_id: item for item in order_plan.datasets}
         identity_aliases = {item.dataset_id: item.binding for item in match_plan.identity_alias_bindings}
         datasets = tuple(
@@ -238,6 +204,8 @@ class TransferReviewService:
                         else "create_if_missing"
                         if item.destination_handling
                         in DESTINATION_CREATE_ONLY_HANDLINGS
+                        else TRANSFER_HIERARCHY_UPSERT_POLICY
+                        if item.hierarchy_update_or_create
                         else "upsert"
                     ),
                 ),

@@ -187,7 +187,10 @@ def _progress_action(
         if capture is None:
             return None
         title = "Downloading source data"
-        href = f"{base}/sources/odoo-capture/{capture.job_id}"
+        href = (
+            f"/projects/{capture.access_context.project_id}/company-transfer/{workspace.workspace_id}/source/capture/{capture.job_id}"
+            if capture.group_capture else f"{base}/sources/odoo-capture/{capture.job_id}"
+        )
     elif (
         jobs
         and mode is SourceMode.FILE

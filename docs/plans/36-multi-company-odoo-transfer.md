@@ -46,10 +46,12 @@ context. It also produces protected scalar comparisons grouped by shared,
 company and root effects, and partial source membership candidates. The group now also reads exact destination membership observations and
 retains known outside-company effects separately from unknown global scope.
 The existing dependency scheduler produces internal per-company order
-candidates without ordinary workspace approval. Complete impact proof (or
-explicit keep decisions), the multi-company operator journey, consolidated
-approvals and coordinated loads remain planned. This plan extends
-[ordinary Odoo transfer](05-odoo-to-odoo-migration.md) and its
+candidates without ordinary workspace approval. The group review has durable
+DRAFT ownership and encrypted revision evidence. The multi-company
+operator journey, materialized child runs, consolidated approvals and
+coordinated loads remain planned; unproved impacts require explicit keep
+or independently qualified complete proof. This plan extends
+[ordinary Odoo transfer](../developer/workflow/06-load-into-odoo.md#odoo-to-odoo-transfer-boundary-in-stage-6) and its
 [shared qualification checklist](32-odoo-transfer-and-restore-checklist.md).
 It does not activate a new writer, increase a limit, change current
 documentation, or authorize a live write. The
@@ -615,12 +617,192 @@ review with exact keep choices requires no additional local database or
 Odoo I/O; stale comparison hashes are rejected. It creates no persisted
 review, child run, approval, write payload or native operation.
 
-The next increment is durable group review ownership and group-bound
-logical ownership/dependency decisions. Connect those reviewed effects to
-the existing review and preflight contracts on actual admitted child runs.
-Consolidated approvals, qualified group writes and recovery, real remote
-and Enterprise qualification, the browser journey and platform measurements
-remain open.
+The [logical operation ownership candidate](../../src/impodo/application/data_version/company_group_operation_ownership.py)
+rebuilds the exact keep decisions and per-context order, retains one owner
+per prospective create or existing-target update, and excludes genuinely
+unchanged and reused records. A missing group target has no invented
+native identifier; all scoped effects on one existing target have one owner.
+The [dependency obligations](../../src/impodo/application/data_version/company_group_dependency_obligations.py)
+use the canonical shared relationship compilation semantics and exact
+protected context-local origins: a missing or blocked provider in that
+context remains explicit even if it was observed under another company.
+An obligation is not a native row schedule; every actionable owner remains
+blocked until actual execution-row compilation. Tests on both majors and
+connection modes verify a shared logical hierarchy owner, required and
+optional links, sparse provider coverage, existing-target scoped updates,
+no duplicate creation ownership and tampered review/origin rejection.
+Ownership reconstruction adds no local database or Odoo I/O; the integrated
+three-context fixture stays within the existing local database budget.
+
+### Durable group draft ownership — 7 December 2026
+
+The [group draft service](../../src/impodo/application/data_version/company_group_draft_service.py)
+rebuilds the checked order, logical decisions and ownership from the exact
+protected inputs; it saves an immutable revision over the accepted DataVersion
+and actual destination setup workspace. The registry's forward schema v7
+binds the DRAFT-only group, revision, actor, operation and authority hashes.
+The [protected group draft store](../../src/impodo/adapters/protected_company_group_draft.py)
+encrypts bounded logical review pages with the existing project evidence
+store; the registry holds only hashes, references and control totals. Stage
+outside local database owners, then re-admit source/destination authority and
+compare-and-set the revision before publication. Exact completed replay
+returns its original saved revision, stale/concurrent operations cannot
+replace it, and unpublished artifacts are cleaned only by their own operation.
+Opening paginated protected evidence does not contact the source or publish
+an ordinary workspace plan. Controlled persisted save/reopen and revision
+cases cover both majors and modes, with structural ceilings of 12 database
+opens, 12 schema checks and 160 SQL statements for the save operation; these
+are not production or Windows timings. The draft service itself does not authorize group execution. The subsequent
+[child draft service](../../src/impodo/application/data_version/company_group_child_service.py)
+now reserves and links real group-owned DRAFT runs and workspaces with exact
+revision-bound source descriptors (registry schema v8). Its
+[controlled provisioning and replay tests](../../tests/integration/odoo/test_company_group_child_service.py)
+cover both majors and modes, interrupted store linking, new-process recovery
+and rejected stale revisions. Ordinary workspace access and mutation cannot
+bypass group ownership. The [execution source preparation](../../src/impodo/application/data_version/company_group_execution_source.py)
+opens the exact authenticated full typed source rows in one bounded scan,
+with no new Odoo calls. These are not yet executable child plans. A separate
+[initial group-backed saved capture service](../../src/impodo/application/odoo_saved_company_data_service.py)
+retains and reopens an accepted protected multi-company capture without the
+source key; it does not admit ordinary saved restore or archive operations.
+
+### Current internal integration — 8 December 2026
+
+The [source capture runtime](../../src/impodo/web/composition/company_source_capture.py)
+uses real application authorization, reviewed source generation and the
+existing source vault. Its actual composition test covers Odoo 19/20 LOCAL
+and REMOTE, capture and acceptance without the source key, and reopening the
+accepted source as matching input without Odoo. A two-model prepare comparison
+reduced local opens and schema checks from 12 to 6, SQL statements from 108
+to 54, and remote calls from 232 to 152 without changing the prepared plans. The [ordinary reviewed source bridge](../../src/impodo/application/data_version/company_capture_authoring.py)
+derives complete unfiltered model and relationship projections from the
+existing reviewed schema/plan, then verifies each grouped live field shape
+and exact local source read authority. Controlled tests across both majors and
+modes (3 tests, 32 subtests) produce the same plans and remote count as the
+explicit preparation path; unsupported filter/population/linked-only choices
+block rather than broaden the capture. It must save ordinary review before the
+scope freezes ordinary source edits. Protected authored scope v2 now persists the reviewed model set, exact field
+structure and source authority binding under the scope/package CAS. Explicit
+credential renewal invalidates prior prepared plans; a final local key check
+rejects a rotated authority before publication. Capture and offline acceptance
+passed both majors and modes; preparation SQL statements fell from 214 to 144
+with unchanged remote call counts. This does not claim atomicity across the
+vault and package stores. The source browser now preserves the ordinary relationship-action
+policy, uses the shared bounded capture job queue with progress and
+cancellation, and resumes offline after publication. The four controlled
+major/mode cases pass (28 browser/queue tests and 27 subtests).
+
+The [destination mapping service](../../src/impodo/application/data_version/company_destination_mapping_service.py)
+verifies checked explicit one-to-one company mappings against the established
+destination credential, generation and exact observed hierarchy. The [group destination setup](../../src/impodo/web/composition/company_destination_setup.py)
+now admits the first checked destination after accepted source freeze through
+the real app runtime, ordinary vault and reviewed generation. Across both
+majors and modes it checks one discovery (10 remote read-only calls), at most
+10 local opens/checks and 200 SQL statements with zero retries, no source
+calls, and no ordinary workbench bypass. The existing Stage 4 browser action
+now opens exact accepted group evidence, checks the destination and displays
+one collective company mapping review. Four controlled major/mode cases and
+19 ordinary navigation regressions passed. Large company sets use a shared
+searchable choice list rather than a quadratic options table; GET refresh
+makes no Odoo calls. The checked company mapping can now be saved under exact immutable CAS,
+replayed after restart, and checked against current local authority before
+group matching. Reopening the durable mapping uses no Odoo calls (11
+connections/schema checks and 120 SQL statements). The browser matching
+worker publishes only an exact protected draft and keeps key choices
+value-free on GET.
+The [child compilation service](../../src/impodo/application/data_version/company_group_child_compilation.py)
+uses the ordinary shared scalar row compiler and scheduler for bounded
+existing unscoped, non-aliased rows, with exact group ownership masks and
+canonical child target setups. The [compiled publication service](../../src/impodo/application/data_version/company_group_compiled_publication.py)
+retains exact protected DRAFT plan artifacts under the existing operation ledger,
+with current group/child/target/row-mask bindings and immutable replay. Eight
+controlled both-major/mode cases passed, each 21 opens/checks and 263 SQL
+statements (including source preparation and publication), no remote calls
+or lock retries. The [read-only group preflight](../../src/impodo/application/data_version/company_group_preflight.py)
+rechecks every qualified existing scalar row using the shared matching engine,
+with stable semantic data and metadata hashes independent only of observation
+time. Value/metadata drift and uncompiled dependencies block. Both major/mode
+matrices pass: 15 database opens/checks, 172 SQL and 94 bounded destination
+reads, zero source requests or retries. The [durable group approval service](../../src/impodo/application/data_version/company_group_approval_service.py)
+records a fresh exact no-drift preflight and explicit consolidated consent
+under the operation ledger. Pending/newer, expired or drifted checks invalidate
+previous consent. Controlled lost-reply/restart cases pass; durable preflight
+costs 23/23/302 (the additional selective native-execution fence) and
+the approval 10/10/132, with no RPC on consent. These are group-specific
+DRAFT receipts, never ordinary approvals or ordinary executable snapshots. Missing/shared creation, scoped or aliased
+identity and blocked dependencies remain explicit uncompiled obligations.
+
+The [native shared Account read-back tests](../../tests/integration/odoo/test_company_account_native_readback.py)
+demonstrate identical permission-scoped evidence with and without a hidden
+company membership. Neither observed result establishes global membership
+coverage or authorizes continuation. Do not widen credentials or contexts;
+shared Account execution remains blocked until independently qualified complete
+authority exists. The group-backed retained capture now supports atomic refresh,
+adjacent comparison and encrypted export/offline verification; the ordinary
+singleton restore path is still unavailable for that evidence.
+
+Durable exact draft reconstruction, compilation and consolidated browser
+review/preflight/approval now pass the controlled both-major/mode matrix.
+The reconstructed three-company preparation reuses the shared matcher and
+compilation; one redundant local pre-admission was removed (38→34 opens,
+35→31 schema inspections, 439→402 SQL, 94 read-only destination requests
+unchanged, no source calls or retries). A committed exact replay requires
+6 opens/checks and 68 SQL with no destination requests. Three independent
+20 LOCAL controlled fixture preparations from candidate build
+`sha256:6d4ad947881bc4dbc764776a28afcda02ec817dcd8438f48dc4f0ea50ef2eb9d`
+each measured exactly 34 opens, 31 schema checks, 402 SQL, 94 destination
+reads, zero source requests and zero lock retries. Instrumented wall times
+were 1.061/1.144/1.049 seconds, process CPU 1.097/1.189/1.082 seconds,
+sampled process RSS about 278/283/284 MiB (50 ms sampling). Fixture setup is
+excluded; concurrent local workloads and instrumentation overhead are not
+isolated. These are small controlled phase measurements, not a live or
+cross-platform latency claim. Current review is
+one registry read owner (32 SQL); native execution status is also one
+owner (34 SQL), without protected-plan materialization or remote I/O.
+The comparable three-write unscoped dispatch improved from 126/114/1,312
+to 117/105/1,231 (physical opens/schema checks/SQL); read-only recovery
+improved from 50/47/469 to 41/41/426. The accepted-write lost-response case
+improved from 68/64/768 to 61/57/699, and its recovery from 28/26/289 to
+23/22/252. Exact status reads retain one local owner. No database owner is
+held across native requests. Remaining: broaden qualified group operation
+admission, prove live native Account and other-model acceptance, and
+qualify applicable platform measurements.
+
+The bounded native dispatch and lost-response recovery tests now pass for
+Odoo 19/20 LOCAL/REMOTE controlled transports (2 tests, 8 subtests). They
+exercise the existing shared writer, exact original child journals and
+independent read-back rather than retransmission of an uncertain request.
+The native plan also admits existing scoped rows with one reviewed direct
+Many2one parent, a unique existing unscoped reference-only parent, supported
+text/selection identity and scalar updates only. Its protected v2 plan
+authenticates the row's direct assignment to the exact mapped company.
+Before and immediately after each native packet the runtime checks the
+scoped physical parent and direct ownership; independent child read-back
+and recovery check them again. A changed owner before a write blocks it;
+after a sent request the outcome is unknown, never an unsent rejection or
+permission to repeat the request. Five tests and sixteen subtests passed
+across both majors and modes, including late parent or owner drift and
+lost reply. Four scoped writes require 159/143/1,613 local calls plus
+14 membership-only destination reads; independent recovery uses
+41/41/426 and six grouped membership reads. Separate JSON-2 requests
+are not an atomic database-wide CAS. Scoped lookup and preparation retain
+the measured 34/31/402 cost; no per-record new database connection is
+introduced by the immutable read expectations.
+
+Shared creation, membership writes, contextual root codes and arbitrary
+relationship writes are not yet qualified. In particular, ordinary
+company-filtered Odoo visibility is not proof of complete Account
+membership outside the observed scope. Do not broaden key permissions or
+infer a shared write from that visibility.
+
+**Maintainer decision — 8 December 2026.** Keep Impodo native-only. Do not
+introduce an Odoo-side add-on or grant broader access to make an operation
+pass. A shared Account membership or root-code change that cannot be
+proved complete through the existing public native interfaces remains
+explicitly unavailable; the group may retain its checked evidence and
+continue only the independently qualified operations. This is an accepted
+capability boundary, not evidence that arbitrary Account changes passed.
+
 
 ## 1. Establish the business meaning
 
@@ -845,6 +1027,9 @@ reviewed shared-record context. If a safe native shared-account create or
 update cannot be established, stop that operation rather than creating
 independent accounts or partially populated memberships. Decide how to
 handle it before claiming complete multi-company Accounts support.
+The maintainer selected the native-only decision above: keep the blocked
+operation explicit and do not add an Odoo-side extension or widen access.
+Qualify every *admitted* native Account scenario independently.
 
 ### Package 2 — Select companies and capture once
 

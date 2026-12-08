@@ -125,7 +125,11 @@ def compile_odoo_relationship_datasets(
                     "The saved source relationship requires reuse-or-create-minimum "
                     f"handling for {related.model}"
                 )
-        if not owner.hierarchy_update_only:
+        if not owner.hierarchy_updates or (
+            owner.hierarchy_update_or_create
+            and owner.destination_create_key_count
+            and relationship.field_name in owner.minimum_create_relationship_fields
+        ):
             relationships_by_owner[owner.dataset_id].append(
                 _compile_relationship(relationship, owner, related, models_by_dataset)
             )
@@ -136,7 +140,9 @@ def compile_odoo_relationship_datasets(
             target_model=item.model,
             mode=(
                 MappingTargetMode.UPDATE
-                if item.hierarchy_update_only
+                if item.hierarchy_updates and not item.destination_create_key_count
+                else MappingTargetMode.UPSERT
+                if item.hierarchy_update_or_create
                 else MappingTargetMode.REFERENCE
                 if item.hierarchical_identity and not item.destination_create_key_count
                 else MappingTargetMode.UPSERT
@@ -259,6 +265,9 @@ def _compile_relationship(
             relationship.required or (
                 owner.hierarchical_identity and relationship.field_name == owner.scope_fields[0]
                 and owner.dataset_id == related.dataset_id and bool(owner.destination_create_key_count)
+            ) or (
+                relationship.field_name in owner.scope_fields
+                and bool(relationship.incoming_link_count)
             )
         ),
         operation="replace",

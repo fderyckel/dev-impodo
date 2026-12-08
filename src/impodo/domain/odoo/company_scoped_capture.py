@@ -311,6 +311,10 @@ def qualify_company_schema(
         raise OdooSourceCaptureConsistencyError(
             "The source model or company access changed."
         )
+    reviewed = scope.authoring.model(selection.model) if scope.authoring is not None else None
+    if reviewed is not None:
+        reviewed.require_selection(selection)
+        reviewed.require_structure(schema.to_schema_model())
     fields = {value.name: value for value in schema.fields}
     membership = _membership_field(selection, fields)
     relation_names = set(selection.relationship_names)
@@ -352,7 +356,7 @@ def qualify_company_schema(
             )
         )
     relationships = _qualify_relationships(fields, views, relation_names)
-    return OdooCompanyModelSpec(
+    spec = OdooCompanyModelSpec(
         selection.model,
         tuple(scalars),
         relationships,
@@ -369,6 +373,9 @@ def qualify_company_schema(
             }
         ),
     )
+    if reviewed is not None:
+        reviewed.require_spec(spec)
+    return spec
 
 
 def _qualify_relationships(
@@ -533,6 +540,11 @@ class OdooCompanyScopedCapturePlan:
             raise OdooSourceCaptureConsistencyError(
                 "The source company choice changed. Review the capture plan again."
             )
+
+        if scope.authoring is not None:
+            reviewed = scope.authoring.model(self.selection.model)
+            reviewed.require_selection(self.selection)
+            reviewed.require_spec(self.spec)
 
     def requests(
         self, scope: OdooSourceCompanyScope

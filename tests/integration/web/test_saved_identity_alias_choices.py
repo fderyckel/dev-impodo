@@ -19,6 +19,7 @@ from impodo.adapters.protected_project_evidence_store import (
 )
 from impodo.domain.serialization import canonical_json
 from impodo.domain.shared.access import LOCAL_ACTOR, AuthorizationError, Capability
+from impodo.domain.workspace.contracts import SchemaField, SchemaModel
 from impodo.domain.workspace.errors import WorkspaceError
 from impodo.domain.workspace.transfer_identity_aliases import identity_alias_token
 from impodo.web.composition.saved_odoo_restore import saved_identity_alias_rules
@@ -84,6 +85,11 @@ class SavedIdentityAliasChoiceTests(unittest.TestCase):
                     "selected": ("name",),
                     "fields": ({"name": "name"},),
                     "scope_fields": (),
+                    "_identity_model": SchemaModel("x.reference", "Reference", (
+                        SchemaField("name", "Name", "char", True, False, None, None, ()),
+                        SchemaField("x_region", "Region", "char", False, False, None, None, ()),
+                    )),
+                    "_identity_version": "20.0",
                     "identity_alias_prefix": "identity_alias__x.reference",
                     "identity_alias_rows": identity_alias_form_rows(aliases),
                     "identity_alias_eligible": True,

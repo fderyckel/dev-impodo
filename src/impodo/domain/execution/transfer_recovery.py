@@ -1,4 +1,4 @@
-"""Value-free evidence for a read-only reauthorization check.
+"""Value-free evidence for a replacement-key check and explicit confirmation.
 
 A check never replaces an approved snapshot or authorizes resuming a write.
 """
@@ -8,7 +8,12 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime
 
-from impodo.domain.project.foundation import require_aware, require_hash, require_uuid
+from impodo.domain.project.foundation import (
+    require_aware,
+    require_hash,
+    require_revision,
+    require_uuid,
+)
 from impodo.domain.serialization import content_hash
 
 
@@ -17,6 +22,7 @@ class TransferRecoveryReview:
     """Bind a new credential probe and recovery check to one interrupted run."""
 
     workspace_id: str
+    workspace_revision: int
     execution_run_id: str
     snapshot_hash: str
     snapshot_root_hash: str
@@ -35,7 +41,9 @@ class TransferRecoveryReview:
     api_scope_hash: str
     actor_hash: str
     observed_metadata_hash: str
+    metadata_contract_hash: str
     recovery_hash: str
+    readback_contract_hash: str
     recovery_decision_hash: str
     confirmed_count: int
     waiting_count: int
@@ -44,6 +52,7 @@ class TransferRecoveryReview:
     def __post_init__(self) -> None:
         require_uuid(self.workspace_id, "workspace_id")
         require_uuid(self.execution_run_id, "execution_run_id")
+        require_revision(self.workspace_revision)
         for value in (
             self.snapshot_hash,
             self.snapshot_root_hash,
@@ -62,7 +71,9 @@ class TransferRecoveryReview:
             self.api_scope_hash,
             self.actor_hash,
             self.observed_metadata_hash,
+            self.metadata_contract_hash,
             self.recovery_hash,
+            self.readback_contract_hash,
             self.recovery_decision_hash,
         ):
             require_hash(value, "transfer_recovery_review_hash")
@@ -90,6 +101,48 @@ class TransferRecoveryReview:
         return content_hash({"contract_version": 1, **asdict(self)})
 
     @property
+    def authority_hash(self) -> str:
+        """Bind the current local authority without exposing its evidence."""
+        return content_hash(
+            (
+                self.workspace_id,
+                self.workspace_revision,
+                self.execution_run_id,
+                self.snapshot_hash,
+                self.snapshot_root_hash,
+                self.preflight_hash,
+                self.approval_hash,
+                self.journal_hash,
+                self.database_binding_hash,
+                self.database_generation_hash,
+                self.original_credential_binding_hash,
+                self.proposed_credential_binding_hash,
+                self.actor_hash,
+            )
+        )
+
+    @property
     def authorizes_resume(self) -> bool:
         """A read-only check is not an explicit recovery approval."""
         return False
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class TransferRecoveryConfirmation:
+    """Bind explicit operator confirmation to its freshly repeated check."""
+
+    check_id: str
+    checked_receipt_hash: str
+    review: TransferRecoveryReview
+
+    def __post_init__(self) -> None:
+        require_uuid(self.check_id, "check_id")
+        require_hash(self.checked_receipt_hash, "checked_receipt_hash")
+
+    @property
+    def content_hash(self) -> str:
+        """Identify both the acknowledged receipt and the fresh observation."""
+        return content_hash(
+            ("transfer-recovery-confirmation-v1", self.check_id,
+             self.checked_receipt_hash, self.review.content_hash)
+        )

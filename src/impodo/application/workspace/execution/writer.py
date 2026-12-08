@@ -29,8 +29,8 @@ from impodo.domain.execution.odoo_write import (
 from impodo.domain.execution.recovery import projected_receipt_requirements
 from impodo.domain.execution_snapshot import (
     ExecutionRow,
-    ExecutionSnapshot,
     FieldIntent,
+    ScheduledNativeExecutionPlan,
 )
 from impodo.domain.mapping.source_record_identity import SOURCE_EXTERNAL_IDS_FIELD
 from impodo.domain.shared.access import Actor
@@ -72,7 +72,7 @@ class LoadWriter:
     def run(
         self,
         workspace_state: WorkspaceState,
-        snapshot: ExecutionSnapshot,
+        snapshot: ScheduledNativeExecutionPlan,
         run: ExecutionRun,
         executor: OdooWriteExecutor,
         actor: Actor,

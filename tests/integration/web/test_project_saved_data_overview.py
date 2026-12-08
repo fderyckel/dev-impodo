@@ -155,3 +155,72 @@ class ProjectSavedDataOverviewTests(ProjectSetupBrowserTestCase):
         unrelated = self.client.get(self._project("FILE"))
         self.assertNotIn("Pilot set", unrelated.text)
         self.assertNotIn(job.job_id, unrelated.text)
+
+    def test_group_summary_has_no_singleton_actions_and_direct_detail_is_conflict(self):
+        from impodo.domain.odoo_saved_company_data import (
+            SavedOdooCompanyConfiguration,
+            SavedOdooCompanySetWorkflowError,
+        )
+        from impodo.domain.odoo_saved_data import SavedOdooSetSummary
+
+        path = self._project("FILE")
+        project_id = path.split("/")[-1]
+        context = self.app.state.context
+        (workspace,) = context.migration_workspaces.list_for_project(
+            project_id, actor=resolve_local_actor(context)
+        )
+        repository = context.saved_odoo_data.repository
+        now = datetime.now(UTC)
+        company_hash = content_hash("fictional companies")
+        configuration = SavedOdooCompanyConfiguration(
+            3, company_hash, (("x_custom.measure", content_hash("review")),),
+            content_hash("retention request"),
+        )
+        definition = SavedOdooDataDefinition(
+            saved_data_id=str(uuid4()),
+            project_id=project_id,
+            label="Fictional company group",
+            revision=2,
+            source_workspace_id=workspace.workspace_id,
+            source_target_hash=content_hash("database"),
+            source_company_hash=company_hash,
+            odoo_major=20,
+            config_json=configuration.encode(),
+            latest_version=1,
+            created_at=now,
+            updated_at=now,
+        )
+        summary = SavedOdooSetSummary(
+            definition.saved_data_id, definition.label, 1, now,
+            workspace.workspace_id, definition.source_target_hash,
+            company_hash, False, 3,
+        )
+        saved_path = f"{path}/saved-odoo-data"
+        selected = f"{saved_path}?selected={definition.saved_data_id}"
+        version_path = f"{saved_path}/{definition.saved_data_id}/versions/1"
+        # The actual group persistence and evidence gates are exercised in
+        # test_company_saved_capture_retention; here isolate presentation.
+        with (
+            patch.object(repository, "list_definitions", return_value=(definition,)),
+            patch.object(repository, "list_set_summaries", return_value=(summary,)),
+            patch.object(repository, "get_definition", side_effect=SavedOdooCompanySetWorkflowError()),
+            patch.object(context.saved_odoo_data.source_companies, "source_labels") as source_labels,
+        ):
+            landing = self.client.get(path)
+            self.assertEqual(landing.status_code, 200, landing.text)
+            self.assertIn("Fictional company group", landing.text)
+            self.assertIn("3 companies", landing.text)
+            self.assertNotIn(f'href="{selected}"', landing.text)
+            listing = self.client.get(saved_path)
+            self.assertEqual(listing.status_code, 200, listing.text)
+            self.assertIn(
+                f'href="{saved_path}?group={definition.saved_data_id}#company-capture"',
+                listing.text,
+            )
+            self.assertNotIn(f'href="{selected}#capture-configuration"', listing.text)
+            for route in (selected, f"{version_path}/compare", f"{version_path}/retention"):
+                with self.subTest(route=route):
+                    response = self.client.get(route)
+                    self.assertEqual(response.status_code, 409, response.text)
+                    self.assertIn("multi-company saved set", response.text)
+            source_labels.assert_not_called()

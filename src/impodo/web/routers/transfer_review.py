@@ -15,7 +15,10 @@ from impodo.domain.workspace.destination_matching import (
     DESTINATION_NO_WRITE_HANDLINGS,
 )
 from impodo.domain.workspace.errors import WorkspaceError
-from impodo.domain.workspace.transfer_review import TransferReviewApproval
+from impodo.domain.workspace.transfer_review import (
+    TRANSFER_HIERARCHY_UPSERT_POLICY,
+    TransferReviewApproval,
+)
 from impodo.domain.workspace.workbench import SourceMode, WorkspaceStateError
 
 from ..composition.page_reads import run_page_read
@@ -203,6 +206,8 @@ def build_transfer_review_router(context: WebContext) -> APIRouter:
                     if item.destination_handling in DESTINATION_CREATE_ONLY_HANDLINGS
                     else "upsert"
                     if item.hierarchy_update_only
+                    else TRANSFER_HIERARCHY_UPSERT_POLICY
+                    if item.hierarchy_update_or_create
                     else _text(form, f"policy_{item.dataset_id}")
                     or "create_if_missing"
                 )

@@ -85,6 +85,7 @@
                   {% if hierarchical_identity %}
                     <option value="{{ row.dataset.dataset_id }}::reuse_or_create" {% if row.destination_handling == 'reuse_or_create' %}selected{% endif %}>Reuse existing; create missing hierarchy records</option>
                     <option value="{{ row.dataset.dataset_id }}::update_existing_hierarchy" {% if row.destination_handling == 'update_existing_hierarchy' %}selected{% endif %}>Update existing hierarchy values only</option>
+                    <option value="{{ row.dataset.dataset_id }}::update_or_create_hierarchy" {% if row.destination_handling == 'update_or_create_hierarchy' %}selected{% endif %}>Update existing values; create missing hierarchy records</option>
                   {% else %}
                     <option value="{{ row.dataset.dataset_id }}::reuse_or_create" {% if row.destination_handling == 'reuse_or_create' %}selected{% endif %}>Reuse existing; create identity and required values only</option>
                     <option value="{{ row.dataset.dataset_id }}::transfer" {% if row.destination_handling == 'transfer' %}selected{% endif %}>Transfer missing records using selected fields</option>
@@ -92,7 +93,7 @@
                 </select>
               {% endif %}
               {% if row.destination_handling_locked_reason == 'match_existing' %}<small>Fixed by the Stage 2 “Use existing destination records only” decision.</small>{% elif row.destination_handling_locked_reason == 'preserve_linked' %}<small>Fixed by the Stage 2 “Keep linked value” decision.</small>{% endif %}
-              <small>{% if hierarchical_identity %}{% if row.destination_handling == 'reuse_or_create' %}Impodo reuses matching records unchanged and prepares missing ancestors before their children, using identity and required values only.{% elif row.destination_handling == 'update_existing_hierarchy' %}Every captured record must match exactly. Only non-identity scalar fields may change; parent links, identities and other relationships are preserved.{% else %}Every captured record must already exist in the same hierarchy. Impodo reuses each record unchanged.{% endif %}{% elif row.destination_handling == 'reference_only' %}Impodo checks only records referenced by the data being transferred. It will not create or update this record type.{% elif row.destination_handling == 'reuse_only' %}Every captured source identity must already exist exactly once in the destination. Impodo will not prepare creates for this record type.{% elif row.destination_handling == 'reuse_or_create' %}A matching destination record is reused unchanged. Otherwise, Impodo prepares only the identity and required values; unsafe or incomplete required values remain a named decision.{% else %}Existing identities are reused; missing records may be created from the selected fields after transfer review.{% endif %}</small>
+              <small>{% if hierarchical_identity %}{% if row.destination_handling == 'reuse_or_create' %}Impodo reuses matching records unchanged and prepares missing ancestors before their children, using identity and required values only.{% elif row.destination_handling == 'update_existing_hierarchy' %}Every captured record must match exactly. Only non-identity scalar fields may change; parent links, identities and other relationships are preserved.{% elif row.destination_handling == 'update_or_create_hierarchy' %}Existing records keep their identity and links; only selected scalar values may change. Missing ancestors are created before their children. Any additional scope must be blank.{% else %}Every captured record must already exist in the same hierarchy. Impodo reuses each record unchanged.{% endif %}{% elif row.destination_handling == 'reference_only' %}Impodo checks only records referenced by the data being transferred. It will not create or update this record type.{% elif row.destination_handling == 'reuse_only' %}Every captured source identity must already exist exactly once in the destination. Impodo will not prepare creates for this record type.{% elif row.destination_handling == 'reuse_or_create' %}A matching destination record is reused unchanged. Otherwise, Impodo prepares only the identity and required values; unsafe or incomplete required values remain a named decision.{% else %}Existing identities are reused; missing records may be created from the selected fields after transfer review.{% endif %}</small>
             </div>
 
             {% if row.governed_identity %}
@@ -142,6 +143,7 @@
                   <select id="match-key-{{ loop.index }}" name="match_key" required data-match-field>
                     {% for candidate in row.primary_candidates %}<option value="{{ candidate.value }}" {% if candidate.stable_key == row.selected_keys[0] %}selected{% endif %}>{{ candidate.label }}</option>{% endfor %}
                   </select>
+                  {% if row.direct_integer_key_available %}<small>A single integer identifier, such as a sequence number, needs its matching parent under Match within. Use no additional identifiers for this choice.</small>{% endif %}
                 </div>
                 <div class="identity-field optional-identity-field" data-optional-match-field>
                   <label for="match-key-extra-1-{{ loop.index }}"><span>Second identifier</span><small>Used together with the first field</small></label>
@@ -169,7 +171,7 @@
                   <option value="">All records</option>
                   {% for candidate in row.scope_candidates %}<option value="{{ candidate.value }}" {% if row.selected_scopes and candidate.field_name == row.selected_scopes[0] %}selected{% endif %}>{{ candidate.label }}{% if candidate.recursive %} (full hierarchy){% endif %}</option>{% endfor %}
                 </select>
-                <small>Each linked parent or company must already have one matching destination record.{% if row.scope_candidates|selectattr('recursive')|list %} A parent in this record type checks the complete hierarchy, including its roots.{% endif %}</small>
+                <small>Linked parents normally must already have one matching destination record. In an ordinary transfer, a qualified missing parent can be created first if its own reviewed policy allows creation and both identities are single native keys.{% if row.scope_candidates|selectattr('recursive')|list %} A parent in this record type checks the complete hierarchy, including its roots.{% endif %}</small>
               </div>
               {% if row.hierarchy_external_candidates %}
                 <div class="identity-field">
@@ -178,7 +180,7 @@
                     <option value="">No additional scope</option>
                     {% for candidate in row.hierarchy_external_candidates %}<option value="{{ candidate.value }}" {% if row.selected_scopes|length > 1 and candidate.field_name == row.selected_scopes[1] %}selected{% endif %}>{{ candidate.label }}</option>{% endfor %}
                   </select>
-                  <small>The additional relationship must be blank on every captured hierarchy record.</small>
+                  <small>The additional relationship must either be blank for every captured hierarchy record, or refer to existing destination records for every node. Populated scopes require an existing-only hierarchy policy and unscoped reference identifiers without destination-value mappings.</small>
                 </div>
               {% endif %}
             {% endif %}

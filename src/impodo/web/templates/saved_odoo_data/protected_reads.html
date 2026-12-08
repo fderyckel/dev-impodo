@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Protected saved-data reads · {{ project.display_name }} · Impodo{% endblock %}
+{% block content %}
+  {% set base = "/projects/" ~ project.project_id ~ "/saved-odoo-data/" ~ saved_data_id ~ "/versions/" ~ version_number ~ "/protected-reads" %}
+  <div class="page-heading">
+    <div><p class="eyebrow">{{ project.display_name }} · Saved version {{ version_number }}</p><h1>Protected saved-data reads</h1></div>
+  </div>
+  <section class="form-card">
+    {% if uses %}
+      <p>Recover only an interrupted read. Impodo must verify the original local lock is inactive before releasing its protection.</p>
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead><tr><th scope="col">Read</th><th scope="col">Started</th><th scope="col">Recovery proof</th><th scope="col">Action</th></tr></thead>
+          <tbody>{% for item in uses %}
+            <tr>
+              <td>{% if item.claim.kind.value == 'COMPARISON' %}Version comparison{% if item.companions %} · versions {{ item.claims|map(attribute='version_number')|sort|join(' and ') }}{% endif %}{% elif item.claim.kind.value == 'RESTORE' %}Restore preparation{% else %}Archive download{% endif %}</td>
+              <td>{{ item.claim.acquired_at.strftime('%Y-%m-%d %H:%M %Z') }}</td>
+              <td>{{ "Original local holder recorded" if item.holder else "No original holder proof" }}</td>
+              <td>{% if item.holder %}
+                <form method="post" action="{{ base }}/{{ item.claim.use_id }}/recover" data-single-submit>
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="evidence_hash" value="{{ item.content_hash }}">
+                  <label class="checkbox"><input type="checkbox" name="confirm_recovery" value="yes" required><span>{% if item.companions %}Recover both versions of this interrupted comparison{% else %}Recover this interrupted read{% endif %}</span></label>
+                  <button class="button action" type="submit">Verify and release</button>
+                </form>
+              {% else %}<span class="status blocked">Protection retained</span>{% endif %}</td>
+            </tr>
+          {% endfor %}</tbody>
+        </table>
+      </div>
+    {% else %}<p>No active saved-data reads for this version.</p>{% endif %}
+    <div class="actions">
+      {% if previous_offset is not none %}<a class="button navigation" href="{{ base }}?offset={{ previous_offset }}">Previous page</a>{% endif %}
+      {% if next_offset is not none %}<a class="button navigation" href="{{ base }}?offset={{ next_offset }}">Next page</a>{% endif %}
+      <a class="button navigation" href="/projects/{{ project.project_id }}/saved-odoo-data">Back to saved data</a>
+    </div>
+    <details><summary>Checks and safety</summary><p>Missing, changed or locked holder files remain protected. Older reads without original proof cannot be released. A comparison releases both versions together. Existing restore runs and their evidence remain protected. This action never removes saved records or evidence.</p></details>
+  </section>
+{% endblock %}

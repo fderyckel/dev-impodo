@@ -11,9 +11,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from hashlib import sha256
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
-from impodo.domain.execution_snapshot import ExecutionSnapshot
+from impodo.domain.execution_snapshot import ScheduledNativeExecutionPlan
 from impodo.domain.shared.models import BusinessReference, canonical_json_bytes
 
 _MODEL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
@@ -104,7 +104,15 @@ class OdooApiScope:
         return frozenset(item.lookup_fields) if item is not None else frozenset()
 
 
-def execution_api_scope(snapshot: ExecutionSnapshot) -> OdooApiScope:
+@runtime_checkable
+class ReviewedNativeReadOnlyFields(Protocol):
+    """Optional immutable read-only expectation inventory of an admitted plan."""
+
+    @property
+    def reviewed_read_only_fields(self) -> tuple[tuple[str, str], ...]: ...
+
+
+def execution_api_scope(snapshot: ScheduledNativeExecutionPlan) -> OdooApiScope:
     """Derive the exact native API capability from one frozen preview."""
 
     write_fields: dict[str, set[str]] = {}
@@ -154,6 +162,11 @@ def execution_api_scope(snapshot: ExecutionSnapshot) -> OdooApiScope:
                             dependency.target_model,
                             set(),
                         ).add(intent.incoming_projection_field)
+    if isinstance(snapshot, ReviewedNativeReadOnlyFields):
+        for model, field_name in snapshot.reviewed_read_only_fields:
+            if model not in lookup_fields or field_name in write_fields.get(model, ()):
+                raise ValueError("Read-only expectation is outside the reviewed native model scope")
+            read_fields.setdefault(model, set()).add(field_name)
     model_names = sorted(set(write_fields) | set(read_fields) | set(lookup_fields))
     return OdooApiScope(
         preview_hash=snapshot.semantic_hash,

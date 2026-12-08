@@ -4,6 +4,12 @@ from __future__ import annotations
 
 from typing import Protocol
 
+from impodo.domain.odoo_saved_cleanup import (
+    SavedOdooCleanupPlan,
+    SavedOdooCleanupPreview,
+    SavedOdooRetiredCleanupContext,
+)
+from impodo.domain.odoo_saved_company_data import SavedOdooCompanyDataVersion
 from impodo.domain.odoo_saved_data import (
     SavedOdooCaptureOperation,
     SavedOdooDataDefinition,
@@ -13,10 +19,14 @@ from impodo.domain.odoo_saved_data import (
     SavedOdooSetSummary,
 )
 from impodo.domain.odoo_saved_data_retention import (
+    SavedOdooReadHolder,
     SavedOdooRetentionReferences,
     SavedOdooVersionRetirement,
+    SavedOdooVersionUse,
+    SavedOdooVersionUseKind,
 )
-from impodo.domain.shared.access import ActorIdentity
+from impodo.domain.shared.access import Actor, ActorIdentity
+from impodo.domain.workspace.models import MigrationWorkspace
 
 
 class SavedOdooDataRepository(Protocol):
@@ -77,6 +87,32 @@ class SavedOdooDataRepository(Protocol):
         self, project_id: str, saved_data_id: str, version_number: int
     ) -> SavedOdooDataVersion: ...
 
+    def acquire_version_uses(
+        self, versions: tuple[SavedOdooDataVersion | SavedOdooCompanyDataVersion, ...], *,
+        kind: SavedOdooVersionUseKind, actor: ActorIdentity,
+        read_holder: SavedOdooReadHolder | None = None,
+    ) -> tuple[SavedOdooVersionUse, ...]: ...
+
+    def release_version_uses(
+        self, claims: tuple[SavedOdooVersionUse, ...], *, actor: ActorIdentity,
+    ) -> None: ...
+
+    def list_retired_versions(
+        self, project_id: str, saved_data_id: str, *, limit: int = 100, offset: int = 0,
+    ) -> tuple[int, ...]: ...
+
+    def retired_cleanup_context(
+        self, project_id: str, saved_data_id: str, version_number: int,
+    ) -> SavedOdooRetiredCleanupContext: ...
+
+    def record_retired_cleanup_plan(
+        self, preview: SavedOdooCleanupPreview, *, operation_id: str, actor: ActorIdentity,
+    ) -> SavedOdooCleanupPlan: ...
+
+    def get_retired_cleanup_plan(
+        self, project_id: str, saved_data_id: str, version_number: int, operation_id: str,
+    ) -> SavedOdooCleanupPlan: ...
+
     def retention_impact_references(
         self, version: SavedOdooDataVersion
     ) -> SavedOdooRetentionReferences: ...
@@ -85,7 +121,16 @@ class SavedOdooDataRepository(Protocol):
         self, project_id: str, saved_data_id: str, version_number: int, *,
         expected_revision: int, expected_version_hash: str, operation_id: str,
         actor: ActorIdentity,
+        expected_workspace_id: str | None = None,
+        capture_job_active: bool = False,
     ) -> SavedOdooVersionRetirement: ...
+
+    def close_internal_capture(
+        self, project_id: str, saved_data_id: str, version_number: int, *,
+        expected_revision: int, expected_version_hash: str,
+        workspace: MigrationWorkspace, expected_workspace_revision: int,
+        actor: Actor,
+    ) -> None: ...
 
     def get_version_for_operation(
         self, project_id: str, saved_data_id: str, operation_id: str

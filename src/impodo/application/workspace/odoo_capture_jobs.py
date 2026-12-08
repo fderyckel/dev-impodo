@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
 from impodo.application.workspace.access import WorkspaceAccessContext
+from impodo.domain.odoo_source_capture import CancellationProbe
 
 
 class OdooCaptureJobStatus(StrEnum):
@@ -57,6 +59,9 @@ class OdooCaptureProgress:
     relationship_check_page_count: int = 0
 
 
+OdooCaptureWork = Callable[[CancellationProbe, Callable[[OdooCaptureProgress], None]], str]
+
+
 @dataclass(frozen=True, slots=True)
 class OdooCaptureJob:
     """One browser capture attempt; values and credentials never enter it."""
@@ -83,6 +88,7 @@ class OdooCaptureJob:
     finished_at: datetime | None
     manifest_id: str
     failure_message: str
+    group_capture: bool = False
 
     @property
     def active(self) -> bool:

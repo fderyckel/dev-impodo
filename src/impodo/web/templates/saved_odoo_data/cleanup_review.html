@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Retired evidence review · {{ project.display_name }} · Impodo{% endblock %}
+{% block content %}
+  <div class="page-heading"><div>
+    <p class="eyebrow">{{ project.display_name }}</p>
+    <h1>Retired evidence review for version {{ version_number }}</h1>
+    <span class="status review">Metadata only · No deletion</span>
+  </div></div>
+  <section class="form-card" aria-label="Published evidence review">
+    <h2>Published capture references</h2>
+    <p>This review checks the retirement receipt, isolated registry references, and recorded source package and manifests. No protected record bytes are opened, verified, or deleted. Other retained storage and a future disposal authorization are outside this review.</p>
+    {% if preview %}
+      <dl class="summary-list">
+        <div><dt>Preserved models</dt><dd>{{ preview.context.manifest_hashes|length }}</dd></div>
+        <div><dt>Published artifact references</dt><dd>{{ preview.artifacts|length }}</dd></div>
+        <div><dt>Recorded capture bytes (not reclaimable space)</dt><dd>{{ "{:,}".format(preview.recorded_bytes) }}</dd></div>
+        <div><dt>Outstanding protected reads</dt><dd>{{ preview.context.reference_counts[8] }}</dd></div>
+      </dl>
+      {% if not plan_current %}
+        <p>Record a metadata-only review to preserve these exact reference hashes and isolation checks. This does not enable data removal.</p>
+        <form method="post" action="/projects/{{ project.project_id }}/saved-odoo-data/{{ saved_data_id }}/versions/{{ version_number }}/cleanup-review" data-single-submit>
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="preview_hash" value="{{ preview.content_hash }}">
+          <input type="hidden" name="operation_id" value="{{ operation_id }}">
+          <label class="checkbox"><input type="checkbox" name="confirm_review" value="yes" required><span>Record this exact metadata-only review; keep all evidence protected.</span></label>
+          <div class="actions"><button class="button action" type="submit">Record cleanup review</button></div>
+        </form>
+      {% endif %}
+    {% else %}<p class="status review">Review unavailable · Evidence stays protected</p>{% endif %}
+  </section>
+  {% if plan %}
+    <section class="form-card" aria-label="Recorded cleanup review">
+      <h2>Recorded review</h2>
+      <p>Recorded {{ plan.recorded_at.strftime('%Y-%m-%d %H:%M') }} · {{ plan.preview.artifacts|length }} published references.</p>
+      {% if plan_current %}<p class="status ready">Recorded metadata still matches the current review.</p>{% else %}<p class="status review">Historical review only; current isolation or metadata differs.</p>{% endif %}
+      <p>All evidence remains protected. This record is not a removal decision or proof that disk space can be recovered.</p>
+    </section>
+  {% endif %}
+  <div class="actions"><a class="button navigation" href="/projects/{{ project.project_id }}/saved-odoo-data/{{ saved_data_id }}/retired">Back to retired versions</a></div>
+{% endblock %}

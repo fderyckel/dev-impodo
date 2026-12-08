@@ -23,16 +23,29 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, UploadFile
 
+from impodo.application.data_version.source_packages import SourcePackageState
 from impodo.application.destination_matching_service import (
     destination_match_scope_candidates,
 )
+from impodo.application.odoo_saved_cleanup import (
+    preview_retired_cleanup,
+    record_retired_cleanup_plan,
+)
+from impodo.application.odoo_saved_company_archive import OdooSavedCompanyArchiveService
 from impodo.application.odoo_saved_data_jobs import SavedOdooActionError
 from impodo.application.odoo_saved_data_retention import (
+    close_saved_internal_capture,
+    internal_capture_workbench_revision,
+    require_internal_capture_close_authority,
     require_saved_version_retirement_authority,
     retire_saved_version,
     saved_version_retention_impact,
 )
 from impodo.application.odoo_saved_data_service import SavedOdooDataService
+from impodo.application.odoo_saved_restore_identity import (
+    resolve_saved_restore_identity,
+)
+from impodo.domain.data_version.models import DataVersionState
 from impodo.domain.odoo_relationship_scope import OdooRelationshipCaptureAction
 from impodo.domain.odoo_restore import (
     RestoreFieldRule,
@@ -40,6 +53,7 @@ from impodo.domain.odoo_restore import (
     RestoreValuePolicy,
     compile_odoo_restore,
 )
+from impodo.domain.odoo_saved_company_data import SavedOdooCompanySetWorkflowError
 from impodo.domain.odoo_saved_data import (
     RetiredSavedOdooArchiveError,
     SavedOdooRestoreProfile,
@@ -54,7 +68,6 @@ from impodo.domain.project.foundation import (
 from impodo.domain.serialization import canonical_json
 from impodo.domain.shared.access import AuthorizationError, Capability
 from impodo.domain.source_binding import OdooSourceBinding
-from impodo.domain.workspace.business_keys import recommend_business_key
 from impodo.domain.workspace.errors import WorkspaceError
 from impodo.domain.workspace.transfer_identity_aliases import (
     DestinationIdentityAliasRule,
@@ -80,6 +93,9 @@ from impodo.web.presenters.identity_alias_forms import (
     parse_identity_alias_drafts,
 )
 from impodo.web.request_identity import request_identity
+from impodo.web.routers.company_archive_destination import (
+    company_archive_destination_href,
+)
 from impodo.web.security import require_csrf, require_session
 
 _UPLOAD_LIMIT = 100 * 1024 * 1024
@@ -107,6 +123,89 @@ def _service(context: WebContext) -> SavedOdooDataService:
     if service is None:
         raise HTTPException(503, "Saved Odoo data is unavailable in this deployment")
     return service
+
+
+def _company_archive(context: WebContext) -> OdooSavedCompanyArchiveService:
+    archive = context.saved_odoo_company_archive
+    if archive is None:
+        raise HTTPException(503, "Multi-company saved data is unavailable")
+    return archive
+
+
+def _company_source(context: WebContext, project_id: str, workspace_id: str, actor):
+    """Read only the source package discriminator and exact accepted revision."""
+    owner = context.migration_workspaces.get(workspace_id, actor=actor)
+    if owner.project_id != project_id:
+        raise HTTPException(404, "Odoo source workspace not found")
+    package = context.data_version_source_projection.packages.repository.get_source_package(
+        owner.data_version_id
+    )
+    if package is None or package.odoo_company_scope is None:
+        return None
+    if package.project_id != project_id or package.company_archive_acceptance is not None:
+        raise HTTPException(409, "Open an authored multi-company source capture")
+    context.workspace_access.require(
+        actor, Capability.PROTECTED_EVIDENCE_READ, workspace_id=workspace_id
+    )
+    acceptance = package.company_acceptance
+    if package.state is SourcePackageState.FROZEN and acceptance is not None:
+        package.require_company_acceptance(acceptance)
+        if acceptance.source_workspace_id != workspace_id:
+            raise HTTPException(409, "Open the exact accepted source workspace")
+        return {
+            "workspace_id": workspace_id,
+            "acceptance_request_hash": acceptance.request_hash,
+            "data_version_revision": acceptance.expected_data_version_revision + 1,
+        }
+    return {"workspace_id": workspace_id}
+
+
+def _company_page_data(
+    request: Request, context: WebContext, project_id: str, *,
+    source_workspace_id: str | None = None, group_id: str | None = None,
+    version_number: int | None = None,
+):
+    """Project only local metadata; never discover Odoo or scan captured rows."""
+    if not (source_workspace_id or group_id):
+        return None
+    project = _visible_project(request, context, project_id)
+    actor = request_identity(request, context.identity_resolver).actor
+    source = _company_source(context, project_id, source_workspace_id, actor) if source_workspace_id else None
+    if source is None and group_id is None:
+        return None
+    archive = _company_archive(context)
+    saved = archive.saved_data
+    definition = latest = version = None
+    if group_id:
+        definition, latest = saved.repository.get_latest_company_version(project_id, group_id)
+        version = latest
+        if version_number is not None and version_number != latest.version_number:
+            _, version = saved.repository.get_company_version(project_id, group_id, version_number)
+        owner = context.workspace_access.require(
+            actor, Capability.PROTECTED_EVIDENCE_READ, workspace_id=version.workspace_id,
+        )
+        if (owner.project_id, owner.data_version_id) != (project_id, version.data_version_id):
+            raise HTTPException(404, "Saved company version not found")
+    return {
+        "project": project, "definitions": _service(context).repository.list_definitions(project_id),
+        "company_page": True, "company_source": source, "company_definition": definition,
+        "company_latest": latest, "company_version": version, "operation_id": str(uuid4()),
+        "read_recovery_available": context.saved_odoo_read_use_recovery is not None,
+    }
+
+
+def _capture_workspace_has_active_job(context: WebContext, workspace_id: str) -> bool:
+    """Inspect live job managers; durable registry intents are checked separately."""
+    return (
+        (context.odoo_capture_jobs is not None
+         and context.odoo_capture_jobs.active(workspace_id) is not None)
+        or (context.preparation_jobs is not None
+            and context.preparation_jobs.active(workspace_id) is not None)
+        or (context.preflight_jobs is not None
+            and context.preflight_jobs.active(workspace_id, session_only=True) is not None)
+        or (context.load_jobs is not None and context.load_jobs.active(workspace_id) is not None)
+        or context.correction_jobs.active(workspace_id) is not None
+    )
 
 
 def _location(project_id: str, saved_data_id: str | None = None, **query: str) -> str:
@@ -202,11 +301,14 @@ def _source_rows(context: WebContext, workspace_id: str, settings: dict):
             creates_expected=False,
         )
         writable = {item.source.name for item in capability.fields}
-        suggested = recommend_business_key(model)
-        keys = tuple(settings.get("keys", {}).get(model.name, ())) or (
-            suggested.key_fields if suggested else ()
+        available_scopes = dict(scopes_by_model.get(model.name, ()))
+        identity = resolve_saved_restore_identity(
+            model, odoo_version=schema.odoo_version,
+            supplied_keys=settings.get("keys", {}).get(model.name, ()),
+            supplied_scopes=settings.get("scopes", {}).get(model.name, ()),
+            scope_candidates=available_scopes,
         )
-        matching_scopes = tuple(settings.get("scopes", {}).get(model.name, ()))
+        keys, matching_scopes = identity.keys, identity.scopes
         names.update(
             name for name, _label in scopes_by_model.get(model.name, ())
             if name in matching_scopes
@@ -284,6 +386,18 @@ def _source_rows(context: WebContext, workspace_id: str, settings: dict):
                     for name, label in scopes_by_model.get(model.name, ())
                 ),
                 "selected_scope": matching_scopes[0] if matching_scopes else "",
+                "selected_extra_scope": matching_scopes[1] if len(matching_scopes) > 1 else "",
+                "hierarchy_external_scope_fields": tuple(
+                    {"name": name, "label": label}
+                    for name, label in available_scopes.items()
+                    if by_name[name].relation != model.name
+                ) if any(by_name[name].relation == model.name for name in available_scopes) else (),
+                "required_keys": identity.required_keys,
+                "required_scopes": identity.required_scopes,
+                "identity_title": identity.title,
+                "identity_problem": identity.problem,
+                "_identity_model": model,
+                "_identity_version": schema.odoo_version,
                 "identity_alias_prefix": f"identity_alias__{model.name}",
                 "identity_alias_eligible": bool(scope is not None and model.name in scope.reference_models)
                 and not matching_scopes and (len(keys) == 1 or composite_alias_eligible),
@@ -315,9 +429,12 @@ def _page_data(
     actor = request_identity(request, context.identity_resolver).actor
     service = _service(context)
     definitions = service.repository.list_definitions(project.project_id)
-    definition = (
-        service.get(project.project_id, selected, actor=actor) if selected else None
-    )
+    try:
+        definition = (
+            service.get(project.project_id, selected, actor=actor) if selected else None
+        )
+    except SavedOdooCompanySetWorkflowError as error:
+        raise HTTPException(409, str(error)) from error
     versions = (
         service.repository.list_versions(project.project_id, definition.saved_data_id)
         if definition
@@ -537,6 +654,7 @@ def _restore_fields(values: dict) -> tuple[set[str], set[str]]:
         name = f"keys__{row['model']}"
         allowed.add(name)
         allowed.add(f"scope__{row['model']}")
+        allowed.add(f"scope_extra__{row['model']}")
         repeated.add(name)
         allowed.update(identity_alias_form_fields(
             row["identity_alias_prefix"], len(row["identity_alias_rows"]),
@@ -605,13 +723,25 @@ def _profile_from_form(
         elif row["selected"]:
             keys[row["model"]] = row["selected"]
         scope_name = f"scope__{row['model']}"
-        if scope_name in form:
+        extra_name = f"scope_extra__{row['model']}"
+        if scope_name in form or extra_name in form:
             selected_scope = _text(form, scope_name)
-            if selected_scope and selected_scope not in {
-                field["name"] for field in row.get("scope_fields", ())
-            }:
-                raise WorkspaceError("Choose an available parent or company for matching")
-            scopes[row["model"]] = (selected_scope,) if selected_scope else ()
+            extra_scope = _text(form, extra_name)
+            if extra_scope and not selected_scope:
+                raise WorkspaceError("Select a hierarchy parent before an additional scope")
+            scopes[row["model"]] = tuple(value for value in (selected_scope, extra_scope) if value)
+        elif row.get("required_scopes"):
+            scopes[row["model"]] = row["required_scopes"]
+        identity = resolve_saved_restore_identity(
+            row["_identity_model"],
+            odoo_version=row["_identity_version"],
+            supplied_keys=keys.get(row["model"], ()),
+            supplied_scopes=scopes.get(row["model"], ()),
+            scope_candidates={field["name"]: field["label"] for field in row["scope_fields"]},
+        )
+        if identity.problem:
+            raise WorkspaceError(f"{row['label']}: {identity.problem}")
+        keys[row["model"]], scopes[row["model"]] = identity.keys, identity.scopes
     rules: dict[str, list[dict[str, object]]] = {}
     for row in values["field_rows"]:
         model, field = row["model"], row["name"]
@@ -767,18 +897,40 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
         version: int | None = None,
         job: str | None = None,
         unchanged: str | None = None,
+        group: str | None = None,
+        compare: str | None = None,
     ):
         require_session(request)
-        values = await run_page_read(
-            page,
-            request,
-            project_id,
-            selected=selected,
-            profile_id=profile,
-            source_workspace_id=source_workspace_id,
-            version_number=version,
-            job_id=job,
-        )
+        if group is not None and selected is not None:
+            raise HTTPException(422, "Choose one saved set")
+
+        def read():
+            company_page = _company_page_data(
+                request, context, project_id, source_workspace_id=source_workspace_id,
+                group_id=group, version_number=version,
+            )
+            if company_page is not None and selected is not None:
+                raise HTTPException(409, "Choose a multi-company saved set for this capture")
+            return company_page or page(
+                request, project_id, selected=selected, profile_id=profile,
+                source_workspace_id=source_workspace_id, version_number=version, job_id=job,
+            )
+
+        values = await run_page_read(read)
+        if values.get("company_page"):
+            if compare is not None:
+                if compare != "yes" or group is None or version is None or version < 2:
+                    raise HTTPException(422, "Choose two consecutive saved company versions")
+                actor = request_identity(request, context.identity_resolver).actor
+                try:
+                    values["company_comparison"] = await run_in_threadpool(
+                        _company_archive(context).saved_data.compare_previous,
+                        project_id, group, version, actor=actor,
+                    )
+                except _SAFE_ERRORS:
+                    values["error"] = "These retained versions could not be compared."
+                    return await run_page_read(_render_page, request, values, status_code=422)
+            return await run_page_read(_render_page, request, values)
         if source_workspace_id:
             actor = request_identity(request, context.identity_resolver).actor
             try:
@@ -793,6 +945,103 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
                 "The destination already matches this saved data version. No records needed changing.",
             )
         return await run_page_read(_render_page, request, values)
+
+    @router.post("/projects/{project_id}/saved-odoo-data/retain-company-capture")
+    async def retain_company_capture(request: Request, project_id: str):
+        form = await request.form()
+        _singleton_form(request, form, {
+            "csrf_token", "workspace_id", "label", "operation_id",
+            "acceptance_request_hash", "data_version_revision",
+            "group", "revision", "latest_version_hash",
+        })
+        actor = request_identity(request, context.identity_resolver).actor
+        saved = _company_archive(context).saved_data
+        workspace_id = require_uuid(_text(form, "workspace_id"), "workspace_id")
+        group = _text(form, "group")
+
+        def admit():
+            _visible_project(request, context, project_id)
+            source = _company_source(context, project_id, workspace_id, actor)
+            if source is None or "acceptance_request_hash" not in source:
+                raise HTTPException(409, "Open an accepted multi-company capture")
+
+        await run_local_operation(admit)
+        try:
+            choices = {
+                "actor": actor,
+                "operation_id": require_uuid(_text(form, "operation_id"), "operation_id"),
+                "expected_acceptance_request_hash": _text(form, "acceptance_request_hash"),
+                "expected_data_version_revision": _positive(
+                    _text(form, "data_version_revision"), "accepted data revision",
+                ),
+            }
+            if group:
+                definition, _ = await run_in_threadpool(
+                    saved.refresh, project_id, group, workspace_id,
+                    expected_revision=_revision(form),
+                    expected_latest_version_hash=_text(form, "latest_version_hash"),
+                    **choices,
+                )
+            else:
+                definition, _ = await run_in_threadpool(
+                    saved.retain, workspace_id, label=_text(form, "label"), **choices,
+                )
+        except _SAFE_ERRORS:
+            values = await run_page_read(
+                _company_page_data, request, context, project_id,
+                source_workspace_id=workspace_id, group_id=group or None,
+            )
+            if values is None:
+                raise HTTPException(409, "Review a fresh multi-company capture")
+            values["error"] = (
+                "The accepted capture or saved configuration changed, or the complete evidence could not be retained. Review the exact source and try again."
+            )
+            return await run_page_read(_render_page, request, values, status_code=422)
+        _flash(request, "Multi-company capture saved.")
+        return RedirectResponse(_location(project_id, group=definition.saved_data_id), 303)
+
+    @router.post("/projects/{project_id}/saved-odoo-data/{saved_data_id}/start-company-refresh")
+    async def start_company_refresh(request: Request, project_id: str, saved_data_id: str):
+        form = await request.form()
+        _singleton_form(request, form, {"csrf_token", "revision", "latest_version_hash"})
+        actor = request_identity(request, context.identity_resolver).actor
+        saved = _company_archive(context).saved_data
+
+        def start():
+            _visible_project(request, context, project_id)
+            definition, latest = saved.repository.get_latest_company_version(project_id, saved_data_id)
+            if (
+                definition.revision != _revision(form)
+                or latest.content_hash != _text(form, "latest_version_hash")
+            ):
+                raise WorkspaceError("The saved version changed. Review the latest capture.")
+            owner = context.workspace_access.require(
+                actor, Capability.SOURCE_CONFIGURE, workspace_id=latest.workspace_id,
+            )
+            if (owner.project_id, owner.data_version_id) != (project_id, latest.data_version_id):
+                raise HTTPException(404, "Saved company source not found")
+            return context.odoo_source_restarts.start_company(
+                latest.workspace_id, actor=actor,
+                expected_acceptance_request_hash=latest.acceptance_request_hash,
+                expected_data_version_revision=latest.data_version_revision,
+            )
+
+        try:
+            successor = await run_local_operation(start)
+        except _SAFE_ERRORS:
+            values = await run_page_read(_company_page_data, request, context, project_id, group_id=saved_data_id)
+            if values is None:
+                raise HTTPException(409, "Review a saved company capture")
+            values["error"] = "A fresh source capture could not be started. Review the latest saved version."
+            return await run_page_read(_render_page, request, values, status_code=422)
+        if successor.data_version.state is DataVersionState.FROZEN:
+            _flash(request, "The new multi-company capture is frozen and ready to save.")
+            return RedirectResponse(
+                _location(project_id, group=saved_data_id, source_workspace_id=successor.workspace.workspace_id),
+                303,
+            )
+        _flash(request, "Review source access, models, fields and companies for your new capture.")
+        return RedirectResponse(f"/workspaces/{successor.workspace.workspace_id}/target", 303)
 
     @router.post("/projects/{project_id}/saved-odoo-data/configure")
     async def configure_saved_data(request: Request, project_id: str):
@@ -814,10 +1063,11 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
         identity = request_identity(request, context.identity_resolver)
         actor = identity.actor
         workspace_id = _text(form, "workspace_id")
-        await run_local_operation(_visible_project, request, context, project_id)
-        await run_local_operation(
-            _owned_source, context, project_id, workspace_id, actor
-        )
+        def admit():
+            _visible_project(request, context, project_id)
+            if _company_source(context, project_id, workspace_id, actor) is not None:
+                raise HTTPException(409, "Save this accepted capture through the multi-company workflow")
+        await run_local_operation(admit)
         selected = _text(form, "saved_data_id") or None
         companies = ()
         try:
@@ -903,9 +1153,12 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
         def compare_page():
             project = _visible_project(request, context, project_id)
             actor = request_identity(request, context.identity_resolver).actor
-            comparison = comparison_service.compare_previous(
-                project.project_id, saved_data_id, version_number, actor=actor,
-            )
+            try:
+                comparison = comparison_service.compare_previous(
+                    project.project_id, saved_data_id, version_number, actor=actor,
+                )
+            except SavedOdooCompanySetWorkflowError as error:
+                raise HTTPException(409, str(error)) from error
             return _render(request, "saved_odoo_data/comparison.html", project=project,
                 saved_data_id=saved_data_id, comparison=comparison)
 
@@ -915,9 +1168,12 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
         project = _visible_project(request, context, project_id)
         actor = request_identity(request, context.identity_resolver).actor
         service = _service(context)
-        impact = saved_version_retention_impact(
-            service, project.project_id, saved_data_id, version_number, actor=actor,
-        )
+        try:
+            impact = saved_version_retention_impact(
+                service, project.project_id, saved_data_id, version_number, actor=actor,
+            )
+        except SavedOdooCompanySetWorkflowError as problem:
+            raise HTTPException(409, str(problem)) from problem
         try:
             require_saved_version_retirement_authority(service, project.project_id, actor=actor)
         except AuthorizationError:
@@ -926,11 +1182,34 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
             retirement_authorized = True
         jobs = context.saved_odoo_jobs
         active = jobs.active(project.project_id, saved_data_id) if jobs is not None else None
+        workspace_active = (
+            retirement_authorized
+            and _capture_workspace_has_active_job(context, impact.workspace_id)
+        )
+        close_blocker = impact.references.internal_capture_close_blocker
+        workbench_revision = None
+        if (
+            retirement_authorized and active is None and not workspace_active
+            and impact.references.internal_capture_workspace_revision is not None
+        ):
+            try:
+                require_internal_capture_close_authority(service, project.project_id, actor=actor)
+                workbench_revision = internal_capture_workbench_revision(
+                    service, context.workspace_states,
+                    project.project_id, impact.workspace_id, actor=actor,
+                )
+            except AuthorizationError:
+                close_blocker = "You do not have permission to close capture workspaces."
+            except _SAFE_ERRORS as problem:
+                close_blocker = str(problem)
         return _render(
             request, "saved_odoo_data/retention.html", project=project,
             saved_data_id=saved_data_id, impact=impact,
             retirement_authorized=retirement_authorized, retirement_job_active=active is not None,
+            capture_workspace_job_active=workspace_active,
+            capture_close_blocker=close_blocker, capture_workbench_revision=workbench_revision,
             retirement_operation_id=str(uuid4()), error=error, status_code=status_code,
+            read_recovery_available=context.saved_odoo_read_use_recovery is not None,
         )
 
     @router.get("/projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/retention")
@@ -942,13 +1221,149 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
             raise HTTPException(422, "Choose a valid saved version")
         return await run_page_read(retention_page, request, project_id, saved_data_id, version_number)
 
+    @router.get("/projects/{project_id}/saved-odoo-data/{saved_data_id}/retired")
+    async def retired_saved_data(request: Request, project_id: str, saved_data_id: str, offset: int = 0):
+        require_session(request)
+        if offset < 0:
+            raise HTTPException(422, "Choose a valid retired-version page")
+
+        def page():
+            project = _visible_project(request, context, project_id)
+            actor = request_identity(request, context.identity_resolver).actor
+            service = _service(context)
+            require_saved_version_retirement_authority(service, project_id, actor=actor)
+            versions = service.repository.list_retired_versions(project_id, saved_data_id, limit=25, offset=offset)
+            return _render(
+                request, "saved_odoo_data/retired.html", project=project, saved_data_id=saved_data_id,
+                retired_versions=versions, next_offset=offset + 25 if len(versions) == 25 else None,
+                previous_offset=max(0, offset - 25) if offset else None,
+            )
+
+        return await run_page_read(page)
+
+    def cleanup_review_page(
+        request, project_id, saved_data_id, version_number, *,
+        plan_id=None, error=None, status_code=200,
+    ):
+        project = _visible_project(request, context, project_id)
+        actor = request_identity(request, context.identity_resolver).actor
+        service = _service(context)
+        require_saved_version_retirement_authority(service, project_id, actor=actor)
+        plan = None
+        if plan_id is not None:
+            plan = service.repository.get_retired_cleanup_plan(
+                project_id, saved_data_id, version_number, require_uuid(plan_id, "plan_id"),
+            )
+            owner = service.access.require(
+                actor, Capability.PROTECTED_EVIDENCE_READ, workspace_id=plan.preview.context.workspace_id,
+            )
+            if (owner.project_id, owner.data_version_id) != (project_id, plan.preview.context.data_version_id):
+                raise HTTPException(404, "Saved cleanup review was not found")
+        try:
+            preview = preview_retired_cleanup(service, project_id, saved_data_id, version_number, actor=actor)
+        except _SAFE_ERRORS:
+            # No internal paths, storage keys or partial inventory are shown.
+            preview = None
+            error = error or "The exact isolated retired evidence could not be verified. Keep all retained evidence protected."
+            status_code = 422
+        return _render(
+            request, "saved_odoo_data/cleanup_review.html", project=project,
+            saved_data_id=saved_data_id, version_number=version_number,
+            preview=preview, plan=plan, operation_id=str(uuid4()),
+            plan_current=bool(preview and plan and preview.content_hash == plan.preview.content_hash),
+            error=error, status_code=status_code,
+        )
+
+    @router.get("/projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/cleanup-review")
+    async def saved_cleanup_review(
+        request: Request, project_id: str, saved_data_id: str, version_number: int, plan: str | None = None,
+    ):
+        require_session(request)
+        if version_number < 1:
+            raise HTTPException(422, "Choose a valid retired version")
+        return await run_page_read(
+            cleanup_review_page, request, project_id, saved_data_id, version_number, plan_id=plan,
+        )
+
+    @router.post("/projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/cleanup-review")
+    async def record_saved_cleanup_review(request: Request, project_id: str, saved_data_id: str, version_number: int):
+        form = await request.form()
+        _singleton_form(request, form, {"csrf_token", "preview_hash", "operation_id", "confirm_review"})
+        if version_number < 1 or _text(form, "confirm_review") != "yes":
+            raise HTTPException(422, "Confirm the exact metadata-only review")
+        actor = request_identity(request, context.identity_resolver).actor
+
+        def command():
+            _visible_project(request, context, project_id)
+            return record_retired_cleanup_plan(
+                _service(context), project_id, saved_data_id, version_number,
+                expected_preview_hash=_text(form, "preview_hash"),
+                operation_id=require_uuid(_text(form, "operation_id"), "operation_id"), actor=actor,
+            )
+
+        try:
+            plan = await run_local_operation(command)
+        except _SAFE_ERRORS:
+            return await run_page_read(
+                cleanup_review_page, request, project_id, saved_data_id, version_number,
+                error="The review changed or could not be recorded. Check a fresh review; no evidence was released.",
+                status_code=422,
+            )
+        return RedirectResponse(
+            f"/projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/cleanup-review?plan={plan.operation_id}",
+            303,
+        )
+
+    @router.post("/projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/close-capture")
+    async def close_saved_capture(request: Request, project_id: str, saved_data_id: str, version_number: int):
+        form = await request.form()
+        _singleton_form(request, form, {
+            "csrf_token", "revision", "version_hash", "workspace_revision",
+            "workbench_revision", "confirm_capture_close",
+        })
+        if version_number < 1 or _text(form, "confirm_capture_close") != "yes":
+            raise HTTPException(422, "Confirm the exact internal capture before closing it")
+        actor = request_identity(request, context.identity_resolver).actor
+        retention_url = f"/projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/retention"
+
+        def require_idle(workspace_id: str) -> None:
+            jobs = context.saved_odoo_jobs
+            if (jobs is not None and jobs.active(project_id, saved_data_id) is not None
+                or _capture_workspace_has_active_job(context, workspace_id)):
+                raise WorkspaceError("Wait for the current saved data or workspace action to finish")
+
+        def command() -> None:
+            _visible_project(request, context, project_id)
+            close_saved_internal_capture(
+                _service(context), context.migration_workspaces, context.workspace_states,
+                project_id, saved_data_id, version_number,
+                expected_revision=_revision(form), expected_version_hash=_text(form, "version_hash"),
+                expected_workspace_revision=int(_text(form, "workspace_revision")),
+                expected_workbench_revision=int(_text(form, "workbench_revision")),
+                require_idle=require_idle, actor=actor,
+            )
+
+        try:
+            await run_local_operation(command)
+        except _SAFE_ERRORS as error:
+            try:
+                return await run_page_read(
+                    retention_page, request, project_id, saved_data_id, version_number,
+                    error=str(error), status_code=422,
+                )
+            except (SavedOdooVersionRetiredError, MigrationNotFoundError):
+                _flash(request, "The selected version is no longer available. Review the saved versions.")
+                return RedirectResponse(_location(project_id, saved_data_id) + "#saved-data-versions", 303)
+        _flash(request, "Internal capture closed. Its saved version remains available. Review retirement separately.")
+        return RedirectResponse(retention_url, 303)
+
     @router.post("/projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/retire")
     async def retire_saved_data(
         request: Request, project_id: str, saved_data_id: str, version_number: int,
     ):
         form = await request.form()
         _singleton_form(request, form, {
-            "csrf_token", "revision", "version_hash", "operation_id", "confirm_retirement",
+            "csrf_token", "revision", "version_hash", "operation_id", "capture_workspace_id", "confirm_retirement",
         })
         if version_number < 1 or _text(form, "confirm_retirement") != "yes":
             raise HTTPException(422, "Confirm the exact saved version before retiring it")
@@ -961,12 +1376,15 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
             jobs = context.saved_odoo_jobs
             if jobs is not None and jobs.active(project_id, saved_data_id) is not None:
                 raise WorkspaceError("Wait for the current saved data action before retiring a version")
+            workspace_id = require_uuid(_text(form, "capture_workspace_id"), "capture_workspace_id")
             return retire_saved_version(
                 service, project_id, saved_data_id, version_number,
                 expected_revision=_revision(form),
                 expected_version_hash=_text(form, "version_hash"),
                 operation_id=require_uuid(_text(form, "operation_id"), "operation_id"),
                 actor=actor,
+                expected_workspace_id=workspace_id,
+                capture_job_active=_capture_workspace_has_active_job(context, workspace_id),
             )
 
         try:
@@ -1218,29 +1636,38 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
         request: Request, project_id: str, saved_data_id: str, version_number: int
     ):
         form = await request.form()
-        _singleton_form(request, form, {"csrf_token", "package_password", "include_destination_profiles"})
+        _singleton_form(request, form, {
+            "csrf_token", "package_password", "include_destination_profiles", "company_set",
+        })
         include = _text(form, "include_destination_profiles")
-        if include not in {"", "yes"}:
+        company_set = _text(form, "company_set")
+        if include not in {"", "yes"} or company_set not in {"", "yes"}:
             raise HTTPException(422, "Invalid saved destination package choice")
+        if company_set and include:
+            raise HTTPException(422, "Multi-company packages contain source evidence only")
         await run_page_read(_visible_project, request, context, project_id)
         archive = context.saved_odoo_archive
-        if archive is None:
+        company_archive = _company_archive(context) if company_set else None
+        if archive is None and company_archive is None:
             raise HTTPException(503, "Saved data package download is unavailable")
         actor = request_identity(request, context.identity_resolver).actor
         temporary = _temporary()
         transferred = False
         try:
             destination = Path(temporary.name) / "saved.impodo"
-            path = await run_in_threadpool(
-                archive.export_version,
-                project_id,
-                saved_data_id,
-                version_number,
-                destination=destination,
-                password=_text(form, "package_password"),
-                actor=actor,
-                include_profiles=include == "yes",
-            )
+            if company_archive is not None:
+                path = await run_in_threadpool(
+                    company_archive.export_version, project_id, saved_data_id, version_number,
+                    destination=destination, password=_text(form, "package_password"), actor=actor,
+                )
+            elif archive is not None:
+                path = await run_in_threadpool(
+                    archive.export_version, project_id, saved_data_id, version_number,
+                    destination=destination, password=_text(form, "package_password"), actor=actor,
+                    include_profiles=include == "yes",
+                )
+            else:
+                raise HTTPException(503, "Saved data package download is unavailable")
             response = FileResponse(
                 path,
                 filename=f"saved-odoo-v{version_number}.impodo",
@@ -1250,9 +1677,15 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
             transferred = True
             return response
         except _SAFE_ERRORS:
-            values = await run_page_read(
-                page, request, project_id, selected=saved_data_id
-            )
+            if company_set:
+                values = await run_page_read(
+                    _company_page_data, request, context, project_id,
+                    group_id=saved_data_id, version_number=version_number,
+                )
+                if values is None:
+                    raise HTTPException(409, "Choose a multi-company saved version")
+            else:
+                values = await run_page_read(page, request, project_id, selected=saved_data_id)
             values["error"] = (
                 "The saved package could not be created. Check its password and retained data, or uncheck saved destinations to download only the source records."
                 if include == "yes"
@@ -1263,25 +1696,83 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
             if not transferred:
                 temporary.cleanup()
 
+    def protected_reads_page(request, project_id, saved_data_id, version_number, *, offset=0, error=None, status_code=200):
+        project = _visible_project(request, context, project_id)
+        actor = request_identity(request, context.identity_resolver).actor
+        recovery = context.saved_odoo_read_use_recovery
+        if recovery is None:
+            raise HTTPException(503, "Protected saved-data read recovery is unavailable")
+        uses = recovery.review(project_id, saved_data_id, version_number, actor=actor, limit=51, offset=offset)
+        return _render(
+            request, "saved_odoo_data/protected_reads.html", project=project,
+            saved_data_id=saved_data_id, version_number=version_number, uses=uses[:50],
+            next_offset=offset + 50 if len(uses) > 50 else None,
+            previous_offset=max(0, offset - 50) if offset else None,
+            error=error, status_code=status_code,
+        )
+
+    @router.get("/projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/protected-reads")
+    async def protected_reads(request: Request, project_id: str, saved_data_id: str, version_number: int, offset: int = 0):
+        require_session(request)
+        if version_number < 1 or offset < 0:
+            raise HTTPException(422, "Choose a saved version and valid page")
+        return await run_page_read(protected_reads_page, request, project_id, saved_data_id, version_number, offset=offset)
+
+    @router.post("/projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/protected-reads/{use_id}/recover")
+    async def recover_saved_read(request: Request, project_id: str, saved_data_id: str, version_number: int, use_id: str):
+        form = await request.form()
+        _singleton_form(request, form, {"csrf_token", "evidence_hash", "confirm_recovery"})
+        if version_number < 1 or _text(form, "confirm_recovery") != "yes":
+            raise HTTPException(422, "Confirm the exact saved-data read recovery")
+        await run_page_read(_visible_project, request, context, project_id)
+        actor = request_identity(request, context.identity_resolver).actor
+        recovery = context.saved_odoo_read_use_recovery
+        if recovery is None:
+            raise HTTPException(503, "Protected saved-data read recovery is unavailable")
+        try:
+            await run_in_threadpool(
+                recovery.recover, project_id, saved_data_id, version_number, use_id,
+                expected_evidence_hash=_text(form, "evidence_hash"), actor=actor,
+            )
+        except _SAFE_ERRORS:
+            return await run_page_read(
+                protected_reads_page, request, project_id, saved_data_id, version_number,
+                error="The exact inactive holder could not be verified. Its protected read remains pinned.",
+                status_code=422,
+            )
+        _flash(request, "Inactive saved-data read released with a recorded proof. No saved records were deleted.")
+        return RedirectResponse(
+            f"/projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/protected-reads", 303,
+        )
+
     @router.post("/projects/{project_id}/saved-odoo-data/import")
     async def import_saved_data(request: Request, project_id: str):
         form = await request.form(max_files=1, max_fields=4)
         _singleton_form(
-            request, form, {"csrf_token", "package_file", "package_password"}
+            request, form, {"csrf_token", "package_file", "package_password", "company_set"}
         )
-        await run_page_read(_visible_project, request, context, project_id)
+        company_set = _text(form, "company_set")
+        if company_set not in {"", "yes"}:
+            raise HTTPException(422, "Choose the saved package type")
+        project = await run_page_read(_visible_project, request, context, project_id)
         archive = context.saved_odoo_archive
-        if archive is None:
+        company_archive = _company_archive(context) if company_set else None
+        if archive is None and company_archive is None:
             raise HTTPException(503, "Saved data package import is unavailable")
         actor = request_identity(request, context.identity_resolver).actor
         upload = form.get("package_file")
         if not isinstance(upload, UploadFile):
             raise HTTPException(422, "Choose a saved Odoo data package")
         def authorize_import():
-            for capability in (Capability.SOURCE_CONFIGURE, Capability.DATA_VERSION_CREATE):
+            capabilities = (
+                Capability.PROJECT_EDIT, Capability.DATA_VERSION_CREATE, Capability.DATA_VERSION_EDIT,
+                Capability.PROTECTED_EVIDENCE_READ, Capability.PROTECTED_EVIDENCE_MANAGE,
+            ) if company_archive is not None else (Capability.SOURCE_CONFIGURE, Capability.DATA_VERSION_CREATE)
+            for capability in capabilities:
                 context.authorization.require(actor, capability, project_id=project_id)
-        await run_local_operation(authorize_import)
+        retained_company_package = False
         try:
+            await run_local_operation(authorize_import)
             with _temporary() as directory:
                 path = Path(directory) / "upload.impodo"
                 size = 0
@@ -1296,17 +1787,35 @@ def build_saved_odoo_data_router(context: WebContext) -> APIRouter:
                         await run_in_threadpool(target.write, chunk)
                 if not size:
                     raise WorkspaceError("Choose a non-empty saved data package")
+                if company_archive is not None:
+                    retained = await run_in_threadpool(
+                        company_archive.retain_import, project_id, path,
+                        password=_text(form, "package_password"), actor=actor,
+                    )
+                    retained_company_package = True
+                    accepted_package = await run_in_threadpool(
+                        company_archive.accept_source_import_current_or_resume, project_id, retained.import_id,
+                        actor=actor, expected_import_hash=retained.content_hash,
+                        expected_project_revision=project.optimistic_revision,
+                    )
+                    _flash(request, "Multi-company package imported and frozen as a local data version.")
+                    return RedirectResponse(
+                        company_archive_destination_href(project_id, accepted_package.data_version_id), 303,
+                    )
+                if archive is None:
+                    raise HTTPException(503, "Saved data package import is unavailable")
                 definition = await run_in_threadpool(
-                    archive.import_version,
-                    project_id,
-                    path,
-                    password=_text(form, "package_password"),
-                    actor=actor,
+                    archive.import_version, project_id, path,
+                    password=_text(form, "package_password"), actor=actor,
                 )
         except _SAFE_ERRORS as error:
             values = await run_page_read(page, request, project_id)
             values["error"] = (
-                str(error) if isinstance(error, RetiredSavedOdooArchiveError)
+                "The protected company package was retained but its local data version could not be frozen. Import the same package again to resume."
+                if retained_company_package
+                else str(error) if isinstance(error, RetiredSavedOdooArchiveError)
+                else "This file is a multi-company package. Select the multi-company package option and import it again."
+                if isinstance(error, SavedOdooCompanySetWorkflowError)
                 else "The saved package could not be opened. Check its password and use a complete package downloaded from Impodo."
             )
             return await run_page_read(_render_page, request, values, status_code=422)

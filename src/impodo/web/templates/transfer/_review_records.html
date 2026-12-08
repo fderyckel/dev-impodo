@@ -23,7 +23,7 @@
             </div>
             <div>
               <dt>Policy</dt>
-              <dd>{% if row.dataset.hierarchy_update_only %}Update existing hierarchy values only{% else %}{{ row.dataset.model_policy | replace('_', ' ') }}{% endif %}</dd>
+              <dd>{% if row.dataset.hierarchy_update_only %}Update existing hierarchy values only{% elif row.dataset.hierarchy_update_or_create %}Update hierarchy values and create missing records{% else %}{{ row.dataset.model_policy | replace('_', ' ') }}{% endif %}</dd>
             </div>
             <div>
               <dt>Create</dt>

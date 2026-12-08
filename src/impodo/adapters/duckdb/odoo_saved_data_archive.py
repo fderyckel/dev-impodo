@@ -49,6 +49,7 @@ from .odoo_saved_data_archive_payload import (
     OdooArchiveRestoreChoices,
     decode_payload,
     encode_origins,
+    validate_profile_identity_scopes,
 )
 from .run_aware_schema_repository import RunAwareSchemaRepository
 from .source_repository import SourceRepository
@@ -92,7 +93,7 @@ class OdooSavedDataArchiveBackend:
             ExitStack() as stack,
         ):
             root = Path(directory)
-            metadata, snapshots, members, profiles = self.saved_data.local_operation(
+            metadata, snapshots, members, profiles, schema, source, scope = self.saved_data.local_operation(
                 lambda: self._export_metadata(
                     definition, version, actor, root, include_profiles=include_profiles
                 )
@@ -110,14 +111,18 @@ class OdooSavedDataArchiveBackend:
             remaining = MAX_ARCHIVE_METADATA_BYTES - len(
                 canonical_json(metadata).encode("utf-8")
             )
+            checked_profiles: list[OdooArchiveRestoreChoices] = []
             for profile in profiles:
-                portable = self._export_profile(definition, profile).to_dict()
+                checked = self._export_profile(definition, profile)
+                portable = checked.to_dict()
                 remaining -= len(canonical_json(portable).encode("utf-8")) + 1
                 if remaining < 0:
                     raise WorkspaceError(
                         "The saved Odoo archive metadata exceeds its size limit"
                     )
+                checked_profiles.append(checked)
                 portable_profiles.append(portable)
+            validate_profile_identity_scopes(tuple(checked_profiles), schema, source, scope)
             encoded = canonical_json(metadata).encode("utf-8")
             if len(encoded) > MAX_ARCHIVE_METADATA_BYTES:
                 raise WorkspaceError(
@@ -160,6 +165,10 @@ class OdooSavedDataArchiveBackend:
         datasets = []
         members: dict[str, Path | bytes] = {}
         ordered_snapshots = []
+        origin_packets = self.saved_data.provenance.iter_current_origin_packets_by_dataset(
+            version.workspace_id, actor=actor,
+            dataset_ids=(manifest.dataset_id for manifest in manifests),
+        )
         for index, manifest in enumerate(
             sorted(manifests, key=lambda item: item.model)
         ):
@@ -171,13 +180,12 @@ class OdooSavedDataArchiveBackend:
                 or not manifest.binds_selection(capture)
             ):
                 raise WorkspaceError("The saved archive model evidence is incomplete")
-            protected = self.saved_data.provenance.read_current_origins(
-                version.workspace_id, actor=actor, dataset_id=manifest.dataset_id
-            )
-            if protected is None:
+            origin_packet = next(origin_packets, None)
+            if origin_packet is None or origin_packet[0] != manifest:
                 raise WorkspaceError(
-                    "The saved archive relationship evidence is missing"
+                    "The saved archive relationship evidence is missing or changed"
                 )
+            protected = origin_packet[1]
             origin_name = f"payload/model-{index}.origins.json"
             origin_path = root / f"model-{index}.origins.json"
             origin_path.write_bytes(encode_origins(*protected))
@@ -201,6 +209,8 @@ class OdooSavedDataArchiveBackend:
                 }
             )
             ordered_snapshots.append(snapshot)
+        if next(origin_packets, None) is not None:
+            raise WorkspaceError("The saved archive relationship evidence changed")
         profiles = (
             self.saved_data.repository.list_restore_profiles(
                 definition.project_id,
@@ -234,7 +244,7 @@ class OdooSavedDataArchiveBackend:
             "source_selection": source.to_json(),
             "datasets": datasets,
         }
-        return metadata, tuple(ordered_snapshots), members, profiles
+        return metadata, tuple(ordered_snapshots), members, profiles, schema, source, scope
 
     def _export_profile(
         self, definition: SavedOdooDataDefinition, profile: SavedOdooRestoreProfile

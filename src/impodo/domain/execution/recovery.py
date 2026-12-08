@@ -15,7 +15,7 @@ from impodo.domain.execution.models import (
     ExecutionRowStatus,
     ExecutionRun,
 )
-from impodo.domain.execution_snapshot import ExecutionSnapshot
+from impodo.domain.execution_snapshot import ScheduledNativeExecutionPlan
 from impodo.domain.reconciliation import ReconciliationRowStatus, ReconciliationRun
 from impodo.domain.shared.models import BusinessReference, LogicalReference
 from impodo.domain.workspace.errors import WorkspaceError
@@ -24,7 +24,7 @@ _SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 def targeted_recovery_row_ids(
-    snapshot: ExecutionSnapshot,
+    snapshot: ScheduledNativeExecutionPlan,
     run: ExecutionRun,
 ) -> frozenset[str]:
     """Keep all uncertain rows and the committed dependency frontier.
@@ -141,7 +141,7 @@ def targeted_recovery_row_ids(
 
 
 def projected_receipt_requirements(
-    snapshot: ExecutionSnapshot,
+    snapshot: ScheduledNativeExecutionPlan,
 ) -> dict[str, frozenset[tuple[str, str]]]:
     """Index exact generated-record receipts required by incoming relations."""
 
@@ -158,7 +158,7 @@ def projected_receipt_requirements(
 
 
 def classify_recovery(
-    snapshot: ExecutionSnapshot,
+    snapshot: ScheduledNativeExecutionPlan,
     run: ExecutionRun,
     recovery: ReconciliationRun,
     *,

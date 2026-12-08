@@ -21,6 +21,10 @@ from impodo.application.workspace.execution.load_jobs import (
     LoadJobStateError,
 )
 from impodo.application.workspace.execution.load_observation import record_load_failure
+from impodo.application.workspace.execution.transfer_recovery_review import (
+    require_interrupted_transfer,
+    transfer_recovery_authority_hash,
+)
 from impodo.domain.errors import ReadinessError
 from impodo.domain.execution.batch_policy import validated_create_batch_rows
 from impodo.domain.execution.models import (
@@ -30,6 +34,8 @@ from impodo.domain.execution.models import (
 from impodo.domain.execution.odoo_readback import OdooReadbackError
 from impodo.domain.execution.odoo_scope import execution_api_scope
 from impodo.domain.odoo.contracts import ConnectorError
+from impodo.domain.odoo_database_binding import OdooDatabaseBindingError
+from impodo.domain.project.foundation import MigrationConflictError
 from impodo.domain.shared.access import Actor, AuthorizationError, Capability
 from impodo.domain.source_binding import OdooSourceBinding
 from impodo.domain.workspace.destination_matching import (
@@ -45,6 +51,14 @@ from impodo.domain.workspace.workbench import (
 from ..composition.identity_aliases import read_destination_identity_aliases
 from ..composition.page_reads import run_local_operation, run_local_operation_sync
 from ..composition.transfer_protected_values import protected_transfer_create_values
+from ..composition.transfer_recovery_review import (
+    authorize_transfer_recovery_key,
+    confirm_transfer_recovery,
+)
+from ..composition.transfer_recovery_session import (
+    TRANSFER_RECOVERY_SESSION_KEY,
+    TransferRecoveryKeyCheck,
+)
 from ..context import WebContext
 from ..forms import _revision, _secure_form, _text
 from ..presenters.common import _flash, _render
@@ -52,6 +66,7 @@ from ..request_identity import request_identity
 from ..security import require_session
 from ..target_credentials import (
     TargetCredentialRole,
+    TargetCredentialStatus,
     get_target_credential,
     get_target_credential_status,
 )
@@ -191,6 +206,11 @@ def _verify_transfer_result(
             credential.secret,
             scope,
         )
+        values = run_local_operation_sync(
+            lambda: protected_transfer_create_values(
+                context, context.queries.get(workspace_id), actor=actor,
+            )
+        )
         verification = context.reconciliation.reconcile(
             workspace_id,
             expected_execution_run_id=run.run_id,
@@ -198,11 +218,7 @@ def _verify_transfer_result(
             actor=actor,
             write_identity=verification_identity,
             write_credential_binding_hash=credential.binding_hash,
-            protected_values=protected_transfer_create_values(
-                context,
-                context.queries.get(workspace_id),
-                actor=actor,
-            ),
+            protected_values=values,
         )
     except (
         ConnectorError,
@@ -215,6 +231,48 @@ def _verify_transfer_result(
         record_load_failure(error, stage="verification")
         return False
     return not (verification.unknown_count or verification.fallout_count)
+
+
+def _current_transfer_recovery_key_check(
+    request: Request,
+    context: WebContext,
+    workspace,
+    snapshot,
+    run,
+    credential_status: TargetCredentialStatus,
+    recovery_authority_current: bool,
+) -> TransferRecoveryKeyCheck | None:
+    """Display a checked replacement only while its local authority is current."""
+    check = TransferRecoveryKeyCheck.from_session(
+        request.session.get(TRANSFER_RECOVERY_SESSION_KEY)
+    )
+    if check is None or check.workspace_id != workspace.workspace_id:
+        return None
+    actor = request_identity(request, context.identity_resolver).actor
+    if (
+        recovery_authority_current
+        and snapshot is not None
+        and run is not None
+        and run.status is ExecutionRunStatus.RUNNING
+        and check.execution_run_id == run.run_id
+        and credential_status.available
+        and credential_status.binding_hash
+        and credential_status.binding_hash != snapshot.read_credential_binding_hash
+    ):
+        try:
+            authority_hash = transfer_recovery_authority_hash(
+                workspace,
+                snapshot,
+                run,
+                actor=actor,
+                proposed_credential_binding_hash=credential_status.binding_hash,
+            )
+            if authority_hash == check.authority_hash:
+                return check
+        except WorkspaceStateError:
+            pass
+    request.session.pop(TRANSFER_RECOVERY_SESSION_KEY, None)
+    return None
 
 
 def _render_transfer(
@@ -263,6 +321,44 @@ def _render_transfer(
         )
     if step == "confirm" and snapshot is None:
         step = "prepare"
+    credential_status = get_target_credential_status(
+        context.secret_store,
+        workspace,
+        TargetCredentialRole.DESTINATION_TRANSFER,
+    )
+    recovery_authority_current = False
+    if (
+        step == "outcome"
+        and run is not None
+        and run.status is ExecutionRunStatus.RUNNING
+        and snapshot is not None
+        and current_preflight
+        and workspace.destination_database_binding is not None
+    ):
+        try:
+            actor = request_identity(request, context.identity_resolver).actor
+            require_interrupted_transfer(workspace, snapshot, run)
+            context.odoo_database_bindings.assert_current(
+                workspace.destination_database_binding,
+                actor=actor,
+                capability=Capability.EXPORT_PLAN_EXECUTE,
+            )
+            recovery_authority_current = True
+        except (
+            PermissionError,
+            WorkspaceStateError,
+            OdooDatabaseBindingError,
+            MigrationConflictError,
+        ):
+            pass
+    recovery_check = (
+        _current_transfer_recovery_key_check(
+            request, context, workspace, snapshot, run, credential_status,
+            recovery_authority_current,
+        )
+        if step == "outcome"
+        else None
+    )
     return _render(
         request,
         "workspace_transfer_load.html",
@@ -276,11 +372,14 @@ def _render_transfer(
         max_batch_rows=MAX_CREATE_BATCH_ROWS,
         reconciliation=reconciliation,
         transfer_dataset_rows=_dataset_rows(package, run, reconciliation),
-        destination_credential_status=get_target_credential_status(
-            context.secret_store,
-            workspace,
-            TargetCredentialRole.DESTINATION_TRANSFER,
+        destination_credential_status=credential_status,
+        destination_original_recovery_key=(
+            snapshot is not None
+            and credential_status.available
+            and credential_status.binding_hash == snapshot.read_credential_binding_hash
         ),
+        transfer_recovery_key_check=recovery_check,
+        transfer_recovery_authority_current=recovery_authority_current,
         disable_default_read_credential_prompt=True,
         error=error,
         status_code=status_code,
@@ -435,6 +534,9 @@ def build_transfer_load_router(context: WebContext) -> APIRouter:
                 read_identity=identity,
                 reader=context.destination_match_reader,
                 allow_hierarchy_updates=True,
+                allow_scoped_integer_keys=True,
+                allow_incoming_direct_scope=True,
+                allow_populated_hierarchy_scope=True,
                 allow_composite_identity_aliases=True,
                 record_snapshot_sink=captured_records.append,
                 recorded_by=actor.identity.display_name,
@@ -820,7 +922,60 @@ def build_transfer_load_router(context: WebContext) -> APIRouter:
                 f"/workspaces/{workspace_id}/transfer-load",
                 status_code=303,
             )
-        return _render_transfer(request, context, workspace_id, step="outcome")
+        return await run_local_operation(
+            _render_transfer, request, context, workspace_id, step="outcome"
+        )
+
+    @router.post("/workspaces/{workspace_id}/transfer-load/recovery/check")
+    async def check_transfer_recovery_key(request: Request, workspace_id: str):
+        form = await request.form()
+        _secure_form(request, form, {
+            "csrf_token",
+            "revision",
+            "execution_run_id",
+            "snapshot_hash",
+            "preflight_hash",
+            "transfer_api_key",
+            "remember_transfer_api_key",
+        })
+        if len(form.multi_items()) != len(form) or _text(
+            form, "remember_transfer_api_key"
+        ) not in {"", "on"} or any(not isinstance(value, str) for value in form.values()):
+            raise HTTPException(status_code=422, detail="Invalid recovery form")
+        actor = request_identity(request, context.identity_resolver).actor
+        try:
+            review = await run_in_threadpool(
+                authorize_transfer_recovery_key,
+                context,
+                workspace_id,
+                actor=actor,
+                expected_revision=_revision(form),
+                expected_run_id=_text(form, "execution_run_id"),
+                expected_snapshot_hash=_text(form, "snapshot_hash"),
+                expected_preflight_hash=_text(form, "preflight_hash"),
+                submitted_key=_text(form, "transfer_api_key"),
+                remember_key=_text(form, "remember_transfer_api_key") == "on",
+            )
+        except PermissionError as error:
+            raise HTTPException(status_code=403, detail="Transfer recovery is not authorized") from error
+        except (
+            ConnectorError,
+            OdooReadbackError,
+            WorkspaceStateError,
+            SecretStoreError,
+            OdooDatabaseBindingError,
+            MigrationConflictError,
+            ReadinessError,
+        ) as error:
+            record_load_failure(error, stage="recovery")
+            return await run_local_operation(
+                _render_transfer, request, context, workspace_id, step="outcome",
+                error=str(error), status_code=422,
+            )
+        request.session[TRANSFER_RECOVERY_SESSION_KEY] = (
+            TransferRecoveryKeyCheck.from_review(review).session_payload()
+        )
+        return RedirectResponse(f"/workspaces/{workspace_id}/transfer-load/outcome", status_code=303)
 
     @router.post("/workspaces/{workspace_id}/transfer-load/recover")
     async def recover_transfer_load(request: Request, workspace_id: str):
@@ -834,10 +989,16 @@ def build_transfer_load_router(context: WebContext) -> APIRouter:
                 "execution_run_id",
                 "snapshot_hash",
                 "preflight_hash",
+                "recovery_check_id",
+                "recovery_receipt_hash",
+                "confirm_replacement",
             },
         )
+        if len(form.multi_items()) != len(form) or any(
+            not isinstance(value, str) for value in form.values()
+        ):
+            raise HTTPException(status_code=422, detail="Invalid recovery confirmation")
         actor = request_identity(request, context.identity_resolver).actor
-        workspace = context.queries.get(workspace_id)
         active = _manager(context).active(workspace_id)
         if active is not None:
             return RedirectResponse(
@@ -845,64 +1006,152 @@ def build_transfer_load_router(context: WebContext) -> APIRouter:
                 status_code=303,
             )
         try:
-            selection, schema = _current_evidence(context, workspace_id)
-            expected_revision = _revision(form)
-            if workspace.revision != expected_revision:
-                raise WorkspaceStateError(
-                    "The workspace changed in another request; reload before continuing"
+            def prepare_recovery():
+                workspace = context.queries.get(workspace_id)
+                selection, schema = _current_evidence(context, workspace_id)
+                expected_revision = _revision(form)
+                if workspace.revision != expected_revision:
+                    raise WorkspaceStateError(
+                        "The workspace changed in another request; reload before continuing"
+                    )
+                run = context.execution.current_transfer_run(workspace_id)
+                report = workspace.transfer_preflight_report
+                snapshot = context.transfer_execution.current_snapshot(
+                    workspace,
+                    selection,
+                    schema,
                 )
-            run = context.execution.current_transfer_run(workspace_id)
-            report = workspace.transfer_preflight_report
-            snapshot = context.transfer_execution.current_snapshot(
-                workspace,
-                selection,
-                schema,
-            )
-            if (
-                run is None
-                or run.run_id != _text(form, "execution_run_id")
-                or run.status is not ExecutionRunStatus.RUNNING
-                or report is None
-                or not report.ready
-                or report.content_hash != _text(form, "preflight_hash")
-                or snapshot is None
-                or snapshot.semantic_hash != _text(form, "snapshot_hash")
-                or run.snapshot_hash != snapshot.semantic_hash
-                or run.preflight_run_id != snapshot.preflight_run_id
-            ):
-                raise WorkspaceError(
-                    "The interrupted transfer, preview, or preflight is no "
-                    "longer current",
-                    load_failure_code="LOAD_THE_INTERRUPTED_TRANSFER_PREVIEW_OR_PREFLIGHT_IS_NO_LONGER_CURRENT_9AE19DEE",
+                if (
+                    run is None
+                    or run.run_id != _text(form, "execution_run_id")
+                    or run.status is not ExecutionRunStatus.RUNNING
+                    or report is None
+                    or not report.ready
+                    or report.content_hash != _text(form, "preflight_hash")
+                    or snapshot is None
+                    or snapshot.semantic_hash != _text(form, "snapshot_hash")
+                    or run.snapshot_hash != snapshot.semantic_hash
+                    or run.preflight_run_id != snapshot.preflight_run_id
+                ):
+                    raise WorkspaceError(
+                        "The interrupted transfer, preview, or preflight is no "
+                        "longer current",
+                        load_failure_code="LOAD_THE_INTERRUPTED_TRANSFER_PREVIEW_OR_PREFLIGHT_IS_NO_LONGER_CURRENT_9AE19DEE",
+                    )
+                credential = get_target_credential(
+                    context.secret_store,
+                    workspace,
+                    TargetCredentialRole.DESTINATION_TRANSFER,
                 )
-            credential = get_target_credential(
-                context.secret_store,
-                workspace,
-                TargetCredentialRole.DESTINATION_TRANSFER,
-            )
-            if credential is None:
-                raise SecretStoreError(
-                    "Return to the destination connection and restore the same "
-                    "transfer key"
+                if credential is None:
+                    raise SecretStoreError(
+                        "Check the missing destination key on the transfer outcome first"
+                    )
+                replacement_check = None
+                confirmation_fields = (
+                    _text(form, "recovery_check_id"),
+                    _text(form, "recovery_receipt_hash"),
+                    _text(form, "confirm_replacement"),
                 )
-            access_context = context.workspace_access.resolve(
-                workspace_id,
-                actor=actor,
-                capability=Capability.EXPORT_PLAN_EXECUTE,
-            )
-            models = _destination_models(selection)
-            target_database = snapshot.target_database
-            target_server = _target_server(workspace.destination_odoo_base_url)
-            project_name = context.workspace_views.get(
-                workspace_id,
-                actor=actor,
-            ).migration_project.display_name
+                if credential.binding_hash != snapshot.read_credential_binding_hash:
+                    replacement_check = TransferRecoveryKeyCheck.from_session(
+                        request.session.get(TRANSFER_RECOVERY_SESSION_KEY)
+                    )
+                    if (
+                        replacement_check is None
+                        or replacement_check.workspace_id != workspace_id
+                        or replacement_check.execution_run_id != run.run_id
+                        or confirmation_fields != (
+                            replacement_check.check_id, replacement_check.receipt_hash, "on"
+                        )
+                        or replacement_check.authority_hash != transfer_recovery_authority_hash(
+                            workspace, snapshot, run, actor=actor,
+                            proposed_credential_binding_hash=credential.binding_hash,
+                        )
+                    ):
+                        raise WorkspaceError(
+                            "Confirm the current checked replacement key before resuming the original transfer"
+                        )
+                    binding = workspace.destination_database_binding
+                    if binding is None:
+                        raise WorkspaceError("The interrupted transfer has no destination database authority")
+                    context.odoo_database_bindings.assert_current(
+                        binding, actor=actor, capability=Capability.EXPORT_PLAN_EXECUTE,
+                    )
+                elif any(confirmation_fields):
+                    raise WorkspaceError("The replacement recovery check is no longer current")
+                access_context = context.workspace_access.resolve(
+                    workspace_id,
+                    actor=actor,
+                    capability=Capability.EXPORT_PLAN_EXECUTE,
+                )
+                models = _destination_models(selection)
+                target_database = snapshot.target_database
+                target_server = _target_server(workspace.destination_odoo_base_url)
+                project_name = context.workspace_views.get(
+                    workspace_id,
+                    actor=actor,
+                ).migration_project.display_name
+                return (
+                    expected_revision, run, report, snapshot, credential,
+                    replacement_check, access_context, models,
+                    target_database, target_server, project_name,
+                )
+
+            (
+                expected_revision, run, report, snapshot, credential,
+                replacement_check, access_context, models,
+                target_database, target_server, project_name,
+            ) = await run_local_operation(prepare_recovery)
 
             def run_recovery(authorized_workspace, report_writing, report_verifying):
                 if authorized_workspace != access_context:
                     raise WorkspaceError(
                         "The authorized workspace changed before recovery began",
                         load_failure_code="LOAD_THE_AUTHORIZED_WORKSPACE_CHANGED_BEFORE_RECOVERY_BEGAN",
+                    )
+                if replacement_check is not None:
+                    confirmed = confirm_transfer_recovery(
+                        context, workspace_id, actor=actor,
+                        expected_revision=expected_revision,
+                        expected_run_id=run.run_id,
+                        expected_snapshot_hash=snapshot.semantic_hash,
+                        expected_preflight_hash=report.content_hash,
+                        check=replacement_check,
+                    )
+                    run_local_operation_sync(
+                        lambda: confirmed.require_current_key(context, actor=actor)
+                    )
+                    replacement = confirmed.prepared.credential
+                    destination = replace(
+                        transfer_destination_workspace(confirmed.workspace),
+                        intended_models=confirmed.snapshot.readable_models,
+                    )
+                    scope = execution_api_scope(confirmed.snapshot)
+                    executor = context.write_executor_factory(
+                        destination, replacement.secret, scope,
+                    )
+                    resumed = context.transfer_execution.resume(
+                        confirmed.workspace, confirmed.snapshot, confirmed.recovery,
+                        expected_execution_run_id=confirmed.run.run_id,
+                        expected_preflight_hash=report.content_hash,
+                        executor=executor, actor=actor,
+                        read_identity=confirmed.read_identity,
+                        credential_binding_hash=replacement.binding_hash,
+                        write_identity=confirmed.write_identity,
+                        protected_values=confirmed.values,
+                        progress=report_writing,
+                        replacement_confirmation=confirmed.confirmation,
+                        require_current_key=lambda: confirmed.require_current_key(context, actor=actor),
+                    )
+                    report_verifying()
+                    verification_complete = _verify_transfer_result(
+                        context, workspace_id, destination, replacement, scope, resumed,
+                        actor=actor,
+                    )
+                    return LoadJobResult(
+                        execution_run_id=resumed.run_id,
+                        verification_complete=verification_complete,
                     )
                 current = context.queries.get(workspace_id)
                 if current.revision != expected_revision:
@@ -1017,31 +1266,35 @@ def build_transfer_load_router(context: WebContext) -> APIRouter:
                 actor=actor,
                 work=run_recovery,
             )
+            if replacement_check is not None:
+                request.session.pop(TRANSFER_RECOVERY_SESSION_KEY, None)
         except (
             AuthorizationError,
             LoadJobStateError,
             PermissionError,
             SecretStoreError,
+            OdooDatabaseBindingError,
+            MigrationConflictError,
             WorkspaceError,
             WorkspaceStateError,
         ) as error:
             record_load_failure(error)
-            try:
-                _current_evidence(context, workspace_id)
-            except WorkspaceError:
-                _flash(request, str(error))
-                return RedirectResponse(
-                    f"/workspaces/{workspace_id}/sources",
-                    status_code=303,
+            error_text = str(error)
+            def rejected():
+                try:
+                    _current_evidence(context, workspace_id)
+                except WorkspaceError:
+                    _flash(request, error_text)
+                    return RedirectResponse(
+                        f"/workspaces/{workspace_id}/sources",
+                        status_code=303,
+                    )
+                return _render_transfer(
+                    request, context, workspace_id, step="outcome",
+                    error=error_text, status_code=422,
                 )
-            return _render_transfer(
-                request,
-                context,
-                workspace_id,
-                step="outcome",
-                error=str(error),
-                status_code=422,
-            )
+
+            return await run_local_operation(rejected)
         return RedirectResponse(
             _progress_url(workspace_id, job.job_id),
             status_code=303,

@@ -121,24 +121,43 @@ a unit name within its unit category or an operation name within its Bill of
 Materials. Choose that direct relationship under **Match within**. For example,
 an operation called `Cut` under `Assembly A` remains separate from `Cut` under
 `Assembly B`. The captured source must include the parent record type and its
-own stable matching fields. Each referenced parent must already have exactly
-one destination match; create missing parents in a separate transfer before
-checking the children.
+own stable matching fields. Each referenced parent must either match exactly
+one destination record or be qualified for creation under its own reviewed
+policy. An ordinary transfer can create a missing direct parent first when
+parent and child use verified, writable, stored single-field identifiers.
+The parent must have a text or Selection identifier and cannot itself be
+scoped within another record. Other missing-parent cases require a separate
+transfer before checking the children.
 
 For a direct link to another record type, this choice supports a parent or
 company whose record
-has its own standalone identifier. A blank link, missing or ambiguous parent,
-or parent that itself needs a matching scope stops the check. Another
-transferred record cannot yet refer to a record type matched this way. Repeated
-identifiers within the same parent still need another stable matching field.
+has its own standalone identifier. A blank link, ambiguous parent, missing
+parent without a qualified create policy, or parent that itself needs a
+matching scope stops the check. Another
+transferred record cannot yet refer to a record type matched this way. In an
+ordinary Odoo transfer, a single stored integer such as a Bill of Materials
+line's sequence number can be the identifier if its reviewed direct parent
+already matches or qualifies for creation first. A number is not an identity
+by itself across all records.
+Use no additional identifier fields for this integer choice. If the number
+occurs twice under the same parent, correct the matching identity before
+continuing. This capability is not available in saved restore or grouped
+company transfers. Repeated text identifiers within the same parent still need
+another stable matching field.
 Leave **All records** selected only when the complete identifier is unique
 across that record type.
 
 For a hierarchy within one record type, choose its parent relationship under
 **Match within**. Impodo keeps all captured records and ancestors. An optional
-**Additional hierarchy scope** must be explicitly blank for every hierarchy
-record. For example, Impodo requires Odoo 20 shared Product Categories to have
-no company assignment.
+**Additional hierarchy scope** may be explicitly blank for every hierarchy
+record or populated for every record in a custom hierarchy. For a populated
+scope, include its linked record type with an unscoped matching identifier
+and an existing-only destination policy. Every external reference must match
+exactly one destination record; do not map it to different destination values.
+For example, two regions can have identical ancestor names and identifiers
+without their hierarchies being merged. This is an existing-only hierarchy
+capability, not a create-missing capability. Impodo still requires Odoo 20
+shared Product Categories to have no company assignment.
 
 Under **Hierarchy policy**, choose:
 
@@ -153,7 +172,13 @@ Under **Hierarchy policy**, choose:
   stored values of existing records. Every captured record must match exactly
   once. Select other fields besides the identifiers. Impodo keeps record
   identities, parent links and other relationships unchanged. If a record is
-  missing, choose a separate create-missing transfer first.
+  missing, choose a separate create-missing transfer first, where supported.
+  Populated additional hierarchy scopes do not yet support creating records.
+- **Update existing values; create missing hierarchy records** to do both in
+  one transfer. For example, Impodo can update the selected description of
+  existing `Europe` without changing its name or parent, then create missing
+  `Belgium` with its parent and required values. Existing relationships stay
+  unchanged; any additional hierarchy scope must be blank on every record.
 
 Ambiguous identities stop matching. Odoo 19's standard Product Category uses
 the qualified stored complete path. These recursive hierarchy choices apply
@@ -176,12 +201,14 @@ can explicitly use existing `Company B` in the destination.
 
 1. For that reference record type, choose **Use only to match related
    destination records** or **Reuse existing destination records only**.
-2. Select one matching field and leave its **Match within** choice at
-   **All records**. Check the destination matches if the mapping inputs are
-   not yet shown.
+2. Select one matching field, or two or three stored, searchable text or
+   selection fields that together identify the record. Leave **Match within**
+   at **All records**. Check the destination matches to reveal the mapping
+   inputs for the selected fields.
 3. Expand **Use different destination values**. Enter the captured identifier
    under **Source value** and the exact existing identifier under
-   **Destination value**.
+   **Destination value**. For a composite identifier, enter every source and
+   destination component in its own labelled input.
 4. Select **Check destination matches** to validate and save the choice.
 
 The destination value must identify exactly one accessible existing record.
@@ -191,8 +218,9 @@ destination value for matching and links; it preserves the captured source and
 does not rename, create or update the reference record. An aliased existing
 parent can also supply the **Match within** scope for its children.
 
-Clear both inputs and check again to remove a mapping. Another blank pair
-appears after a successful check when you need another mapping. If **Review the
+Clear all the inputs for a mapping and check again to remove it. Another blank
+mapping appears after a successful check when you need one. Before changing
+the matching field order, clear the previous mappings and check the new fields. If **Review the
 saved reference mappings** appears because the saved choices cannot be opened,
 review the replacement values and explicitly confirm their replacement. Blank
 replacement values clear the saved mappings.
@@ -246,7 +274,11 @@ here. It also keeps **Keep linked value** fixed to **Reuse existing, create
 missing**: existing matches remain unchanged and only the minimum reviewed
 fields may be written for a missing record. Stage 5 also keeps
 **Update existing hierarchy values only** fixed: review the selected scalar
-fields, with no creates or relationship changes for that record type.
+fields, with no creates or relationship changes for that record type. When
+you chose **Update existing values; create missing hierarchy records**, the
+review fixes that policy too. Only missing records receive identity and
+required relationship values; existing records receive only selected scalar
+changes outside their identities.
 
 For each other transferable record type, choose one policy:
 
@@ -298,6 +330,28 @@ captured source remains unchanged. **Refresh the destination review before
 loading** points to the next required step. If loading already started, inspect
 the saved outcome first; the retired approval cannot authorize another load or
 resume an interrupted write.
+
+### Transfer several companies
+
+After reviewing the source record types and related data, open **Source
+companies**. Select at least two accessible companies and choose **Download
+and freeze selected companies**. Impodo preserves one capture and the
+reviewed company-specific observations; it does not write to the source.
+
+Open the group destination and **Check and save destination**. Match each
+source company to one existing destination company, then check all destination
+records using the reviewed business identities. Continue with **Prepare group
+review**, **Check group before approval**, and the explicit group approval.
+Only the supported checked updates can be loaded. If the original load
+started but its response was interrupted, choose **Verify original load**
+instead of submitting the load again.
+
+The currently qualified controlled group write path is a test transfer of
+existing records and supported scalar values, including a qualified direct
+parent identity with verified direct company assignment. Shared creation,
+membership or scoped relationship changes requiring unavailable evidence
+remain blocked. This is not a complete Chart of Accounts backup or a
+qualification of all live Odoo configurations.
 
 ## Before you start
 
@@ -657,7 +711,13 @@ write outcome. First inspect the execution journal and reconcile the target.
 For an Odoo-to-Odoo transfer whose page shows **Interrupted transfer**, select
 **Assess and resume interrupted transfer**. Impodo uses the same destination
 transfer key to read the exact affected fields before it continues the same
-saved journal. It can retry an interrupted create only when no matching record
+saved journal. If that key is no longer available, enter a replacement key for
+the same Odoo user and company context and select **Check recovery key**.
+Review the confirmed and waiting records. The check makes no changes to Odoo.
+Select the confirmation checkbox and **Confirm and resume original transfer**
+to continue; Impodo checks the destination again and stops if the evidence has
+changed. If you lose the browser session, check the replacement key again.
+Impodo can retry an interrupted create only when no matching record
 exists, and it keeps the same External ID so the retry cannot silently create
 an unrelated duplicate. If the saved outcome is terminal rather than
 interrupted, use **Verify what happened in Odoo**; do not submit the transfer

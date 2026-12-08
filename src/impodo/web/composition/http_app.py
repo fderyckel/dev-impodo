@@ -48,6 +48,9 @@ from impodo.web.request_identity import (
     RequestIdentityResolver,
     request_identity,
 )
+from impodo.web.routers.company_archive_destination import (
+    build_company_archive_destination_router,
+)
 from impodo.web.routers.concepts import build_concepts_router
 from impodo.web.routers.continuation import build_continuation_router
 from impodo.web.routers.corrections import build_corrections_router
@@ -152,6 +155,8 @@ def install_http_application(
                 if context.load_jobs is not None:
                     context.load_jobs.shutdown()
                 context.correction_jobs.shutdown()
+                if context.company_group_review_jobs is not None:
+                    context.company_group_review_jobs.shutdown()
                 if context.saved_odoo_jobs is not None:
                     context.saved_odoo_jobs.shutdown()
             except BaseException as error:
@@ -409,6 +414,7 @@ def install_http_application(
         build_integrated_runs_router(context),
         build_run_fresh_data_router(context),
         build_saved_odoo_data_router(context),
+        build_company_archive_destination_router(context),
         build_cutover_plans_router(context),
         build_production_runs_router(context),
         build_workspace_setup_router(context),

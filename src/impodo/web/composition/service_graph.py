@@ -67,7 +67,10 @@ from impodo.application.migration_project_authoring_service import (
 )
 from impodo.application.odoo_capture_filters import OdooCaptureFilterStore
 from impodo.application.odoo_provenance_service import OdooProvenanceService
-from impodo.application.odoo_source_restart_service import OdooSourceRestartService
+from impodo.application.odoo_source_restart_service import (
+    CompanySourceRestartStateReader,
+    OdooSourceRestartService,
+)
 from impodo.application.preflight_service import PreflightService
 from impodo.application.production_cutover_service import ProductionCutoverService
 from impodo.application.project.ports import MigrationProjectRepository
@@ -110,7 +113,10 @@ from impodo.application.shared.artifacts import (
     GovernedArtifactStores,
     WorkspaceArtifactStore,
 )
-from impodo.application.shared.local_operations import LocalOperation
+from impodo.application.shared.local_operations import (
+    LocalOperation,
+    direct_local_operation,
+)
 from impodo.application.source_workspace_service import (
     OdooCaptureSchemaReader,
     SourceWorkspaceRepository,
@@ -590,6 +596,8 @@ def build_foundation_service_graph(
     repository: FoundationServiceRepository,
     workspace_state_repository: WorkspaceStateRepository,
     authorization: AuthorizationPolicy,
+    *,
+    company_source_state_reader: CompanySourceRestartStateReader | None = None,
 ) -> FoundationServiceGraph:
     """Wire Project foundation use cases without choosing a deployment adapter."""
 
@@ -622,6 +630,7 @@ def build_foundation_service_graph(
         workspaces=migration_workspaces,
         source_packages=source_packages,
         workspace_states=workspace_states,
+        company_source_state_reader=company_source_state_reader,
     )
     return FoundationServiceGraph(
         workspace_access=workspace_access,
@@ -920,6 +929,7 @@ def build_execution_service_graph(
         admit_reconciliation_database,
         ReconciliationEvidenceService(authorization, artifacts),
         schemas,
+        local_operation=local_operation or direct_local_operation,
     )
     fallout_workbooks = FalloutWorkbookService(
         reconciliation,

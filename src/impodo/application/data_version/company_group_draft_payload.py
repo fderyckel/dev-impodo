@@ -168,6 +168,8 @@ def company_group_draft_header(
     ownership: CompanyGroupOperationOwnershipCandidate,
 ) -> dict[str, object]:
     """Bind the exact mapping, plan hashes and dependency projection in protected evidence."""
+    if any(match.semantic_snapshot_hashes is None for match in checked.matches):
+        raise MigrationFoundationError("Company group matching snapshot evidence is incomplete")
     order = asdict(review.order)
     if (
         content_hash(order) != request.order_hash
@@ -200,6 +202,7 @@ def company_group_draft_header(
                 "source_context_hash": match.source_context_hash,
                 "plan": match.plan.to_dict(),
                 "plan_hash": match.evidence.plan_hash,
+                "semantic_snapshot_hashes": match.semantic_snapshot_hashes,
                 "source_origins_hash": match.evidence.source_origins_hash,
                 "relationship_scope_hash": match.evidence.relationship_scope_hash,
                 "read_identity": asdict(match.read_identity),

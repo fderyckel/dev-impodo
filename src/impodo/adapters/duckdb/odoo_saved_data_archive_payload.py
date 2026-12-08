@@ -11,6 +11,12 @@ from typing import Any
 from impodo.application.data_version.source_snapshots import (
     validate_snapshot_for_dataset,
 )
+from impodo.application.destination_matching_service import (
+    destination_match_scope_candidates,
+)
+from impodo.application.odoo_saved_restore_identity import (
+    resolve_saved_restore_identity,
+)
 from impodo.domain.odoo.company import OdooCompanySelection
 from impodo.domain.odoo.compatibility import OdooOperation, assess_odoo_operation
 from impodo.domain.odoo_capture import OdooCaptureFilterClause, OdooCaptureSelection
@@ -22,8 +28,10 @@ from impodo.domain.odoo_provenance import (
 )
 from impodo.domain.odoo_relationship_scope import OdooRelationshipScope
 from impodo.domain.odoo_restore import RestoreFieldRule
+from impodo.domain.odoo_saved_company_data import SavedOdooCompanySetWorkflowError
 from impodo.domain.odoo_saved_data import (
     MAX_SAVED_ODOO_CONFIG_BYTES,
+    SAVED_ODOO_COMPANY_SET_KIND,
     RetiredSavedOdooArchiveError,
     canonical_saved_odoo_config,
 )
@@ -32,6 +40,7 @@ from impodo.domain.project.foundation import required_text
 from impodo.domain.run.setup import OdooConnectionMode, validate_odoo_base_url
 from impodo.domain.serialization import canonical_json, content_hash
 from impodo.domain.shared.models import target_identity_hash
+from impodo.domain.source_binding import OdooSourceBinding
 from impodo.domain.source_snapshot import SourceSnapshot
 from impodo.domain.workspace.contracts import (
     WORKSPACE_EVIDENCE_IDENTITY_CONTRACT_VERSION,
@@ -149,7 +158,7 @@ def _validate_restore_settings(settings: dict[str, Any]) -> None:
             or any(not isinstance(model, str) or not model.strip() for model in data)
         ):
             raise WorkspaceError("Saved Odoo archive restore settings are invalid")
-    for kind, maximum in (("keys", 3), ("scopes", 1)):
+    for kind, maximum in (("keys", 3), ("scopes", 2)):
         for fields in settings[kind].values():
             names = _list(fields)
             if (
@@ -289,6 +298,11 @@ def decode_payload(
     if len(metadata) > MAX_ARCHIVE_METADATA_BYTES:
         raise WorkspaceError("Saved Odoo metadata exceeds its supported size")
     raw_metadata = json.loads(metadata, object_pairs_hook=_unique)
+    if (
+        isinstance(raw_metadata, dict)
+        and raw_metadata.get("capture_kind") == SAVED_ODOO_COMPANY_SET_KIND
+    ):
+        raise SavedOdooCompanySetWorkflowError()
     if (
         not isinstance(raw_metadata, dict)
         or type(raw_metadata.get("format_version")) is not int
@@ -433,6 +447,7 @@ def decode_payload(
     restore_profiles = tuple(
         OdooArchiveRestoreChoices.from_dict(item) for item in raw_profiles
     )
+    validate_profile_identity_scopes(restore_profiles, schema, source, scope)
     if (
         not isinstance(payload["label"], str)
         or not payload["label"].strip()
@@ -456,6 +471,58 @@ def decode_payload(
         tuple(datasets),
         restore_profiles,
     )
+
+
+def validate_profile_identity_scopes(
+    profiles: tuple[OdooArchiveRestoreChoices, ...],
+    schema: OdooSchemaCatalog,
+    source: SourceSelection,
+    scope: OdooRelationshipScope | None,
+) -> None:
+    """Validate the explicitly qualified hierarchy and native integer scopes."""
+    candidates = None
+    models = {model.name: model for model in schema.models}
+    datasets = {
+        dataset.source.model: dataset for dataset in source.datasets
+        if isinstance(dataset.source, OdooSourceBinding)
+    }
+    for profile in profiles:
+        settings = json.loads(profile.settings_json)
+        for model_name in sorted(set(settings["keys"]) | set(settings["scopes"])):
+            keys = tuple(settings["keys"].get(model_name, ()))
+            raw_scopes = tuple(settings["scopes"].get(model_name, ()))
+            model = models.get(model_name)
+            fields = {field.name: field for field in model.fields} if model is not None else {}
+            first_key = fields.get(keys[0]) if keys else None
+            integer_key = first_key is not None and first_key.type == "integer"
+            if len(raw_scopes) < 2 and not integer_key:
+                continue
+            label = "scoped integer" if integer_key else "hierarchy"
+            dataset = datasets.get(model_name)
+            if model is None or dataset is None:
+                raise WorkspaceError(f"Saved Odoo archive {label} scope is unavailable")
+            if candidates is None:
+                candidates = destination_match_scope_candidates(source, schema, scope)
+            identity = resolve_saved_restore_identity(
+                model, odoo_version=schema.odoo_version,
+                supplied_keys=keys, supplied_scopes=raw_scopes,
+                scope_candidates=dict(candidates.get(dataset.dataset_id, ())),
+            )
+            if (
+                identity.problem is not None
+                or not keys
+                or not set(keys).issubset(column.source_name for column in dataset.columns)
+            ):
+                raise WorkspaceError(f"Saved Odoo archive {label} scope is invalid")
+            if integer_key and len(raw_scopes) == 1:
+                parent = fields[raw_scopes[0]].relation
+                if parent != model_name and (
+                    scope is None or parent not in scope.reference_models
+                    or model_name in scope.reference_models
+                    or settings["scopes"].get(parent, ())
+                    or any(rule.model in {model_name, parent} for rule in profile.aliases)
+                ):
+                    raise WorkspaceError("Saved Odoo archive scoped integer matching requires an unscoped existing-only parent without identity aliases")
 
 
 def _relationships(datasets: tuple[OdooArchiveDataset, ...]) -> None:

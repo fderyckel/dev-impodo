@@ -8,7 +8,6 @@ destination before it contacts Odoo.
 
 from __future__ import annotations
 
-import re
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -29,13 +28,12 @@ from impodo.application.workspace.execution.progress import ExecutionProgress
 from impodo.domain.errors import ReadinessError
 from impodo.domain.execution.models import ExecutionRun
 from impodo.domain.execution.odoo_write import OdooWriteExecutor
+from impodo.domain.execution.transfer_recovery import TransferRecoveryConfirmation
 from impodo.domain.execution_snapshot import (
     ExecutionDataset,
     ExecutionRow,
     ExecutionSnapshot,
     FieldIntent,
-    plan_execution_rows,
-    resequence_execution_rows,
 )
 from impodo.domain.mapping.contracts import RowInclusionMode
 from impodo.domain.odoo.contracts import RecordSnapshot, record_snapshot_payload
@@ -65,6 +63,7 @@ from impodo.domain.shared.models import (
 )
 from impodo.domain.source_snapshot import SourceSnapshot
 from impodo.domain.workspace.business_keys import (
+    governed_transfer_identity_requires_blank_hierarchy_scope,
     governed_transfer_identity_shape_problem,
 )
 from impodo.domain.workspace.contracts import (
@@ -81,6 +80,9 @@ from impodo.domain.workspace.hierarchical_transfer_identity import (
     HierarchyIdentitySpec,
     HierarchyTransferIdentityError,
     captured_hierarchy_references,
+    has_populated_hierarchy_external_scope,
+    hierarchy_external_scope_key_problem,
+    hierarchy_external_scope_targets,
     hierarchy_identity_schema_problem,
     hierarchy_identity_token,
     hierarchy_record_references,
@@ -88,11 +90,21 @@ from impodo.domain.workspace.hierarchical_transfer_identity import (
 )
 from impodo.domain.workspace.portable_identity import (
     captured_scope_references,
+    direct_scope_creation_problem,
+    direct_scoped_integer_key_problem,
     portable_components,
     portable_identity,
     record_identity,
     scoped_identity,
+    scoped_integer_components,
     scoped_record_identity,
+)
+from impodo.domain.workspace.transfer_execution_rows import (
+    compile_transfer_row,
+    plan_reviewed_transfer_rows,
+)
+from impodo.domain.workspace.transfer_execution_rows import (
+    scalar_field_intent as _scalar_intent,
 )
 from impodo.domain.workspace.transfer_identity_aliases import (
     is_composite_identity_alias_field,
@@ -108,8 +120,6 @@ from impodo.domain.workspace.workbench import SourceMode, WorkspaceState
 from .preflight_service import EXECUTION_SNAPSHOT_NAME
 from .transfer_row_inclusion import verify_transfer_row_inclusion
 from .workspace.execution.service import ExecutionService
-
-_MODEL_TOKEN = re.compile(r"[^a-z0-9_]+")
 
 
 class TransferExecutionSourceRepository(Protocol):
@@ -416,6 +426,8 @@ class TransferExecutionService:
         write_identity: OdooWriteIdentity,
         protected_values: Mapping[str, object] | None = None,
         progress: Callable[[ExecutionProgress], None] | None = None,
+        replacement_confirmation: TransferRecoveryConfirmation | None = None,
+        require_current_key: Callable[[], None] | None = None,
     ) -> ExecutionRun:
         """Resume an interrupted transfer without replacing its journal.
 
@@ -439,6 +451,8 @@ class TransferExecutionService:
             write_identity=write_identity,
             protected_values=protected_values,
             progress=progress,
+            replacement_confirmation=replacement_confirmation,
+            require_current_key=require_current_key,
         )
 
 
@@ -494,7 +508,7 @@ def _snapshot_identity_problem(
             return "The reviewed transfer identity changed"
         if not reviewed.hierarchical_identity:
             continue
-        expected_policy = "update" if reviewed.hierarchy_update_only else "reference"
+        expected_policy = "update" if reviewed.hierarchy_updates else "reference"
         if dataset.existing_policy != expected_policy:
             return "The reviewed hierarchy write policy changed"
         if reviewed.hierarchy_update_only and (
@@ -502,6 +516,17 @@ def _snapshot_identity_problem(
             or any(kind in {"many2one", "many2many", "one2many"} for _field, kind in dataset.field_types)
         ):
             return "The reviewed hierarchy scalar write fields changed"
+        if reviewed.hierarchy_update_or_create and (
+            {field for field, _kind in dataset.field_types} != {
+                *reviewed.scalar_write_fields, *reviewed.relationship_write_fields,
+                *(field for field, _provider in reviewed.create_field_providers),
+            }
+            or any(
+                field in reviewed.scalar_write_fields and kind in {"many2one", "many2many", "one2many"}
+                for field, kind in dataset.field_types
+            )
+        ):
+            return "The reviewed hierarchy create-and-update fields changed"
         try:
             hierarchy_by_name[dataset.dataset] = _reviewed_hierarchy_spec(reviewed, reviews)
         except WorkspaceError:
@@ -511,6 +536,27 @@ def _snapshot_identity_problem(
     hierarchy_row_counts: Counter[str] = Counter()
     hierarchy_create_counts: Counter[str] = Counter()
     hierarchy_rows: dict[tuple[str, str], ExecutionRow] = {}
+    hierarchy_update_fields = {
+        name: reviewed.hierarchy_update_scalar_fields
+        for name, reviewed in reviewed_by_name.items() if reviewed.hierarchy_updates
+    }
+    external_key_fields_by_name: dict[str, tuple[str, ...]] = {}
+    external_provider_names = {
+        reviews[reviewed_by_name[name].scope_dataset_ids[1]].dataset_name
+        for name, spec in hierarchy_by_name.items() if len(spec.scope_fields) == 2
+    }
+    existing_provider_keys: dict[str, Counter[tuple[ScalarValue | BusinessReference, ...]]] = {
+        name: Counter() for name in external_provider_names
+    }
+    for row in snapshot.rows:
+        if (
+            row.dataset in existing_provider_keys
+            and row.disposition == "UNCHANGED"
+            and row.target_match_count == 1 and row.target_binding_hash
+            and not row.fields and not row.business_scope
+            and row.source_identity == row.business_identity
+        ):
+            existing_provider_keys[row.dataset][row.business_identity] += 1
     for row in snapshot.rows:
         spec = hierarchy_by_name.get(row.dataset)
         if spec is None:
@@ -519,13 +565,13 @@ def _snapshot_identity_problem(
         reviewed = reviewed_by_name[row.dataset]
         if row.target_model != spec.model:
             return "The reviewed hierarchy model changed"
-        if reviewed.hierarchy_update_only:
+        if reviewed.hierarchy_update_only or (reviewed.hierarchy_update_or_create and row.disposition != "CREATE"):
             if (
                 row.disposition != "UPDATE"
                 or not row.target_binding_hash
                 or row.target_match_count != 1
                 or row.proposed_external_id
-                or tuple(sorted(intent.field for intent in row.fields)) != reviewed.scalar_write_fields
+                or tuple(sorted(intent.field for intent in row.fields)) != hierarchy_update_fields[row.dataset]
                 or any(intent.kind != "scalar" or intent.action not in {"SET_VALUE", "SET_NULL"} for intent in row.fields)
             ):
                 return "Hierarchy updates require the exact reviewed scalar changes to existing records"
@@ -538,17 +584,42 @@ def _snapshot_identity_problem(
             return "Hierarchical identities require existing unchanged records"
         if row.disposition == "CREATE":
             if (
-                reviewed_by_name[row.dataset].model_policy != "create_if_missing"
+                (reviewed.model_policy != "create_if_missing" and not reviewed.hierarchy_update_or_create)
                 or row.target_binding_hash or row.target_match_count != 0
                 or not row.proposed_external_id
             ):
                 return "The hierarchy has an unapproved create"
             hierarchy_create_counts[row.dataset] += 1
+        external_key_fields: tuple[str, ...] = ()
+        if len(row.business_scope) == 2 and row.business_scope[1] is not None:
+            if (
+                len(spec.scope_fields) != 2
+                or row.disposition == "CREATE"
+                or reviewed.model_policy == "create_if_missing"
+                or reviewed.hierarchy_update_or_create
+                or governed_transfer_identity_requires_blank_hierarchy_scope(
+                    model=spec.model, odoo_version=snapshot.target_odoo_version,
+                )
+            ):
+                return "The reviewed hierarchy requires existing records and an admitted external scope"
+            provider = reviews[reviewed.scope_dataset_ids[1]]
+            reference = row.business_scope[1]
+            if (
+                provider.model_policy != "reuse_only"
+                or provider.scope_fields or provider.identity_alias_count
+                or provider.destination_create_record_count
+                or not isinstance(reference, BusinessReference)
+                or existing_provider_keys[provider.dataset_name][reference.key] != 1
+            ):
+                return "The external hierarchy provider is no longer a uniquely reviewed existing record"
+            external_key_fields = provider.key_fields
+        if external_key_fields_by_name.setdefault(row.dataset, external_key_fields) != external_key_fields:
+            return "The reviewed external hierarchy scope changed"
         try:
             token = hierarchy_identity_token(spec, BusinessReference(
                 model=spec.model, key=row.business_identity, scope=row.business_scope,
                 target_fields=spec.key_fields, target_scope_fields=spec.scope_fields,
-            ))
+            ), external_key_fields=external_key_fields)
         except HierarchyTransferIdentityError:
             return "The reviewed hierarchical identity evidence is invalid"
         if row.source_identity != (token,) or (row.dataset, token) in hierarchy_rows:
@@ -559,6 +630,19 @@ def _snapshot_identity_problem(
     if any(hierarchy_create_counts[name] != reviewed_by_name[name].destination_create_record_count for name in hierarchy_by_name):
         return "The reviewed hierarchy create population changed"
     for row in hierarchy_rows.values():
+        external_key_fields = external_key_fields_by_name[row.dataset]
+        if external_key_fields and row.business_scope[0] is not None:
+            parent = row.business_scope[0]
+            if not isinstance(parent, BusinessReference):
+                return "The reviewed hierarchical parent identity changed"
+            try:
+                parent_token = hierarchy_identity_token(
+                    hierarchy_by_name[row.dataset], parent, external_key_fields=external_key_fields,
+                )
+            except HierarchyTransferIdentityError:
+                return "The reviewed hierarchical parent identity changed"
+            if (row.dataset, parent_token) not in hierarchy_rows:
+                return "The reviewed hierarchical parent identity is missing"
         if row.disposition == "CREATE" and not _hierarchy_create_identity_matches(
             row, hierarchy_by_name[row.dataset], reviewed_by_name[row.dataset], reviews, hierarchy_rows,
         ):
@@ -604,7 +688,7 @@ def _hierarchy_create_identity_matches(
         parent = rows.get((related.dataset_name, parent_token))
         if parent is None or intent.action != "SET_VALUE":
             return False
-        if parent.disposition == "UNCHANGED":
+        if parent.disposition in {"UNCHANGED", "UPDATE"}:
             if intent.value != value or intent.target_binding_hashes != (parent.target_binding_hash,):
                 return False
         elif not (
@@ -771,6 +855,7 @@ def compile_transfer_execution_snapshot(
     business_scopes_by_dataset: dict[str, tuple[tuple[ScalarValue | BusinessReference, ...], ...]] = {}
     scope_targets_by_dataset: dict[str, dict[int, BusinessReference]] = {}
     hierarchy_specs: dict[str, HierarchyIdentitySpec] = {}
+    hierarchy_external_keys_by_dataset: dict[str, tuple[str, ...]] = {}
     hierarchy_references_by_dataset: dict[str, tuple[BusinessReference, ...]] = {}
     hierarchy_target_references_by_dataset: dict[str, dict[int, BusinessReference]] = {}
     for reviewed in package.datasets:
@@ -785,17 +870,28 @@ def compile_transfer_execution_snapshot(
             continue
         if reviewed.hierarchical_identity:
             spec = _reviewed_hierarchy_spec(reviewed, reviewed_by_id)
-            external_scopes = tuple(reviewed_by_id[identifier] for identifier in reviewed.scope_dataset_ids[1:])
+            external_scope_reviews = tuple(reviewed_by_id[identifier] for identifier in reviewed.scope_dataset_ids[1:])
             if (
-                any(item.scope_fields or item.model_policy != "reuse_only" or item.destination_create_record_count for item in external_scopes)
+                any(item.scope_fields or item.model_policy != "reuse_only" or item.destination_create_record_count for item in external_scope_reviews)
                 or reviewed.excluded_source_record_count
                 or reviewed.identity_alias_count
                 or match_by_id[reviewed.dataset_id].omitted_source_row_numbers
-                or restore_plans is not None
             ):
-                raise WorkspaceError("Hierarchical identities require an ordinary transfer with complete reviewed scope")
+                raise WorkspaceError("Hierarchical identities require complete reviewed scope")
             match = match_by_id[reviewed.dataset_id]
-            if reviewed.hierarchy_update_only != match.hierarchy_update_only:
+            if restore_plans is not None and (
+                reviewed.model_policy != "reuse_only"
+                or reviewed.destination_create_record_count
+                or match.destination_create_key_count
+                or reviewed.hierarchy_updates
+                or reviewed.scalar_write_fields
+                or reviewed.relationship_write_fields
+            ):
+                raise WorkspaceError("Saved restore hierarchy records must use the reviewed existing-only policy")
+            if (
+                reviewed.hierarchy_update_only != match.hierarchy_update_only
+                or reviewed.hierarchy_update_or_create != match.hierarchy_update_or_create
+            ):
                 raise WorkspaceError("The reviewed hierarchy write policy changed")
             if reviewed.hierarchy_update_only and (
                 reviewed.scalar_write_fields != match.compatible_fields
@@ -803,29 +899,86 @@ def compile_transfer_execution_snapshot(
                 or match.destination_create_key_count
             ):
                 raise WorkspaceError("The reviewed hierarchy scalar write fields changed")
+            if reviewed.hierarchy_update_or_create and (
+                reviewed.relationship_write_fields != match.minimum_create_relationship_fields
+                or tuple(sorted((*reviewed.scalar_write_fields, *reviewed.relationship_write_fields))) != match.compatible_fields
+            ):
+                raise WorkspaceError("The reviewed hierarchy create-and-update fields changed")
             _require_hierarchy_schema(spec, schema_by_model)
-            if reviewed.hierarchy_update_only:
+            if reviewed.hierarchy_updates:
                 fields = {field.name: field for field in schema_by_model[reviewed.model].fields}
                 if any(
                     not is_hierarchy_update_scalar_field(fields.get(name))
-                    for name in reviewed.scalar_write_fields
+                    for name in reviewed.hierarchy_update_scalar_fields
                 ):
                     raise WorkspaceError("The reviewed hierarchy update field capability changed")
+            external_scopes: tuple[BusinessReference, ...] | None = None
+            external_targets: dict[int, BusinessReference] | None = None
+            external_key_fields: tuple[str, ...] = ()
+            item_origins = source_origins[reviewed.dataset_id]
+            if has_populated_hierarchy_external_scope(spec, item_origins):
+                provider = external_scope_reviews[0]
+                if (
+                    (
+                        restore_plans is not None
+                        and (
+                            match.destination_handling != "reference_only"
+                            or match_by_id[provider.dataset_id].destination_handling != "reference_only"
+                            or reviewed.model in restore_plans
+                            or provider.model in restore_plans
+                        )
+                    )
+                    or reviewed.model_policy == "create_if_missing"
+                    or reviewed.hierarchy_update_or_create
+                    or reviewed.destination_create_record_count
+                    or match.destination_create_key_count
+                    or governed_transfer_identity_requires_blank_hierarchy_scope(
+                        model=spec.model, odoo_version=schema.odoo_version,
+                    )
+                ):
+                    raise WorkspaceError("Populated hierarchy scopes require uniquely matched existing hierarchy records")
+                if provider.identity_alias_count:
+                    raise WorkspaceError("External hierarchy scope providers cannot use identity aliases")
+                if problem := hierarchy_external_scope_key_problem(
+                    provider.key_fields, schema_by_model[provider.model].fields,
+                ):
+                    raise WorkspaceError(problem)
+                external_key_fields = provider.key_fields
+                scopes = captured_scope_references(
+                    parent_model=provider.model, parent_fields=external_key_fields,
+                    parent_values=tuple(
+                        tuple(row.values.get(field) for field in external_key_fields)
+                        for row in source_rows[provider.dataset_id]
+                    ),
+                    parent_origins=source_origins[provider.dataset_id],
+                    owner_origins=item_origins, scope_field=spec.scope_fields[1],
+                    owner_row_count=len(source_rows[reviewed.dataset_id]),
+                    excluded_parent_rows=match_by_id[provider.dataset_id].omitted_source_row_numbers,
+                )
+                external_scopes = tuple(scope[0] for scope in scopes)
             try:
+                if external_scopes is not None:
+                    external_targets = hierarchy_external_scope_targets(
+                        spec, external_scopes, destination_records.records.get(spec.scope_models[1], ()),
+                        key_fields=external_key_fields,
+                    )
                 references = captured_hierarchy_references(
                     spec,
                     key_rows=tuple(
                         tuple(row.values.get(field) for field in spec.key_fields)
                         for row in source_rows[reviewed.dataset_id]
                     ),
-                    origins=source_origins[reviewed.dataset_id],
+                    origins=item_origins, external_scopes=external_scopes,
+                    external_key_fields=external_key_fields,
                 )
                 target_references = hierarchy_record_references(
-                    spec, destination_records.records.get(reviewed.model, ())
+                    spec, destination_records.records.get(reviewed.model, ()),
+                    external_targets=external_targets, external_key_fields=external_key_fields,
                 )
             except HierarchyTransferIdentityError as error:
                 raise WorkspaceError(str(error)) from error
             hierarchy_specs[reviewed.dataset_id] = spec
+            hierarchy_external_keys_by_dataset[reviewed.dataset_id] = external_key_fields
             hierarchy_references_by_dataset[reviewed.dataset_id] = references
             hierarchy_target_references_by_dataset[reviewed.dataset_id] = target_references
             business_scopes_by_dataset[reviewed.dataset_id] = tuple(
@@ -849,14 +1002,57 @@ def compile_transfer_execution_snapshot(
         for record in destination_records.records.get(parent.model, ()):
             targets.setdefault(record_identity(record.values, parent.key_fields), []).append(record.odoo_id)
         scope_targets: dict[int, BusinessReference] = {}
+        incoming_scopes: set[BusinessReference] = set()
+        parent_raw_by_key: dict[str, object] | None = None
         for scope in scopes:
             if not scope:
                 continue
             destination_key = alias_destination_by_source.get(parent.dataset_id, {}).get(portable_identity(scope[0].key), portable_components(scope[0].key))
             target_ids = targets.get(portable_identity(destination_key), ())
+            if not target_ids and (
+                restore_plans is None and workspace.saved_restore_generation_id is None
+                and len(reviewed.key_fields) == len(parent.key_fields) == 1
+                and parent.model_policy in {"upsert", "create_if_missing"}
+                and parent_match.destination_handling in {"transfer", "reuse_or_create"}
+                and parent.destination_create_record_count > 0
+                and reviewed.model_policy in {"upsert", "create_if_missing"}
+                and reviewed.destination_create_record_count > 0
+                and parent.dataset_id not in alias_destination_by_source
+            ):
+                if parent_raw_by_key is None:
+                    fields = {field.name: field for field in schema_by_model[reviewed.model].fields}
+                    parent_fields = {field.name: field for field in schema_by_model[parent.model].fields}
+                    problem = direct_scope_creation_problem(
+                        fields.get(reviewed.key_field), fields.get(reviewed.scope_fields[0]),
+                        parent_fields.get(parent.key_field), parent.model,
+                    )
+                    if problem is not None:
+                        raise WorkspaceError(problem)
+                    omitted_parent_rows = set(parent_match.omitted_source_row_numbers)
+                    parent_raw_by_key = {
+                        portable_identity((raw,)): raw
+                        for row in source_rows[parent.dataset_id]
+                        if row.number not in omitted_parent_rows
+                        for raw in (row.values.get(parent.key_field),)
+                    }
+                raw_parent = parent_raw_by_key.get(portable_identity(scope[0].key))
+                if type(raw_parent) is not str or scope[0].key != (raw_parent,):
+                    raise WorkspaceError("An incoming matching-scope parent must have an exact native text key")
+                incoming_scopes.add(scope[0])
+                continue
             if len(target_ids) != 1:
                 raise WorkspaceError("The matching-scope parent no longer matches one existing destination record")
             scope_targets[target_ids[0]] = scope[0]
+        if incoming_scopes:
+            # A child with a physically absent parent is necessarily a create.
+            # Its scalar business key and actual write value must be identical.
+            for row, scope in zip(source_rows[reviewed.dataset_id], scopes, strict=True):
+                if scope and scope[0] in incoming_scopes:
+                    raw = row.values.get(reviewed.key_field)
+                    if type(raw) is not int and (
+                        type(raw) is not str or not raw or raw != raw.strip()
+                    ):
+                        raise WorkspaceError("An incoming scoped record must have an exact native scalar key")
         scopes_by_dataset[reviewed.dataset_id] = scopes
         if parent.dataset_id in alias_destination_by_source:
             mapped_references = {
@@ -907,19 +1103,48 @@ def compile_transfer_execution_snapshot(
         scopes = scopes_by_dataset.get(dataset_id)
         hierarchy_references = hierarchy_references_by_dataset.get(dataset_id)
         hierarchy_spec = hierarchy_specs.get(dataset_id)
+        model_fields = {field.name: field for field in schema_by_model[reviewed.model].fields}
+        key_metadata = model_fields.get(reviewed.key_field)
+        direct_integer = (
+            hierarchy_spec is None and key_metadata is not None and key_metadata.type == "integer"
+        )
+        if direct_integer:
+            if len(reviewed.key_fields) != 1 or len(reviewed.scope_fields) != 1 or not scopes:
+                raise WorkspaceError("The reviewed integer matching key needs an exact direct parent scope")
+            parent = reviewed_by_id[reviewed.scope_dataset_ids[0]]
+            if restore_plans is not None and (
+                reviewed.model not in restore_plans
+                or match.destination_handling != "transfer"
+                or reviewed.identity_alias_count or parent.identity_alias_count
+                or parent.model_policy != "reuse_only"
+                or parent.scope_fields or parent.destination_create_record_count
+                or parent.model in restore_plans
+            ):
+                raise WorkspaceError("Restoring a scoped integer record requires an unscoped existing-only parent without identity aliases")
+            problem = direct_scoped_integer_key_problem(
+                key_metadata, model_fields.get(reviewed.scope_fields[0]), parent.model,
+            )
+            if problem is not None:
+                raise WorkspaceError(problem)
         components = (
             tuple(cast(tuple[ScalarValue, ...], hierarchy_references[row.number - 1].key) for row in rows)
             if hierarchy_references is not None else tuple(
-                portable_components(
+                (scoped_integer_components if direct_integer else portable_components)(
                     tuple(row.values.get(field) for field in reviewed.key_fields)
                 )
                 for row in rows
             )
         )
         keys = (
-            tuple(hierarchy_identity_token(hierarchy_spec, hierarchy_references[row.number - 1]) for row in rows)
+            tuple(hierarchy_identity_token(
+                hierarchy_spec, hierarchy_references[row.number - 1],
+                external_key_fields=hierarchy_external_keys_by_dataset[dataset_id],
+            ) for row in rows)
             if hierarchy_references is not None and hierarchy_spec is not None else tuple(
-                scoped_identity(tuple(row.values.get(field) for field in reviewed.key_fields), scopes[row.number - 1] if scopes else ())
+                scoped_identity(
+                    tuple(row.values.get(field) for field in reviewed.key_fields),
+                    scopes[row.number - 1] if scopes else (), integer_key=direct_integer,
+                )
                 for row in rows
             )
         )
@@ -935,9 +1160,15 @@ def compile_transfer_execution_snapshot(
         hierarchy_target_references = hierarchy_target_references_by_dataset.get(dataset_id)
         for record in destination_records.records.get(reviewed.model, ()):
             value = (
-                hierarchy_identity_token(hierarchy_spec, hierarchy_target_references[record.odoo_id])
+                hierarchy_identity_token(
+                    hierarchy_spec, hierarchy_target_references[record.odoo_id],
+                    external_key_fields=hierarchy_external_keys_by_dataset[dataset_id],
+                )
                 if hierarchy_target_references is not None and hierarchy_spec is not None
-                else scoped_record_identity(record.values, reviewed.key_fields, reviewed.scope_fields, scope_targets_by_dataset.get(dataset_id, {}))
+                else scoped_record_identity(
+                    record.values, reviewed.key_fields, reviewed.scope_fields,
+                    scope_targets_by_dataset.get(dataset_id, {}), integer_key=direct_integer,
+                )
             )
             if dataset_id in alias_source_by_destination:
                 value = alias_source_by_destination[dataset_id].get(value, "")
@@ -1092,7 +1323,7 @@ def compile_transfer_execution_snapshot(
             sequence=index,
             dependencies=tuple(sorted(dependencies_by_dataset[item.dataset_id])),
             existing_policy=(
-                "update" if item.model_policy == "upsert" else "reference"
+                "update" if item.model_policy == "upsert" or item.hierarchy_update_or_create else "reference"
             ),
             identity_fields=item.key_fields,
             scope_fields=item.scope_fields,
@@ -1132,6 +1363,9 @@ def compile_transfer_execution_snapshot(
             source_origins[dataset_id],
             match_by_id[dataset_id].frozen_source_row_count,
         )
+        update_fields = reviewed.hierarchy_update_scalar_fields if reviewed.hierarchy_updates else reviewed.scalar_write_fields
+        required_update_fields = frozenset(update_fields)
+        required_create_fields = frozenset(reviewed.scalar_write_fields)
         for source_row, key, source_identity, business_identity in zip(
             rows,
             keys,
@@ -1150,17 +1384,23 @@ def compile_transfer_execution_snapshot(
                 )
             if target_id is None:
                 disposition = "CREATE"
-            elif reviewed.model_policy == "upsert":
+            elif reviewed.model_policy == "upsert" or reviewed.hierarchy_update_or_create:
                 disposition = "UPDATE"
             else:
                 disposition = "UNCHANGED"
-            if reviewed.hierarchy_update_only and not set(reviewed.scalar_write_fields).issubset(source_row.values):
+            scalar_fields = (
+                update_fields
+                if disposition == "UPDATE"
+                else reviewed.scalar_write_fields
+            )
+            required_fields = required_update_fields if disposition == "UPDATE" else required_create_fields
+            if reviewed.hierarchy_updates and not required_fields.issubset(source_row.values):
                 raise WorkspaceError("The frozen hierarchy update values are incomplete. Freeze the source again.")
             intents = []
             if disposition != "UNCHANGED":
                 intents.extend(
                     _scalar_intent(field, source_row.values.get(_restore_source_field((restore_plans or {}).get(reviewed.model), field)))
-                    for field in reviewed.scalar_write_fields
+                    for field in scalar_fields
                 )
             if disposition == "CREATE":
                 intents.extend(
@@ -1174,7 +1414,7 @@ def compile_transfer_execution_snapshot(
                 )
             relationships_to_write = (
                 relationships_by_owner.get(dataset_id, ())
-                if disposition != "UNCHANGED"
+                if disposition != "UNCHANGED" and not (reviewed.hierarchy_updates and disposition == "UPDATE")
                 else ()
             )
             for relationship in relationships_to_write:
@@ -1238,7 +1478,7 @@ def compile_transfer_execution_snapshot(
                     tuple(reference_bindings),
                     related_scope_fields=related_review.scope_fields,
                 )
-                if reviewed.hierarchical_identity and relationship.field_name in reviewed.scope_fields:
+                if relationship.field_name in reviewed.scope_fields:
                     # Identity scopes form part of the create key even when
                     # Odoo's field itself is nullable. They cannot be deferred.
                     intent = replace(intent, dependency_strength="hard")
@@ -1253,66 +1493,28 @@ def compile_transfer_execution_snapshot(
                 if disposition == "UPDATE" and not any(intent.action != "OMIT" for intent in intents):
                     disposition = "UNCHANGED"
                     intents = []
-            row_id = _row_id(
-                workspace.workspace_id,
-                dataset_id,
-                source_row.number,
-                reviewed.model,
-            )
             provisional_rows.append(
-                ExecutionRow(
-                    row_id=row_id,
-                    dataset=reviewed.dataset_name,
+                compile_transfer_row(
+                    workspace_id=workspace.workspace_id,
+                    dataset_id=dataset_id,
+                    dataset_name=reviewed.dataset_name,
                     source_row=source_row.number,
-                    source_trace_id=row_id,
+                    model=reviewed.model,
+                    identity_token=key,
                     source_identity=(key,) if reviewed.scope_fields else source_identity,
-                    target_model=reviewed.model,
                     business_identity=business_identity,
                     business_scope=business_scopes_by_dataset[dataset_id][source_row.number - 1] if reviewed.scope_fields else (),
                     disposition=disposition,
-                    target_match_count=1 if target_id is not None else 0,
-                    target_binding_hash=(
-                        target_record_binding_hash(reviewed.model, target_id)
-                        if target_id is not None
-                        else ""
-                    ),
-                    proposed_external_id=(
-                        _external_id(workspace.workspace_id, reviewed.model, key)
-                        if target_id is None
-                        else ""
-                    ),
-                    fields=tuple(sorted(intents, key=lambda item: item.field)),
+                    target_id=target_id,
+                    intents=intents,
                 )
             )
 
-    planned_rows, relationship_plan = plan_execution_rows(
-        tuple(provisional_rows), execution_datasets
+    planned_rows, relationship_plan = plan_reviewed_transfer_rows(
+        tuple(provisional_rows), execution_datasets,
+        tuple((item.dataset_name, item.wave) for item in package.datasets),
     )
-    if relationship_plan.blockers:
-        raise WorkspaceError(
-            "The approved relationship order could not be compiled safely"
-        )
-    rank = {row.row_id: row.schedule_ordinal for row in planned_rows}
-    rows_by_dataset = {}
-    for row in planned_rows:
-        if row.disposition in {"CREATE", "UPDATE"}:
-            rows_by_dataset.setdefault(row.dataset, []).append(row.row_id)
-    components = []
-    for wave in sorted({item.wave for item in package.datasets}):
-        wave_rows = [
-            row_id
-            for item in package.datasets
-            if item.wave == wave
-            for row_id in rows_by_dataset.get(item.dataset_name, ())
-        ]
-        if wave_rows:
-            components.append(tuple(sorted(wave_rows, key=rank.__getitem__)))
-    planned_rows, relationship_plan = resequence_execution_rows(
-        planned_rows,
-        relationship_plan,
-        execution_datasets,
-        tuple(components),
-    )
+
     counts = {
         item.value: sum(row.disposition == item.value for row in planned_rows)
         for item in Classification
@@ -1534,14 +1736,6 @@ def _restore_reference_catalog(
     return catalog
 
 
-def _scalar_intent(field: str, value: object) -> FieldIntent:
-    return FieldIntent(
-        field=field,
-        action="SET_NULL" if value is None else "SET_VALUE",
-        value=None if value is None else value,
-    )
-
-
 def _create_field_intent(
     decision,
     protected,
@@ -1718,33 +1912,3 @@ def _destination_binding_hash(
             ],
         }
     )
-
-
-def _row_id(workspace_id: str, dataset_id: str, source_row: int, model: str) -> str:
-    return (
-        "sha256:"
-        + sha256(
-            canonical_json_bytes(
-                {
-                    "workspace_id": workspace_id,
-                    "dataset_id": dataset_id,
-                    "source_row": source_row,
-                    "target_model": model,
-                }
-            )
-        ).hexdigest()
-    )
-
-
-def _external_id(workspace_id: str, model: str, key: str) -> str:
-    namespace = sha256(workspace_id.encode("utf-8")).hexdigest()[:12]
-    identity = sha256(
-        canonical_json_bytes(
-            {
-                "target_model": model,
-                "business_identity": portable_value((key,)),
-            }
-        )
-    ).hexdigest()[:24]
-    model_token = _MODEL_TOKEN.sub("_", model.casefold())
-    return f"impodo_{namespace}.{model_token}_{identity}"

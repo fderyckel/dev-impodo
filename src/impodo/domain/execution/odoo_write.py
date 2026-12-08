@@ -51,8 +51,8 @@ class OdooWriteAdmission(Protocol):
     def admit_write(self) -> None: ...
 
 
-class OdooWriteExecutor(Protocol):
-    """Small application-facing surface implemented by the native adapter."""
+class OdooIdentityLookup(Protocol):
+    """Read-only exact business-key lookup used before native journal admission."""
 
     @property
     def target_hash(self) -> str: ...
@@ -71,6 +71,11 @@ class OdooWriteExecutor(Protocol):
         model: str,
         domains: Sequence[Sequence[tuple[str, str, Any]]],
     ) -> tuple[tuple[int, ...], ...]: ...
+
+
+
+class OdooWriteExecutor(OdooIdentityLookup, Protocol):
+    """Small application-facing surface implemented by the native adapter."""
 
     def create_rows(
         self,

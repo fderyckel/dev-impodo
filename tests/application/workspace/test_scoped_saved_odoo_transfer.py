@@ -19,7 +19,6 @@ from impodo.application.transfer_order_service import TransferOrderService
 from impodo.application.transfer_preflight_service import TransferPreflightService
 from impodo.application.transfer_review_service import TransferReviewService
 from impodo.application.workspace.execution.reconciliation import ReconciliationService
-from impodo.domain.execution.odoo_scope import execution_api_scope
 from impodo.domain.execution.models import (
     ExecutionRowAttempt,
     ExecutionRowStatus,
@@ -27,6 +26,7 @@ from impodo.domain.execution.models import (
     ExecutionRunStatus,
 )
 from impodo.domain.execution.odoo_readback import ExternalIdBinding
+from impodo.domain.execution.odoo_scope import execution_api_scope
 from impodo.domain.odoo_restore import (
     RestoreFieldRule,
     RestoreValuePolicy,
@@ -124,7 +124,7 @@ def _plans(fixture, rules=()):
     }
 
 
-def _match(fixture, plans):
+def _match(fixture, plans, *, allow_scoped_integer_keys=False, relationship_scope=None):
     fixture.captured.clear()
     return DestinationMatchingService(fixture).check(
         fixture.workspace,
@@ -139,11 +139,17 @@ def _match(fixture, plans):
         source_origins=fixture.origins,
         record_snapshot_sink=fixture.captured.append,
         restore_plans=plans,
+        allow_scoped_integer_keys=allow_scoped_integer_keys,
+        relationship_scope=relationship_scope,
     )
 
 
-def _compile(fixture, plans):
-    match = _match(fixture, plans)
+def _compile(fixture, plans, *, allow_scoped_integer_keys=False, relationship_scope=None, parent_model="x.scope_parent"):
+    matching_args = {
+        "allow_scoped_integer_keys": allow_scoped_integer_keys,
+        "relationship_scope": relationship_scope,
+    }
+    match = _match(fixture, plans, **matching_args)
     matched = replace(fixture.workspace, destination_match_plan=match)
     order = TransferOrderService().build(matched, match, recorded_by="Data manager")
     ordered = replace(matched, transfer_order_plan=order)
@@ -154,7 +160,7 @@ def _compile(fixture, plans):
         run_id=str(uuid4()),
         data_version_id=fixture.selection.data_version_id,
         built_by=LOCAL_ACTOR.identity,
-        model_policies={"x.scope_parent": "reuse_only"},
+        model_policies={parent_model: "reuse_only"},
         restore_plans=plans,
     )
     approval = TransferReviewApproval.approve(
@@ -163,7 +169,7 @@ def _compile(fixture, plans):
     approved = replace(
         ordered, transfer_review_package=package, transfer_review_approval=approval
     )
-    fresh = _match(fixture, plans)
+    fresh = _match(fixture, plans, **matching_args)
     report = TransferPreflightService().build(
         approved,
         package,
@@ -194,7 +200,7 @@ def _compile(fixture, plans):
         restore_plans=plans,
     )
     return SimpleNamespace(
-        snapshot=snapshot, match=match, fresh=fresh, report=report, package=package
+        snapshot=snapshot, match=match, fresh=fresh, report=report, package=package, workspace=workspace
     )
 
 

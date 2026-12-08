@@ -224,27 +224,59 @@
         <div>
           <p class="eyebrow">Interrupted transfer</p>
           <h2>Assess the saved journal before continuing</h2>
-          <p>Impodo first reads the destination with the same transfer key. It resumes only operations proven safe, keeps the same journal and idempotency key, and never blindly retries an uncertain write.</p>
+          <p>Impodo first reads the destination. It resumes only operations proven safe, keeps the same journal and idempotency key, and never blindly retries an uncertain write.</p>
         </div>
-        {% if not workspace_state.transfer_evidence_recovery_step|default(none) and transfer_snapshot and transfer_preflight_report and transfer_preflight_current %}
-          <form method="post" action="/workspaces/{{ workspace_id }}/transfer-load/recover">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <input type="hidden" name="revision" value="{{ workspace_state.revision }}">
-            <input type="hidden" name="execution_run_id" value="{{ transfer_run.run_id }}">
-            <input type="hidden" name="snapshot_hash" value="{{ transfer_snapshot.semantic_hash }}">
-            <input type="hidden" name="preflight_hash" value="{{ transfer_preflight_report.content_hash }}">
-            <button class="button action" data-next-step="100" type="submit" {% if not destination_credential_status.available %}disabled{% endif %}>Assess and resume interrupted transfer</button>
-          </form>
+        {% if not workspace_state.transfer_evidence_recovery_step|default(none) and transfer_recovery_authority_current %}
+          {% if destination_original_recovery_key %}
+            <form method="post" action="/workspaces/{{ workspace_id }}/transfer-load/recover">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="revision" value="{{ workspace_state.revision }}">
+              <input type="hidden" name="execution_run_id" value="{{ transfer_run.run_id }}">
+              <input type="hidden" name="snapshot_hash" value="{{ transfer_snapshot.semantic_hash }}">
+              <input type="hidden" name="preflight_hash" value="{{ transfer_preflight_report.content_hash }}">
+              <button class="button action" data-next-step="100" type="submit">Assess and resume interrupted transfer</button>
+            </form>
+          {% elif transfer_recovery_key_check %}
+            <div class="notice">
+              <strong>Replacement key checked.</strong>
+              {{ transfer_recovery_key_check.confirmed_count }} confirmed &middot; {{ transfer_recovery_key_check.waiting_count }} waiting.
+              This read-only check does not approve resuming with the replacement key. The original journal and approval are unchanged.
+            </div>
+            <form method="post" action="/workspaces/{{ workspace_id }}/transfer-load/recover">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="revision" value="{{ workspace_state.revision }}">
+              <input type="hidden" name="execution_run_id" value="{{ transfer_run.run_id }}">
+              <input type="hidden" name="snapshot_hash" value="{{ transfer_snapshot.semantic_hash }}">
+              <input type="hidden" name="preflight_hash" value="{{ transfer_preflight_report.content_hash }}">
+              <input type="hidden" name="recovery_check_id" value="{{ transfer_recovery_key_check.check_id }}">
+              <input type="hidden" name="recovery_receipt_hash" value="{{ transfer_recovery_key_check.receipt_hash }}">
+              <label><input type="checkbox" name="confirm_replacement" required> I confirm using the checked replacement key to resume this interrupted transfer.</label>
+              <button class="button action" data-next-step="100" type="submit">Confirm and resume original transfer</button>
+            </form>
+          {% elif destination_credential_status.availability.value == 'UNAVAILABLE' %}
+            <p class="notice warning">The destination key could not be accessed. Review the secure credential storage before checking recovery.</p>
+          {% else %}
+            <form method="post" action="/workspaces/{{ workspace_id }}/transfer-load/recovery/check">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="revision" value="{{ workspace_state.revision }}">
+              <input type="hidden" name="execution_run_id" value="{{ transfer_run.run_id }}">
+              <input type="hidden" name="snapshot_hash" value="{{ transfer_snapshot.semantic_hash }}">
+              <input type="hidden" name="preflight_hash" value="{{ transfer_preflight_report.content_hash }}">
+              {% if not destination_credential_status.available %}
+                <p>The original destination transfer key is unavailable. Enter a replacement key for the same Odoo user and company context. The check makes no Odoo changes.</p>
+                <label for="transfer-recovery-api-key">Destination transfer API key</label>
+                <input id="transfer-recovery-api-key" type="password" name="transfer_api_key" autocomplete="new-password" required>
+                <label><input type="checkbox" name="remember_transfer_api_key"> Remember this key on this computer</label>
+              {% else %}
+                <p>Check the stored replacement key against the original approved journal without making Odoo changes.</p>
+              {% endif %}
+              <button class="button action" data-next-step="100" type="submit">Check recovery key</button>
+            </form>
+          {% endif %}
         {% else %}
           <p class="notice warning">The exact approved preview is unavailable or no longer current. This transfer cannot be resumed.</p>
         {% endif %}
       </section>
-      {% if not destination_credential_status.available %}
-        <div class="notice warning">
-          <strong>The destination transfer key is unavailable.</strong>
-          <a href="/workspaces/{{ workspace_id }}/transfer-destination#destination-connection">Restore the same key</a> before assessing recovery.
-        </div>
-      {% endif %}
     {% else %}
       <section class="next-action-card review">
         <div>

@@ -3,18 +3,27 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
 from impodo.adapters.duckdb.request_timing import collect_duckdb_request_timings
+from impodo.adapters.duckdb.unit_of_work import _read_databases
+from impodo.application.odoo_saved_cleanup import preview_retired_cleanup
 from impodo.application.odoo_saved_data_retention import (
+    close_saved_internal_capture,
     retire_saved_version,
     saved_version_retention_impact,
 )
-from impodo.domain.odoo_saved_data_retention import SavedOdooVersionRetiredError
+from impodo.application.preflight_attempts import PreflightComparisonRequest
+from impodo.domain.odoo_saved_data_retention import (
+    SavedOdooRetirementBlocker,
+    SavedOdooVersionRetiredError,
+)
 from impodo.domain.shared.access import AuthorizationError, Capability
+from impodo.domain.workspace.models import MigrationWorkspaceState
 from impodo.domain.workspace.workbench import OdooConnectionMode
 from tests.integration.web import test_saved_odoo_data_refresh_lifecycle as refresh
 from tests.support.browser_scenarios import ProjectSetupBrowserTestCase
@@ -48,8 +57,20 @@ class SavedOdooVersionRetentionTests(ProjectSetupBrowserTestCase):
                 )
                 before = service.get(*identity, actor=actor)
                 context = self.app.state.context
-                restore = service.prepare_restore(
-                    *identity, 1, actor=actor, operation_id=str(uuid4())
+                prepare = service.workspaces.prepare_restore
+                def protected_prepare(*args, prepare=prepare, service=service, version=version, **kwargs):
+                    self.assertIn(
+                        SavedOdooRetirementBlocker.PROTECTED_USE,
+                        service.repository.retention_impact_references(version).retirement_blockers,
+                    )
+                    return prepare(*args, **kwargs)
+                with patch.object(service.workspaces, "prepare_restore", side_effect=protected_prepare):
+                    restore = service.prepare_restore(
+                        *identity, 1, actor=actor, operation_id=str(uuid4())
+                    )
+                self.assertNotIn(
+                    SavedOdooRetirementBlocker.PROTECTED_USE,
+                    service.repository.retention_impact_references(version).retirement_blockers,
                 )
                 project = context.migration_projects.get(identity[0], actor=actor)
                 unbound = context.migration_runs.create(
@@ -107,7 +128,7 @@ class SavedOdooVersionRetentionTests(ProjectSetupBrowserTestCase):
                 self.assertLessEqual(len(statements), 27)
                 self.assertEqual(timings.lock_retry_count, 0)
                 impact = service.local_operation(
-                    lambda: saved_version_retention_impact(
+                    lambda service=service, identity=identity, actor=actor: saved_version_retention_impact(
                         service, *identity, 1, actor=actor
                     )
                 )
@@ -218,19 +239,112 @@ class SavedOdooVersionRetentionTests(ProjectSetupBrowserTestCase):
                 versions_url = f"/projects/{identity[0]}/saved-odoo-data/{identity[1]}/versions"
                 retention_url = versions_url + "/2/retention"
                 retire_url = versions_url + "/2/retire"
-                active_page = self.client.get(retention_url)
+                close_url = versions_url + "/2/close-capture"
+                with (
+                    collect_duckdb_request_timings() as close_page_timings,
+                    count_duckdb_statements() as close_page_statements,
+                ):
+                    active_page = self.client.get(retention_url)
                 self.assertEqual(active_page.status_code, 200)
                 self.assertIn("originating capture workspace is open", active_page.text)
                 self.assertNotIn(f'action="{retire_url}"', active_page.text)
+                self.assertIn(f'action="{close_url}"', active_page.text)
+                self.assertLessEqual(close_page_timings.connection_count, 3)
+                self.assertLessEqual(close_page_timings.schema_check_count, 3)
+                self.assertLessEqual(len(close_page_statements), 50)
+                self.assertEqual(close_page_timings.lock_retry_count, 0)
                 source_page = self.client.get(versions_url + "/1/retention")
                 self.assertIn("current source configuration", source_page.text)
+                self.assertNotIn("/1/close-capture", source_page.text)
                 latest_page = self.client.get(versions_url + "/3/retention")
                 self.assertIn("Keep the latest complete version available", latest_page.text)
+                self.assertNotIn("/3/close-capture", latest_page.text)
                 workspace = context.migration_workspaces.get(second.workspace_id, actor=actor)
-                context.migration_workspaces.close(
-                    workspace.workspace_id, actor=actor,
-                    expected_revision=workspace.optimistic_revision,
+                self.assertEqual(workspace.state, MigrationWorkspaceState.OPEN)
+                close_form = {
+                    key: hidden_source_form_value(active_page.text, close_url, key)
+                    for key in (
+                        "csrf_token", "revision", "version_hash",
+                        "workspace_revision", "workbench_revision",
+                    )
+                }
+                self.assertEqual(close_form["version_hash"], second.content_hash)
+                self.assertEqual(close_form["workspace_revision"], str(workspace.optimistic_revision))
+                confirmed_close = {**close_form, "confirm_capture_close": "yes"}
+                factory.side_effect = AssertionError("Retention must not contact Odoo")
+                # A materializing export claims this isolated capture while it
+                # reads protected artifacts, and releases even on failure.
+                def interrupted_export(
+                    *args, service=service, second=second, retention_url=retention_url,
+                    close_url=close_url, confirmed_close=confirmed_close, **kwargs,
+                ):
+                    self.assertIsNone(getattr(_read_databases, "connections", None))
+                    self.assertIn(
+                        SavedOdooRetirementBlocker.PROTECTED_USE,
+                        service.repository.retention_impact_references(second).retirement_blockers,
+                    )
+                    page = self.client.get(retention_url)
+                    self.assertIn("protected saved-data read", page.text)
+                    self.assertIn("Outstanding protected saved-data uses", page.text)
+                    self.assertIn("Restarting does not release it", page.text)
+                    self.assertNotIn(f'action="{close_url}"', page.text)
+                    rejected = self._post(close_url, confirmed_close)
+                    self.assertEqual(rejected.status_code, 422)
+                    raise RuntimeError("fictional export interruption")
+                with (
+                    patch.object(context.saved_odoo_archive.backend, "export_version", side_effect=interrupted_export),
+                    self.assertRaisesRegex(RuntimeError, "fictional export interruption"),
+                ):
+                    context.saved_odoo_archive.export_version(
+                        *identity, 2, actor=actor, destination=Path("unused"), password="fictional",
+                    )
+                self.assertNotIn(
+                    SavedOdooRetirementBlocker.PROTECTED_USE,
+                    service.repository.retention_impact_references(second).retirement_blockers,
                 )
+                if major == 20 and mode is OdooConnectionMode.REMOTE:
+                    self._reject_unsafe_capture_close(
+                        context, service, identity, second, workspace, actor,
+                        close_url, confirmed_close,
+                    )
+                    for protected_version in (first, third):
+                        protected_owner = context.migration_workspaces.get(protected_version.workspace_id, actor=actor)
+                        protected_state = context.workspace_states.repository.get(protected_version.workspace_id)
+                        rejected = self._post(
+                            versions_url + f"/{protected_version.version_number}/close-capture",
+                            {**confirmed_close,
+                             "version_hash": protected_version.content_hash,
+                             "workspace_revision": str(protected_owner.optimistic_revision),
+                             "workbench_revision": str(protected_state.revision)},
+                        )
+                        self.assertEqual(rejected.status_code, 422)
+                        self.assertEqual(context.migration_workspaces.get(protected_version.workspace_id, actor=actor), protected_owner)
+                with (
+                    collect_duckdb_request_timings() as close_timings,
+                    count_duckdb_statements() as close_statements,
+                ):
+                    closed = self._post(close_url, confirmed_close)
+                self.assertEqual(closed.status_code, 303, closed.text)
+                self.assertEqual(closed.headers["location"], retention_url)
+                self.assertLessEqual(close_timings.connection_count, 3)
+                self.assertLessEqual(close_timings.schema_check_count, 3)
+                self.assertLessEqual(len(close_statements), 55)
+                self.assertEqual(close_timings.lock_retry_count, 0)
+                closed_owner = context.migration_workspaces.get(second.workspace_id, actor=actor)
+                self.assertEqual(closed_owner.state, MigrationWorkspaceState.CLOSED)
+                self.assertEqual(closed_owner.optimistic_revision, workspace.optimistic_revision + 1)
+                self.assertIsNotNone(closed_owner.closed_at)
+                self.assertEqual(service.get(*identity, actor=actor), definition)
+                self.assertEqual(service.repository.get_version(*identity, 2), second)
+                self.assertTrue(service.repository.retained_data_version(second.data_version_id))
+                database = service.repository.database
+                with database.connect(database.registry_path) as connection:
+                    events = connection.execute(
+                        """SELECT aggregate_revision, event_type, actor_subject
+                           FROM migration_event WHERE aggregate_id = ? AND event_type = 'MIGRATION_WORKSPACE_CLOSED'""",
+                        [workspace.workspace_id],
+                    ).fetchall()
+                self.assertEqual(events, [(workspace.optimistic_revision + 1, "MIGRATION_WORKSPACE_CLOSED", actor.identity.subject_id)])
                 with (
                     collect_duckdb_request_timings() as page_timings,
                     count_duckdb_statements() as page_statements,
@@ -247,10 +361,11 @@ class SavedOdooVersionRetentionTests(ProjectSetupBrowserTestCase):
                 self.assertEqual(page_timings.lock_retry_count, 0)
                 form = {
                     key: hidden_source_form_value(eligible.text, retire_url, key)
-                    for key in ("csrf_token", "revision", "version_hash", "operation_id")
+                    for key in ("csrf_token", "revision", "version_hash", "operation_id", "capture_workspace_id")
                 }
                 self.assertEqual(form["revision"], str(definition.revision))
                 self.assertEqual(form["version_hash"], second.content_hash)
+                self.assertEqual(form["capture_workspace_id"], second.workspace_id)
                 operation = form["operation_id"]
                 request = {
                     "expected_revision": definition.revision,
@@ -268,6 +383,8 @@ class SavedOdooVersionRetentionTests(ProjectSetupBrowserTestCase):
                 unconfirmed = self._post(retire_url, form)
                 self.assertEqual(unconfirmed.status_code, 422)
                 confirmed = {**form, "confirm_retirement": "yes"}
+                forged = self._post(retire_url, {**confirmed, "capture_workspace_id": first.workspace_id})
+                self.assertEqual(forged.status_code, 422)
                 stale = self._post(retire_url, {**confirmed, "revision": str(definition.revision - 1)})
                 self.assertEqual(stale.status_code, 422)
                 self.assertIn("Saved configuration changed", stale.text)
@@ -295,6 +412,7 @@ class SavedOdooVersionRetentionTests(ProjectSetupBrowserTestCase):
                 self.assertEqual(receipt.version_hash, second.content_hash)
                 self.assertEqual(service.get(*identity, actor=actor).revision, definition.revision + 1)
                 self.assertEqual(service.repository.list_versions(*identity), (third, first))
+                self._review_retired_capture(service, identity, actor, second, receipt)
                 with (
                     patch.object(service.workspaces, "prepare_restore",
                                  side_effect=AssertionError("retired restore admission")),
@@ -313,7 +431,102 @@ class SavedOdooVersionRetentionTests(ProjectSetupBrowserTestCase):
                     )
                 comparison = context.saved_odoo_version_comparison
                 result = service.local_operation(
-                    lambda: comparison.compare_previous(*identity, 3, actor=actor)
+                    lambda comparison=comparison, identity=identity, actor=actor: comparison.compare_previous(*identity, 3, actor=actor)
                 )
                 self.assertIn("retired", result.unavailable)
                 self.assertTrue(service.repository.retained_data_version(second.data_version_id))
+
+    def _review_retired_capture(self, service, identity, actor, version, retirement):
+        base = f"/projects/{identity[0]}/saved-odoo-data/{identity[1]}"
+        listed = self.client.get(base + "/retired")
+        self.assertEqual(listed.status_code, 200, listed.text)
+        self.assertIn("Review retired version 2", listed.text)
+        self.assertNotIn("Review retired version 3", listed.text)
+        denied = replace(actor, capabilities=frozenset({Capability.PROJECT_VIEW}))
+        with (
+            patch.object(service.repository, "retired_cleanup_context", side_effect=AssertionError("denied review")),
+            self.assertRaises(AuthorizationError),
+        ):
+            preview_retired_cleanup(service, *identity, 2, actor=denied)
+        with (
+            patch.object(service.provenance, "read_current_origins", side_effect=AssertionError("no origin bytes")),
+            patch.object(service.evidence, "get_current_source_snapshots", side_effect=AssertionError("no snapshot reads")),
+        ):
+            preview = preview_retired_cleanup(service, *identity, 2, actor=actor)
+            self.assertEqual(preview.context.retirement_hash, retirement.content_hash)
+            self.assertEqual(preview.context.version_hash, version.content_hash)
+            self.assertEqual(preview.context.reference_counts[8], 0)
+            self.assertEqual(len(preview.artifacts), 2 * len(version.manifest_hashes))
+            self.assertGreater(preview.recorded_bytes, 0)
+            url = base + "/versions/2/cleanup-review"
+            response = self.client.get(url)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIn("Recorded capture bytes (not reclaimable space)", response.text)
+            for artifact in preview.artifacts:
+                self.assertNotIn(artifact.storage_key, response.text)
+            form = {
+                key: hidden_source_form_value(response.text, url, key)
+                for key in ("csrf_token", "preview_hash", "operation_id")
+            }
+            self.assertEqual(form["preview_hash"], preview.content_hash)
+            self.assertEqual(self._post(url, form).status_code, 422)
+            confirmed = {**form, "confirm_review": "yes"}
+            self.assertEqual(
+                self._post(url, {**confirmed, "preview_hash": "sha256:" + "a" * 64}).status_code,
+                422,
+            )
+            result = self._post(url, confirmed)
+            self.assertEqual(result.status_code, 303, result.text)
+            self.assertIn(f"plan={form['operation_id']}", result.headers["location"])
+            self.assertEqual(self._post(url, confirmed).status_code, 303)
+            recorded = self.client.get(result.headers["location"])
+            self.assertEqual(recorded.status_code, 200, recorded.text)
+            self.assertIn("Recorded metadata still matches the current review", recorded.text)
+            self.assertNotIn("Record cleanup review</button>", recorded.text)
+            plan = service.repository.get_retired_cleanup_plan(*identity, 2, form["operation_id"])
+            self.assertEqual(plan.preview, preview)
+            self.assertTrue(service.repository.retained_data_version(version.data_version_id))
+
+    def _reject_unsafe_capture_close(
+        self, context, service, identity, version, workspace, actor, url, form,
+    ):
+        self.assertEqual(self._post(url, {**form, "confirm_capture_close": ""}).status_code, 422)
+        self.assertEqual(self._post(url, {**form, "workspace_revision": "1"}).status_code, 422)
+        self.assertEqual(self._post(url, {**form, "workbench_revision": "1"}).status_code, 422)
+        self.assertEqual(self._post(url, {**form, "version_hash": "f" * 64}).status_code, 422)
+        denied = replace(
+            actor, capabilities=frozenset({
+                Capability.PROJECT_VIEW, Capability.PROJECT_EDIT,
+                Capability.DATA_VERSION_EDIT, Capability.PROTECTED_EVIDENCE_MANAGE,
+            }),
+        )
+        with (
+            patch.object(service.repository, "get_version", side_effect=AssertionError("denied close")),
+            self.assertRaises(AuthorizationError),
+        ):
+            close_saved_internal_capture(
+                service, context.migration_workspaces, context.workspace_states,
+                *identity, 2, expected_revision=int(form["revision"]),
+                expected_version_hash=version.content_hash,
+                expected_workspace_revision=workspace.optimistic_revision,
+                expected_workbench_revision=int(form["workbench_revision"]),
+                require_idle=lambda _: None, actor=denied,
+            )
+        with patch.object(context.saved_odoo_jobs, "active", return_value=object()):
+            self.assertEqual(self._post(url, form).status_code, 422)
+        with patch.object(context.correction_jobs, "active", return_value=object()):
+            self.assertEqual(self._post(url, form).status_code, 422)
+        request = PreflightComparisonRequest(
+            operation_id=str(uuid4()), project_id=identity[0], workspace_id=version.workspace_id,
+            data_version_id=version.data_version_id, migration_run_id=workspace.migration_run_id,
+            recipe_application_id=None, workspace_revision=workspace.optimistic_revision,
+            semantic_input_hash="sha256:" + "a" * 64, requested_at=datetime.now(UTC),
+        )
+        registry = context.migration_projects.repository
+        registry.reserve_preflight_comparison(request, actor=actor)
+        blocked = self.client.get(url.replace("close-capture", "retention"))
+        self.assertIn("Finish or recover pending project operations", blocked.text)
+        self.assertNotIn(f'action="{url}"', blocked.text)
+        self.assertEqual(self._post(url, form).status_code, 422)
+        registry.fail_preflight_comparison(request.operation_id, version.workspace_id, failure_code="TEST")
+        self.assertEqual(context.migration_workspaces.get(version.workspace_id, actor=actor), workspace)

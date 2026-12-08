@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
@@ -12,6 +12,9 @@ from uuid import UUID
 
 import duckdb
 
+from impodo.application.data_version.company_group_execution_contracts import (
+    CompanyChildExecutionClaim,
+)
 from impodo.domain.execution.load_control import LoadControl, LoadControlState
 from impodo.domain.execution.models import (
     MAX_CREATE_BATCH_ROWS,
@@ -25,6 +28,8 @@ from impodo.domain.execution.operator_errors import (
     OperatorErrorPersistenceError,
     OperatorErrorReceipt,
 )
+from impodo.domain.execution.transfer_recovery import TransferRecoveryConfirmation
+from impodo.domain.serialization import content_hash
 from impodo.domain.shared.access import Actor
 from impodo.domain.workspace.errors import WorkspaceError
 from impodo.domain.workspace.transfer_preflight import TransferPreflightReport
@@ -45,8 +50,10 @@ _SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
 class ExecutionRepository(ExecutionLoadControlRecords):
     """Own the target-specific row journal and current execution pointer."""
 
-    def __init__(self, database: DuckDbWorkspaceDatabase) -> None:
+    def __init__(self, database: DuckDbWorkspaceDatabase, *,
+                 company_journal_admission: Callable[[CompanyChildExecutionClaim, ExecutionRun, Actor], None] | None = None) -> None:
         super().__init__(database)
+        self._company_journal_admission = company_journal_admission
         self._validated_execution_schema_paths: set[Path] = set()
         self._execution_schema_lock = RLock()
 
@@ -92,6 +99,41 @@ class ExecutionRepository(ExecutionLoadControlRecords):
         transfer_preflight_hash: str = "",
         intent_assessment_hash: str = "",
         load_control: LoadControl | None = None,
+    ) -> None:
+        self._start_run(workspace_id, run, actor=actor, correction_plan_hash=correction_plan_hash,
+            transfer_preflight_hash=transfer_preflight_hash, intent_assessment_hash=intent_assessment_hash,
+            load_control=load_control)
+
+    def start_company_child_run(self, workspace_id: str, run: ExecutionRun, *, actor: Actor,
+                                claim: CompanyChildExecutionClaim) -> None:
+        """Enter the shared journal only after group registry has claimed this exact child."""
+        if (
+            claim.workspace_id != workspace_id or claim.execution_run_id != run.run_id
+            or claim.plan_hash != run.snapshot_hash or claim.root_hash != run.snapshot_root_hash
+            or claim.write_principal_hash != run.write_principal_hash
+            or claim.write_permission_hash != run.write_permission_hash
+            or claim.write_context_hash != run.write_context_hash
+            or claim.update_count <= 0 or claim.update_count != len(run.rows)
+            or claim.row_attempts_hash != content_hash([asdict(row) for row in run.rows])
+            or any(row.operation != "UPDATE" or not row.odoo_id or row.odoo_id <= 0 for row in run.rows)
+        ):
+            raise WorkspaceError("Company execution journal claim changed")
+        if self._company_journal_admission is None:
+            raise WorkspaceError("Company execution requires separate registry journal admission")
+        self._company_journal_admission(claim, run, actor)
+        self._start_run(workspace_id, run, actor=actor, group_child=True)
+
+    def _start_run(
+        self,
+        workspace_id: str,
+        run: ExecutionRun,
+        *,
+        actor: Actor,
+        correction_plan_hash: str = "",
+        transfer_preflight_hash: str = "",
+        intent_assessment_hash: str = "",
+        load_control: LoadControl | None = None,
+        group_child: bool = False,
     ) -> None:
         self._assert_workspace_mutable(workspace_id)
         try:
@@ -162,7 +204,7 @@ class ExecutionRepository(ExecutionLoadControlRecords):
                         raise WorkspaceError(
                             "The destination preflight is no longer current"
                         )
-                elif not correction:
+                elif not correction and not group_child:
                     current = connection.execute(
                         """
                         SELECT readiness.run_id, readiness.target_hash
@@ -180,7 +222,7 @@ class ExecutionRepository(ExecutionLoadControlRecords):
                             "The load preview is no longer current. "
                             "Compare with Odoo again."
                         )
-                if not correction and not transfer:
+                if not correction and not transfer and not group_child:
                     record_business_intent_approval(connection, workspace_id, run,
                         expected_hash=intent_assessment_hash, actor=actor)
                 previous = connection.execute(
@@ -191,7 +233,7 @@ class ExecutionRepository(ExecutionLoadControlRecords):
                      WHERE current.singleton_id = 1
                     """
                 ).fetchone()
-                if previous is not None and str(previous[0]) == "RUNNING":
+                if previous is not None and (group_child or str(previous[0]) == "RUNNING"):
                     raise WorkspaceError("Another load is already running")
                 connection.execute(
                     """
@@ -262,7 +304,7 @@ class ExecutionRepository(ExecutionLoadControlRecords):
                         else (
                             "ODOO_TRANSFER_LOAD_STARTED"
                             if transfer
-                            else "ODOO_LOAD_STARTED"
+                            else ("COMPANY_GROUP_CHILD_LOAD_STARTED" if group_child else "ODOO_LOAD_STARTED")
                         )
                     ),
                     detail=(
@@ -631,6 +673,8 @@ class ExecutionRepository(ExecutionLoadControlRecords):
         rows: Sequence[ExecutionRowAttempt],
         *,
         actor: Actor,
+        expected_run: ExecutionRun | None = None,
+        replacement_confirmation: TransferRecoveryConfirmation | None = None,
     ) -> None:
         """Atomically bind every resumable row to one read-back report."""
 
@@ -639,7 +683,25 @@ class ExecutionRepository(ExecutionLoadControlRecords):
             canonical_run_id = str(UUID(run_id))
         except (ValueError, AttributeError) as error:
             raise WorkspaceError("Execution run identifier is invalid") from error
+        if (expected_run is None) != (replacement_confirmation is None):
+            raise WorkspaceError("Replacement recovery confirmation is incomplete")
+        if expected_run is not None and replacement_confirmation is not None:
+            review = replacement_confirmation.review
+            if (
+                expected_run.workspace_id != workspace_id
+                or expected_run.run_id != canonical_run_id
+                or review.workspace_id != workspace_id
+                or review.execution_run_id != canonical_run_id
+                or review.journal_hash != content_hash(asdict(expected_run))
+                or review.actor_hash
+                != content_hash((actor.identity.issuer, actor.identity.subject_id))
+            ):
+                raise WorkspaceError("Replacement recovery confirmation changed")
         recovery_hashes = {item.recovery_hash for item in rows}
+        if replacement_confirmation is not None and recovery_hashes != {
+            replacement_confirmation.review.recovery_hash
+        }:
+            raise WorkspaceError("Replacement recovery outcomes changed")
         if (
             not rows
             or len({item.row_id for item in rows}) != len(rows)
@@ -694,6 +756,11 @@ class ExecutionRepository(ExecutionLoadControlRecords):
                     },
                 }
                 control = read_load_control(connection, canonical_run_id)
+                if expected_run is not None and (
+                    tuple(stored.values()) != expected_run.rows
+                    or control != expected_run.load_control
+                ):
+                    raise WorkspaceError("The confirmed replacement recovery journal changed")
                 if control is not None and control.policy.value == "CONTINUE" and control.state is LoadControlState.PAUSED:
                     allowed[ExecutionRowStatus.FAILED] = {ExecutionRowStatus.FAILED}
                     allowed[ExecutionRowStatus.BLOCKED] = {ExecutionRowStatus.BLOCKED}
@@ -772,6 +839,21 @@ class ExecutionRepository(ExecutionLoadControlRecords):
                     ),
                     actor=actor,
                 )
+                if replacement_confirmation is not None:
+                    review = replacement_confirmation.review
+                    self._insert_workspace_audit(
+                        connection, revision=revision,
+                        event_type="ODOO_DESTINATION_TRANSFER_RECOVERY_CONFIRMED",
+                        detail=(
+                            f"run {canonical_run_id}; checked receipt "
+                            f"{replacement_confirmation.checked_receipt_hash}; "
+                            f"confirmation {replacement_confirmation.content_hash}; "
+                            f"original binding {review.original_credential_binding_hash}; "
+                            f"replacement binding {review.proposed_credential_binding_hash}; "
+                            f"fresh recovery {review.recovery_hash}"
+                        ),
+                        actor=actor,
+                    )
                 connection.commit()
             except Exception:
                 connection.rollback()

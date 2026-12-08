@@ -8,7 +8,7 @@
   <div
     class="capture-progress-page"
     data-odoo-capture-job
-    data-status-url="/workspaces/{{ job.workspace_id }}/sources/odoo-capture/{{ job.job_id }}/status"
+    data-status-url="{% if job.group_capture %}{{ group_capture_href }}/status{% else %}/workspaces/{{ job.workspace_id }}/sources/odoo-capture/{{ job.job_id }}/status{% endif %}"
   >
     <section class="page-heading">
       <div>
@@ -30,7 +30,7 @@
         <span class="activity-spinner" aria-hidden="true" data-odoo-capture-spinner {% if not active %}hidden{% endif %}></span>
       </div>
       <progress max="100" value="{{ job.progress_percent }}" data-odoo-capture-progress>{{ job.progress_percent }}%</progress>
-      <div class="capture-progress-numbers">
+      {% if not job.group_capture %}<div class="capture-progress-numbers">
         <strong data-odoo-capture-percent>{{ job.progress_percent }}%</strong>
         <span data-odoo-capture-rows>{% if job.completed_rows %}{{ "{:,}".format(job.completed_rows) }} records read{% else %}No record page completed yet{% endif %}</span>
       </div>
@@ -38,7 +38,7 @@
       <details class="technical-evidence">
         <summary>Support details</summary>
         <p>Record values are read once. For linked-record captures, Impodo then repeats the protected relationship check before making the Data version current so changed links cannot enter it. This check reads identifiers, timestamps, and selected links; it does not download or serialize the business values again.</p>
-      </details>
+      </details>{% endif %}
     </section>
 
     <section class="next-action-card blocked" data-odoo-capture-failed {% if job.status.value != 'FAILED' %}hidden{% endif %}>
@@ -47,7 +47,7 @@
         <h2>The previous frozen version is unchanged</h2>
         <p data-odoo-capture-failure>{{ failure_message }}</p>
       </div>
-      <a class="button action" href="/workspaces/{{ job.workspace_id }}/sources">Review and try again</a>
+      <a class="button action" href="{% if job.group_capture %}{{ group_source_href }}{% else %}/workspaces/{{ job.workspace_id }}/sources{% endif %}">Review and try again</a>
     </section>
 
     <section class="next-action-card review" data-odoo-capture-cancelled {% if job.status.value != 'CANCELLED' %}hidden{% endif %}>
@@ -56,21 +56,21 @@
         <h2>No candidate version was made current</h2>
         <p>The last complete frozen version, if any, remains available.</p>
       </div>
-      <a class="button navigation" href="/workspaces/{{ job.workspace_id }}/sources">Return to Odoo source</a>
+      <a class="button navigation" href="{% if job.group_capture %}{{ group_source_href }}{% else %}/workspaces/{{ job.workspace_id }}/sources{% endif %}">Return to Odoo source</a>
     </section>
 
     <section class="next-action-card ready" data-odoo-capture-complete {% if job.status.value != 'SUCCEEDED' %}hidden{% endif %}>
       <div>
         <p class="eyebrow">Capture complete</p>
         <h2>The new frozen version is current</h2>
-        <p>The source page will open automatically and can be reopened without Odoo traffic.</p>
+        <p>{% if job.group_capture %}Continue with the separate destination.{% else %}The source page will open automatically and can be reopened without Odoo traffic.{% endif %}</p>
       </div>
-      <a class="button action" data-odoo-capture-continue href="/workspaces/{{ job.workspace_id }}/sources#current-capture">View frozen source</a>
+      <a class="button action" data-odoo-capture-continue href="{% if job.group_capture %}{{ group_destination_href }}{% else %}/workspaces/{{ job.workspace_id }}/sources#current-capture{% endif %}">{% if job.group_capture %}Connect and match destination{% else %}View frozen source{% endif %}</a>
     </section>
 
     <div class="capture-progress-actions" data-odoo-capture-active {% if not active %}hidden{% endif %}>
       <a class="button action" href="/projects">Work on another data project</a>
-      <form method="post" action="/workspaces/{{ job.workspace_id }}/sources/odoo-capture/{{ job.job_id }}/cancel">
+      <form method="post" action="{% if job.group_capture %}{{ group_capture_href }}/cancel{% else %}/workspaces/{{ job.workspace_id }}/sources/odoo-capture/{{ job.job_id }}/cancel{% endif %}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button class="button action" type="submit" {% if job.cancel_requested %}disabled{% endif %} data-odoo-capture-cancel>
           {% if job.cancel_requested %}Stopping safely…{% else %}Stop capture{% endif %}
@@ -80,7 +80,7 @@
 
     <details class="technical-details form-card">
       <summary>Support details</summary>
-      <p>Attempt {{ job.attempt }} · Job <code>{{ job.job_id }}</code>{% if job.manifest_id %} · Manifest <code>{{ job.manifest_id }}</code>{% endif %}</p>
+      <p>Attempt {{ job.attempt }} · Job <code>{{ job.job_id }}</code>{% if job.manifest_id %} · {% if job.group_capture %}Operation{% else %}Manifest{% endif %} <code>{{ job.manifest_id }}</code>{% endif %}</p>
     </details>
   </div>
 {% endblock %}

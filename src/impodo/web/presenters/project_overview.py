@@ -53,6 +53,7 @@ def project_overview_action(
     draft_source: Callable[[DataVersion, str], tuple[SourceMode, bool] | None] | None = None,
     active_jobs: WebContext | None = None,
     protected_results: bool = True,
+    accepted_company_action: ProjectOverviewAction | None = None,
 ) -> ProjectOverviewAction:
     """Read at most one workspace after choosing the relevant work from the registry."""
 
@@ -80,6 +81,8 @@ def project_overview_action(
         )
 
     if authoring_workspace is not None and authoring_data_version is not None:
+        if accepted_company_action is not None:
+            return accepted_company_action
         run = next(
             run
             for run in runs

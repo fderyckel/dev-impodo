@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import duckdb
+
 from impodo.domain.project.foundation import (
     MigrationConflictError,
     require_revision,
@@ -12,6 +14,7 @@ from impodo.domain.shared.access import Actor
 
 from ...domain.run.models import MigrationRun
 from ...domain.serialization import canonical_json
+from .company_group_child_guard import require_ordinary_group_child_run
 from .foundation_repository_mixin import FoundationRepositoryMixin
 
 
@@ -37,10 +40,21 @@ class FoundationMigrationRunRecords(FoundationRepositoryMixin):
         return self.get_migration_run(migration_run_id).project_id
 
     def migration_run_is_mutable(self, migration_run_id: str) -> bool:
-        return self.get_migration_run(migration_run_id).state.value not in {
-            "COMPLETED",
-            "CLOSED",
-        }
+        migration_run_id = require_uuid(migration_run_id, "migration_run_id")
+        with self.database.connect(self.registry_path) as connection:
+            row = connection.execute(
+                """SELECT state FROM migration_run r WHERE migration_run_id = ?
+                    AND NOT EXISTS (SELECT 1 FROM company_group_child_context c
+                                      WHERE c.migration_run_id = r.migration_run_id)
+                    AND NOT EXISTS (SELECT 1 FROM project_operation_intent i
+                                    WHERE i.kind = 'COMPANY_ARCHIVE_RESTORE_COORDINATOR'
+                                      AND i.owner_kind = 'MIGRATION_RUN' AND i.owner_id = r.migration_run_id)""",
+                [migration_run_id],
+            ).fetchone()
+            if row is None:
+                require_ordinary_group_child_run(connection, migration_run_id)
+                self._raise_missing_identity(connection, migration_run_id)
+        return row[0] not in {"COMPLETED", "CLOSED"}
 
     def get_migration_run_target_setup(
         self,
@@ -78,11 +92,16 @@ class FoundationMigrationRunRecords(FoundationRepositoryMixin):
     ) -> MigrationRunTargetSetup:
         with self._registry_transactions.transaction() as connection:
             run = connection.execute(
-                "SELECT project_id FROM migration_run "
-                "WHERE migration_run_id = ?",
+                """SELECT project_id FROM migration_run r WHERE migration_run_id = ?
+                    AND NOT EXISTS (SELECT 1 FROM company_group_child_context c
+                                      WHERE c.migration_run_id = r.migration_run_id)
+                    AND NOT EXISTS (SELECT 1 FROM project_operation_intent i
+                                    WHERE i.kind = 'COMPANY_ARCHIVE_RESTORE_COORDINATOR'
+                                      AND i.owner_kind = 'MIGRATION_RUN' AND i.owner_id = r.migration_run_id)""",
                 [setup.migration_run_id],
             ).fetchone()
             if run != (setup.project_id,):
+                require_ordinary_group_child_run(connection, setup.migration_run_id)
                 raise MigrationConflictError(
                     "MigrationRun target setup has inconsistent ownership"
                 )
@@ -103,22 +122,7 @@ class FoundationMigrationRunRecords(FoundationRepositoryMixin):
                     raise MigrationConflictError(
                         "MigrationRun target setup changed; reload and retry"
                     )
-                connection.execute(
-                    "INSERT INTO migration_run_target_setup "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    [
-                        setup.migration_run_id,
-                        setup.project_id,
-                        setup.revision,
-                        setup.connection_mode.value,
-                        setup.base_url,
-                        setup.database,
-                        canonical_json(list(setup.intended_applications)),
-                        setup.updated_at.isoformat(),
-                        setup.company_binding_hash,
-                        setup.company_workspace_id,
-                    ],
-                )
+                self._insert_target_setup(connection, setup)
             else:
                 if expected_revision is None:
                     raise MigrationConflictError(
@@ -174,6 +178,29 @@ class FoundationMigrationRunRecords(FoundationRepositoryMixin):
             raise MigrationConflictError("MigrationRun target setup was not saved")
         return saved
 
+    @staticmethod
+    def _insert_target_setup(
+        connection: duckdb.DuckDBPyConnection,
+        setup: MigrationRunTargetSetup,
+    ) -> None:
+        """Insert exact setup only after the owning repository's authority fence."""
+        connection.execute(
+            "INSERT INTO migration_run_target_setup "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                setup.migration_run_id,
+                setup.project_id,
+                setup.revision,
+                setup.connection_mode.value,
+                setup.base_url,
+                setup.database,
+                canonical_json(list(setup.intended_applications)),
+                setup.updated_at.isoformat(),
+                setup.company_binding_hash,
+                setup.company_workspace_id,
+            ],
+        )
+
     def list_migration_runs(self, project_id: str) -> tuple[MigrationRun, ...]:
         project_id = require_uuid(project_id, "project_id")
         with self.database.connect(self.registry_path) as connection:
@@ -206,6 +233,11 @@ class FoundationMigrationRunRecords(FoundationRepositoryMixin):
                        cutover_selection_id = ?, optimistic_revision = ?,
                        updated_at = ?, closed_at = ?
                  WHERE migration_run_id = ? AND optimistic_revision = ?
+                   AND NOT EXISTS (SELECT 1 FROM company_group_child_context c
+                                      WHERE c.migration_run_id = migration_run.migration_run_id)
+                   AND NOT EXISTS (SELECT 1 FROM project_operation_intent i
+                                      WHERE i.kind = 'COMPANY_ARCHIVE_RESTORE_COORDINATOR'
+                                        AND i.owner_kind = 'MIGRATION_RUN' AND i.owner_id = migration_run.migration_run_id)
                  RETURNING migration_run_id
                 """,
                 [
@@ -221,6 +253,7 @@ class FoundationMigrationRunRecords(FoundationRepositoryMixin):
                 ],
             ).fetchone()
             if updated is None:
+                require_ordinary_group_child_run(connection, run.migration_run_id)
                 raise MigrationConflictError(
                     "MigrationRun changed; reload and retry"
                 )

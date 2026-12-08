@@ -30,6 +30,9 @@ from tests.application.workspace.test_category_transfer_execution import (
 from tests.application.workspace.test_category_transfer_identity import (
     SharedCategoryTransferFixture,
 )
+from tests.application.workspace.test_composite_aliased_transfer import (
+    CompositeAliasedTransferFixture,
+)
 from tests.application.workspace.test_destination_matching import (
     _binding,
     _selection,
@@ -37,6 +40,7 @@ from tests.application.workspace.test_destination_matching import (
     _workspace,
 )
 from tests.application.workspace.test_hierarchy_update_transfer import _HierarchyUpdates
+from tests.application.workspace.test_hierarchy_upsert_transfer import _MixedHierarchy
 from tests.application.workspace.test_transfer_order import _model
 from tests.support.paths import REPOSITORY_ROOT
 
@@ -350,6 +354,8 @@ class DestinationMatchingPresenterTests(unittest.TestCase):
         self.assertIn("Every captured record must already exist in the same hierarchy", html)
         self.assertIn("Reuse existing; create missing hierarchy records", html)
         self.assertIn("Update existing hierarchy values only", html)
+        self.assertIn("Update existing values; create missing hierarchy records", html)
+        self.assertNotIn(f'value="{fixture.category.dataset_id}::update_or_create_hierarchy" selected', html)
         self.assertNotIn(f'value="{fixture.category.dataset_id}::update_existing_hierarchy" selected', html)
         self.assertNotIn("Transfer missing records using selected fields", html)
         self.assertNotIn("Use different destination values", html)
@@ -385,6 +391,63 @@ class DestinationMatchingPresenterTests(unittest.TestCase):
                 self.assertIn(f'value="{node}::update_existing_hierarchy" selected', html)
                 self.assertIn("Only non-identity scalar fields may change", html)
                 self.assertNotIn("Transfer missing records using selected fields", html)
+
+    def test_mixed_hierarchy_choice_is_explicit_and_preserved(self) -> None:
+        for major in (19, 20):
+            with self.subTest(major=major):
+                fixture = _MixedHierarchy(major, optional_scope=False)
+                node = fixture.category.dataset_id
+                form = FormData([
+                    ("match_key", f"{fixture.product.dataset_id}::document-code"),
+                    ("destination_handling", f"{fixture.product.dataset_id}::transfer"),
+                    ("match_key", f"{node}::node-label"),
+                    ("match_key_extra", f"{node}::node-number"),
+                    ("match_scope", f"{node}::x_parent"),
+                    ("destination_handling", f"{node}::update_or_create_hierarchy"),
+                ])
+                plan = fixture.check(choices=_parse_choices(form, fixture.selection))
+                workspace = replace(fixture.workspace, destination_match_plan=plan)
+                hierarchy = next(row for row in _matching_rows(workspace, fixture.selection, fixture.schema) if row["model"] == "x.node")
+                html = self.templates.get_template("workspace_destination_matching.html").render(
+                    migration_project=SimpleNamespace(display_name="Test project"),
+                    match_plan_create_defaults_pending=False, match_plan_ready=True,
+                    match_plan=plan, match_plan_stale=False, matching_rows=(hierarchy,),
+                    destination_credential_status=SimpleNamespace(available=True, label="Available"),
+                    workspace_id="workspace-1", workspace_state=replace(workspace, revision=7),
+                    csrf_token="csrf", matching_can_check=True,
+                )
+                self.assertIn(f'value="{node}::update_or_create_hierarchy" selected', html)
+                self.assertIn("Existing records keep their identity and links", html)
+
+    def test_composite_reference_mappings_render_each_ordered_component(self) -> None:
+        for major in (19, 20):
+            with self.subTest(major=major):
+                fixture = CompositeAliasedTransferFixture(major)
+                workspace = replace(fixture.workspace, destination_match_plan=fixture.match())
+                rows = _matching_rows(
+                    workspace, fixture.selection, fixture.schema,
+                    identity_aliases_by_dataset={
+                        fixture.parent.dataset_id: fixture.choices[1].identity_aliases,
+                    },
+                )
+                row = next(row for row in rows if row["model"] == "x.scope_parent")
+                self.assertEqual(row["identity_alias_key_fields"], ("uom-name", "region-key"))
+                self.assertEqual(row["identity_alias_component_labels"], ("Name", "Region"))
+                html = self.templates.get_template("workspace_destination_matching.html").render(
+                    migration_project=SimpleNamespace(display_name="Test project"),
+                    match_plan_create_defaults_pending=False, match_plan_ready=False,
+                    match_plan=None, match_plan_stale=False, matching_rows=(row,),
+                    destination_credential_status=SimpleNamespace(available=True,label="Available"),
+                    workspace_id="workspace-1", workspace_state=workspace,
+                    csrf_token="csrf", matching_can_check=True,
+                )
+                self.assertIn("Source Name", html)
+                self.assertIn("Destination Region", html)
+                self.assertIn('name="identity_alias_1_source_0_0" value="Shared name"', html)
+                self.assertIn('name="identity_alias_1_source_0_1" value="Source A"', html)
+                self.assertIn('name="identity_alias_1_target_0_1" value="Target A"', html)
+                self.assertIn('name="identity_alias_1_key_fields"', html)
+                self.assertNotIn("[&quot;Shared name&quot;,", html)
 
     def test_native_category_recheck_does_not_present_old_scalar_plan_as_checked(self) -> None:
         fixture = SharedCategoryTransferFixture()
@@ -435,6 +498,7 @@ class DestinationMatchingPresenterTests(unittest.TestCase):
             workspace_id="workspace-1", workspace_state=replace(workspace, revision=7), csrf_token="csrf", matching_can_check=True,
         )
         self.assertIn('name="match_scope_extra"', html)
+        self.assertIn("Populated scopes require an existing-only hierarchy policy", html)
         self.assertIn(f'value="{node}::x_parent" selected', html)
         self.assertIn(f'value="{node}::x_boundary" selected', html)
         self.assertIn("Every captured record and its ancestors are included", html)

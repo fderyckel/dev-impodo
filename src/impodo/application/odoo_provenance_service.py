@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
@@ -43,7 +43,9 @@ class OdooProvenanceStore(Protocol):
         workspace_id: str,
     ) -> tuple[OdooCaptureManifest, ...]: ...
 
-    def history(self, workspace_id: str) -> tuple[OdooCaptureManifest, ...]: ...
+    def history(
+        self, workspace_id: str, *, limit: int | None = None,
+    ) -> tuple[OdooCaptureManifest, ...]: ...
 
     def read_encrypted(
         self,
@@ -263,13 +265,18 @@ class OdooProvenanceService:
         workspace_id: str,
         *,
         actor: Actor,
+        limit: int | None = None,
     ) -> tuple[OdooCaptureManifest, ...]:
         self._authorization.require(
             actor,
             Capability.PROTECTED_EVIDENCE_READ,
             workspace_id=workspace_id,
         )
-        return self._provenance.history(workspace_id)
+        return (
+            self._provenance.history(workspace_id)
+            if limit is None
+            else self._provenance.history(workspace_id, limit=limit)
+        )
 
     def read_current_origins(
         self,
@@ -304,18 +311,37 @@ class OdooProvenanceService:
         now: datetime | None = None,
     ) -> dict[str, tuple[OdooOriginBatch, ...]]:
         """Read requested current manifests once, preserving every sidecar check."""
+        return {
+            manifest.dataset_id: packet[1]
+            for manifest, packet in self.iter_current_origin_packets_by_dataset(
+                workspace_id, actor=actor, dataset_ids=dataset_ids, now=now,
+            )
+        }
+
+    def iter_current_origin_packets_by_dataset(
+        self, workspace_id: str, *, actor: Actor, dataset_ids: Iterable[str],
+        now: datetime | None = None,
+    ) -> Iterator[tuple[OdooCaptureManifest, tuple[OdooCaptureOriginHeader, tuple[OdooOriginBatch, ...]]]]:
+        """Read exact authenticated headers and batches in one manifest lookup.
+
+        Archive export needs the complete provenance packet, including empty
+        datasets. Return one packet at a time in manifest order to preserve the
+        bounded memory contract. Missing requested datasets remain absent.
+        """
         context = self._authorization.require(
             actor, Capability.PROTECTED_EVIDENCE_READ, workspace_id=workspace_id,
         )
         requested = set(dataset_ids)
         observed_at = now or datetime.now(UTC)
-        return {
-            manifest.dataset_id: self._decode_current_origin(
+        manifests = self._provenance.get_currents(workspace_id)
+        # Admission and manifest lookup are eager; only decoding is streamed.
+        return (
+            (manifest, self._decode_current_origin(
                 workspace_id, manifest, context.data_version_id, now=observed_at,
-            )[1]
-            for manifest in self._provenance.get_currents(workspace_id)
+            ))
+            for manifest in manifests
             if manifest.dataset_id in requested
-        }
+        )
 
     def _decode_current_origin(
         self, workspace_id: str, manifest: OdooCaptureManifest, data_version_id: str,

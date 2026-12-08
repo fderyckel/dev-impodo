@@ -143,8 +143,16 @@ references and destination write approval are not transported.
 coverage for adjacent retained versions. Its DuckDB adapter compares typed
 snapshot rows and protected relationship changes within one reviewed generation.
 `application/odoo_saved_data_retention.py` projects the authorized version's
-recorded evidence size and bounded registry references; neither read-only
-view changes saved data or execution authority.
+recorded evidence size and bounded registry references, separately admits
+closure of unused internal refresh captures, and admits logical retirement
+without releasing evidence; neither read-only view changes saved data or
+execution authority.
+The local saved-data archive readers, comparisons, restore materialization and explicit recovery command share
+`application/odoo_saved_archive_use.py`. The filesystem adapter
+`adapters/saved_odoo_archive_locks.py` holds the original local lock until the
+exact protected read ends. The DuckDB adapter stores the corresponding
+immutable holder proof, complete claim membership and audited recovery receipts. Recovery never uses a
+timeout or an in-memory job list to release protection.
 
 The [developer Odoo workflow](../developer/workflow/02-odoo-data.md#saved-odoo-data-and-repeat-restoration)
 owns route, retention, consistency, compatibility and verification details.
@@ -194,6 +202,10 @@ before the Odoo call. After an uncertain result,
 `domain/execution/recovery.py` classifies that evidence before the application
 authorizes and records resumption. `domain/execution/load_control.py` governs stopping
 and continuation after known rejections.
+For an interrupted Odoo transfer with a lost key,
+`web/composition/transfer_recovery_review.py` repeats the checked evidence on
+explicit confirmation. The shared execution service validates that receipt
+and the exact original journal before recording recovery.
 
 `ExecutionService` resolves current workspace, approval, target and credential
 bindings. `domain/execution/identity.py` and `odoo_scope.py` supply shared

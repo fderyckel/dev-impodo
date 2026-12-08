@@ -218,6 +218,7 @@ class PreparedOdooCaptureAssessment:
         ],
         ...,
     ]
+    relationship_scope: OdooRelationshipScope | None = dataclass_field(default=None, repr=False)
 
     @property
     def schema(self) -> OdooSchemaCatalog:
@@ -379,7 +380,7 @@ class OdooSourceCaptureService:
             workspace_id,
             actor=actor,
             require_complete=True,
-        )
+        ).contexts
         if any(
             request.capture_role is OdooCaptureRole.LINKED_ONLY
             for request, _, _ in contexts
@@ -695,14 +696,7 @@ class OdooSourceCaptureService:
     ) -> PreparedOdooCaptureAssessment:
         """Build and authorize immutable inputs without contacting Odoo."""
 
-        return PreparedOdooCaptureAssessment(
-            workspace_id=workspace_id,
-            contexts=self._contexts(
-                workspace_id,
-                actor=actor,
-                require_complete=True,
-            ),
-        )
+        return self._contexts(workspace_id, actor=actor, require_complete=True)
 
     def assess_prepared(
         self,
@@ -962,15 +956,8 @@ class OdooSourceCaptureService:
         ] | None = None,
         errors: dict[str, str] | None = None,
         capability: Capability = Capability.SOURCE_CAPTURE,
-    ) -> tuple[
-        tuple[
-            OdooSourceCaptureRequest,
-            OdooSchemaCatalog,
-            OdooCaptureSelection,
-        ],
-        ...,
-    ]:
-        """Build every local request once without contacting Odoo."""
+    ) -> PreparedOdooCaptureAssessment:
+        """Build every local request with the same exact relationship review."""
 
         access = self._authorization.require(
             actor,
@@ -1004,8 +991,9 @@ class OdooSourceCaptureService:
             )
         if schema.workspace_id != workspace_id:
             raise WorkspaceError("The capture schema belongs to another workspace")
+        relationship_scope = self._read_relationship_scope(workspace_id)
         if require_complete:
-            self._require_complete_relationship_scope(workspace_id, schema)
+            self._require_complete_relationship_scope(schema, relationship_scope)
         if require_complete and {item.model for item in selections} != {
             item.name for item in schema.models
         }:
@@ -1028,13 +1016,6 @@ class OdooSourceCaptureService:
         linked_models = frozenset(
             item.model for item in selections
             if item.capture_role is OdooCaptureRole.LINKED_ONLY
-        )
-        relationship_scope = (
-            self._relationship_scopes.get_current_odoo_relationship_scope(
-                workspace_id
-            )
-            if self._relationship_scopes is not None
-            else None
         )
         allowed_relationships = (
             frozenset(
@@ -1092,7 +1073,7 @@ class OdooSourceCaptureService:
                     raise
                 errors[selection.model] = str(error)
         require_consistent_odoo_capture_selection_set(selections)
-        return tuple(contexts)
+        return PreparedOdooCaptureAssessment(workspace_id, tuple(contexts), relationship_scope)
 
     def require_complete_relationship_scope(
         self,
@@ -1110,20 +1091,19 @@ class OdooSourceCaptureService:
         schema = self._schemas.get_odoo_schema_catalog(workspace_id)
         if schema is None:
             raise WorkspaceError("Capture the selected Odoo fields first")
-        self._require_complete_relationship_scope(workspace_id, schema)
+        self._require_complete_relationship_scope(schema, self._read_relationship_scope(workspace_id))
 
-    def _require_complete_relationship_scope(
-        self,
-        workspace_id: str,
-        schema: OdooSchemaCatalog,
-    ) -> None:
-        relationship_scope = (
-            self._relationship_scopes.get_current_odoo_relationship_scope(
-                workspace_id
-            )
-            if self._relationship_scopes is not None
-            else None
+    def _read_relationship_scope(self, workspace_id: str) -> OdooRelationshipScope | None:
+        return (
+            self._relationship_scopes.get_current_odoo_relationship_scope(workspace_id)
+            if self._relationship_scopes is not None else None
         )
+
+    @staticmethod
+    def _require_complete_relationship_scope(
+        schema: OdooSchemaCatalog,
+        relationship_scope: OdooRelationshipScope | None,
+    ) -> None:
         relationship_review = review_relationship_scope(
             relationship_expansion_suggestions(
                 propose_related_odoo_data(
@@ -1195,7 +1175,7 @@ class OdooSourceCaptureService:
             request for request, _, _ in self._contexts(
                 workspace_id, actor=actor, require_complete=False,
                 review_inputs=review_inputs,
-            )
+            ).contexts
         )
 
     def review_current_plans(
@@ -1242,7 +1222,7 @@ class OdooSourceCaptureService:
             workspace_id,
             actor=actor,
             require_complete=False,
-        )
+        ).contexts
         if model is None:
             if len(contexts) != 1:
                 raise WorkspaceError(

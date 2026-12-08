@@ -10,6 +10,7 @@ from impodo.application.data_version.source_packages import (
     DataVersionSourcePackage,
     SourcePackageState,
 )
+from impodo.domain.odoo.source_company_scope import OdooSourceCompanyScopeReference
 from impodo.domain.project.foundation import (
     FaultInjector,
     MigrationConflictError,
@@ -64,6 +65,13 @@ class FoundationDataVersionCommands(FoundationRepositoryMixin):
         self._fault(fault, "INTENT_RESERVED")
         self._insert_data_version_if_needed(stored, intent, actor)
         self._fault(fault, "REGISTRY_COMMITTED")
+        return self._complete_data_version_store(stored, intent, fault=fault)
+
+    def _complete_data_version_store(
+        self, stored: DataVersion, intent: MigrationOperationIntent,
+        *, fault: FaultInjector | None = None,
+    ) -> DataVersion:
+        """Complete the ordinary store link after its exact registry insertion."""
         self.database.create_data_version_store(stored)
         self._fault(fault, "STORE_CREATED")
         self._finish_pending_intent(
@@ -116,7 +124,12 @@ class FoundationDataVersionCommands(FoundationRepositoryMixin):
             )
         if package.state is not SourcePackageState.DRAFT:
             raise MigrationConflictError("Frozen source packages are immutable")
-        data_version = self._get_data_version_registry(package.data_version_id)
+        origin = package.odoo_company_scope.archive_origin if package.odoo_company_scope is not None else None
+        data_version = self._get_data_version_registry(
+            package.data_version_id, require_reusable=origin is None,
+        )
+        if origin is not None:
+            self.require_archive_source_owner(package.project_id, package.data_version_id, origin)
         if (
             data_version.project_id != package.project_id
             or data_version.state is not DataVersionState.DRAFT
@@ -151,6 +164,10 @@ class FoundationDataVersionCommands(FoundationRepositoryMixin):
                     raise MigrationConflictError(
                         "The chosen source companies require a fresh multi-company capture."
                     )
+                if current[2] is not None:
+                    prior = OdooSourceCompanyScopeReference.from_json(str(current[2]))
+                    if prior.archive_origin is not None and package.odoo_company_scope != prior:
+                        raise MigrationConflictError("The independent archive source ownership cannot change")
                 connection.execute("DELETE FROM source_package_configuration")
                 connection.execute("DELETE FROM source_package_catalog")
                 connection.execute("DELETE FROM source_package_file")

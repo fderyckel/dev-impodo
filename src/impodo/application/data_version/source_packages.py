@@ -20,6 +20,8 @@ from uuid import uuid4
 
 from impodo.application.data_version.company_acceptance_receipt import (
     MULTI_COMPANY_ACCEPTED_SOURCE_MESSAGE,
+    CompanyArchiveSourceAcceptanceReceipt,
+    CompanyCaptureAcceptanceReceipt,
     CompanySourceAcceptanceReceipt,
 )
 from impodo.application.data_version.source_worker import validate_source_file_isolated
@@ -295,6 +297,7 @@ class DataVersionSourcePackage:
     frozen_at: datetime | None = None
     odoo_company_scope: OdooSourceCompanyScopeReference | None = None
     company_acceptance: CompanySourceAcceptanceReceipt | None = None
+    company_archive_acceptance: CompanyArchiveSourceAcceptanceReceipt | None = None
 
     def __post_init__(self) -> None:
         require_uuid(self.data_version_id, "data_version_id")
@@ -460,16 +463,21 @@ class DataVersionSourcePackage:
                     "A frozen source package requires a freeze time"
                 )
             if self.odoo_company_scope is not None:
-                if self.company_acceptance is None:
-                    raise MigrationFoundationError("Frozen company source has no acceptance receipt")
-                self.require_company_acceptance(self.company_acceptance)
+                if self.odoo_company_scope.archive_origin is None:
+                    if self.company_acceptance is None or self.company_archive_acceptance is not None:
+                        raise MigrationFoundationError("Frozen company source has no live acceptance receipt")
+                    self.require_company_acceptance(self.company_acceptance)
+                else:
+                    if self.company_archive_acceptance is None or self.company_acceptance is not None:
+                        raise MigrationFoundationError("Frozen archive company source has no archive acceptance receipt")
+                    self.require_archive_company_acceptance(self.company_archive_acceptance)
             else:
                 self.require_acceptance_ready()
         elif self.frozen_at is not None:
             raise MigrationFoundationError(
                 "A draft source package cannot have a freeze time"
             )
-        if self.company_acceptance is not None and (
+        if (self.company_acceptance is not None or self.company_archive_acceptance is not None) and (
             self.state is not SourcePackageState.FROZEN or self.odoo_company_scope is None
         ):
             raise MigrationFoundationError("Company acceptance requires a frozen company source")
@@ -547,6 +555,7 @@ class DataVersionSourcePackage:
         """
         if (
             self.odoo_company_scope is None
+            or self.odoo_company_scope.archive_origin is not None
             or not self.datasets
             or self.origin is not SourcePackageOrigin.ODOO
             or receipt.project_id != self.project_id
@@ -558,6 +567,30 @@ class DataVersionSourcePackage:
         ):
             raise MigrationFoundationError("Company acceptance does not match the complete reviewed source")
 
+
+    def require_company_capture_acceptance(self, receipt: CompanyCaptureAcceptanceReceipt) -> None:
+        """Apply the correct source authority without treating archive receipt as live."""
+        if isinstance(receipt, CompanyArchiveSourceAcceptanceReceipt):
+            self.require_archive_company_acceptance(receipt)
+        else:
+            self.require_company_acceptance(receipt)
+
+    def require_archive_company_acceptance(self, receipt: CompanyArchiveSourceAcceptanceReceipt) -> None:
+        """The local archive acceptance may only freeze its exact re-owned group."""
+        if (
+            self.odoo_company_scope is None
+            or self.odoo_company_scope.archive_origin != receipt.archive_origin
+            or not self.datasets
+            or self.origin is not SourcePackageOrigin.ODOO
+            or receipt.project_id != self.project_id
+            or receipt.data_version_id != self.data_version_id
+            or receipt.package_hash != self.content_hash
+            or receipt.scope_hash != self.odoo_company_scope.logical_hash
+            or receipt.package_revision + int(self.state is SourcePackageState.FROZEN) != self.revision
+            or self.company_acceptance is not None
+            or (self.state is SourcePackageState.FROZEN and receipt != self.company_archive_acceptance)
+        ):
+            raise MigrationFoundationError("Company archive acceptance does not match the complete receiving source")
 
     def require_acceptance_ready(self) -> None:
         """Reject an incomplete draft before DataVersion acceptance."""
@@ -653,7 +686,7 @@ class DataVersionSourceRepository(Protocol):
         self,
         data_version_id: str,
         *,
-        receipt: CompanySourceAcceptanceReceipt,
+        receipt: CompanyCaptureAcceptanceReceipt,
         expected_data_version_revision: int,
         expected_package_revision: int,
         operation_id: str,

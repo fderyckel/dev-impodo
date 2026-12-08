@@ -10,7 +10,8 @@ from uuid import uuid4
 import duckdb
 
 from impodo.application.data_version.company_acceptance_receipt import (
-    CompanySourceAcceptanceReceipt,
+    CompanyArchiveSourceAcceptanceReceipt,
+    CompanyCaptureAcceptanceReceipt,
 )
 from impodo.application.data_version.source_packages import (
     DataVersionSourcePackage,
@@ -117,7 +118,7 @@ class FoundationSourcePackageRecords(FoundationRepositoryMixin):
         expected_package_revision: int,
         frozen_at: datetime,
         actor: Actor,
-        company_acceptance: CompanySourceAcceptanceReceipt | None = None,
+        company_acceptance: CompanyCaptureAcceptanceReceipt | None = None,
     ) -> None:
         path = self.database.ensure_data_version_store(data_version)
         with self.database.connect(path) as connection:
@@ -143,15 +144,13 @@ class FoundationSourcePackageRecords(FoundationRepositoryMixin):
                     raise MigrationConflictError(
                         "Source package requires its own acceptance workflow"
                     )
-                if company_acceptance is not None and (
-                    OdooSourceCompanyScopeReference.from_json(
-                        str(state[3])
-                    ).logical_hash
-                    != company_acceptance.scope_hash
-                ):
-                    raise MigrationConflictError(
-                        "Source company choice changed before acceptance"
-                    )
+                if company_acceptance is not None:
+                    reference = OdooSourceCompanyScopeReference.from_json(str(state[3]))
+                    archive_origin = (company_acceptance.archive_origin
+                                      if isinstance(company_acceptance, CompanyArchiveSourceAcceptanceReceipt)
+                                      else None)
+                    if reference.logical_hash != company_acceptance.scope_hash or reference.archive_origin != archive_origin:
+                        raise MigrationConflictError("Source company choice changed before acceptance")
                 if state[:3] == expected_draft:
                     connection.execute(
                         """

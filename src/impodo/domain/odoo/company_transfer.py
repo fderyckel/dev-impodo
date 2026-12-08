@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 
 from impodo.domain.odoo.company import (
@@ -28,6 +28,7 @@ from impodo.domain.odoo.field_capabilities import (
     is_editable_scalar_projection,
 )
 from impodo.domain.project.foundation import require_hash
+from impodo.domain.serialization import canonical_json
 from impodo.domain.shared.models import OdooReadIdentity, ProtectedOdooReadContext
 
 
@@ -183,6 +184,47 @@ class OdooVerifiedCompanyChoice:
             raise OdooCompanyTransferScopeError(
                 "Odoo company access changed. Check the source companies again."
             )
+
+
+    @classmethod
+    def from_protected_payload(cls, value: object) -> OdooVerifiedCompanyChoice:
+        """Rebuild exactly the authenticated choice stored in protected evidence."""
+        try:
+            if not isinstance(value, dict):
+                raise TypeError("choice shape")
+            choice = cls(
+                database_scope_hash=value["database_scope_hash"],
+                discovery=_decode_access(value["discovery"]),
+                selected=_decode_access(value["selected"]),
+            )
+            if canonical_json(asdict(choice)) != canonical_json(value):
+                raise ValueError("choice shape")
+            return choice
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise OdooCompanyTransferScopeError("Stored verified company choice is invalid.") from error
+
+
+def _decode_access(payload: dict) -> OdooCompanyTransferAccess:
+    identity = payload["identity"]
+    context = payload["context"]
+    return OdooCompanyTransferAccess(
+        odoo_major=payload["odoo_major"],
+        identity=OdooReadIdentity(**{
+            **identity, "readable_models": tuple(identity["readable_models"]),
+        }),
+        context=ProtectedOdooReadContext(
+            primary_company_id=context["primary_company_id"],
+            allowed_company_ids=tuple(context["allowed_company_ids"]),
+        ),
+        companies=tuple(
+            OdooCompanyHierarchyEntry(
+                company=OdooCompanySelection(**item["company"]),
+                parent_company_id=item["parent_company_id"],
+                root_company_id=item["root_company_id"],
+            )
+            for item in payload["companies"]
+        ),
+    )
 
 
 class OdooCompanyValueScope(StrEnum):

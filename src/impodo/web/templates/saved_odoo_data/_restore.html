@@ -53,12 +53,26 @@
             <div>
               <label>
                 {{ row.label }}
-                <select name="keys__{{ row.model }}" multiple size="3">
-                  {% for field in row.fields %}<option value="{{ field.name }}" {% if field.name in row.selected %}selected{% endif %}>{{ field.label }} · {{ field.name }}</option>{% endfor %}
-                </select>
+                {% if row.identity_title %}
+                  <strong>{{ row.identity_title }}</strong>
+                  {% for key in row.required_keys %}<input type="hidden" name="keys__{{ row.model }}" value="{{ key }}">{% endfor %}
+                {% else %}
+                  <select name="keys__{{ row.model }}" multiple size="3">
+                    {% for field in row.fields %}<option value="{{ field.name }}" {% if field.name in row.selected %}selected{% endif %}>{{ field.label }} · {{ field.name }}</option>{% endfor %}
+                  </select>
+                {% endif %}
               </label>
-              {% if row.scope_fields %}
-                <label>Match within<select name="scope__{{ row.model }}"><option value="">All records</option>{% for field in row.scope_fields %}<option value="{{ field.name }}" {% if field.name == values.get('scope__' ~ row.model, row.selected_scope) %}selected{% endif %}>{{ field.label }}</option>{% endfor %}</select><small>Each linked parent or company must already match one destination record.</small></label>
+              {% if row.identity_problem %}<small class="error">{{ row.identity_problem }}</small>{% endif %}
+              {% if row.identity_title %}
+                {% if row.required_scopes %}
+                  <input type="hidden" name="scope__{{ row.model }}" value="{{ row.required_scopes[0] }}">
+                  {% if row.required_scopes|length > 1 %}<input type="hidden" name="scope_extra__{{ row.model }}" value="{{ row.required_scopes[1] }}">{% endif %}
+                {% endif %}
+              {% elif row.scope_fields %}
+                <label>Match within<select name="scope__{{ row.model }}"><option value="">All records</option>{% for field in row.scope_fields %}<option value="{{ field.name }}" {% if field.name == values.get('scope__' ~ row.model, row.selected_scope) %}selected{% endif %}>{{ field.label }}</option>{% endfor %}</select></label>
+                {% if row.hierarchy_external_scope_fields %}
+                  <label>Additional hierarchy scope<select name="scope_extra__{{ row.model }}"><option value="">No additional scope</option>{% for field in row.hierarchy_external_scope_fields %}<option value="{{ field.name }}" {% if field.name == values.get('scope_extra__' ~ row.model, row.selected_extra_scope) %}selected{% endif %}>{{ field.label }}</option>{% endfor %}</select><small>Only with a parent in this record type.</small></label>
+                {% endif %}
               {% endif %}
               {% if row.identity_alias_eligible or row.identity_alias_present %}
                 <details {% if row.identity_alias_present or identity_alias_problem|default(none) or values.get(row.identity_alias_prefix ~ '_source_0', '') or values.get(row.identity_alias_prefix ~ '_target_0', '') or values.get(row.identity_alias_prefix ~ '_key_fields', '') %}open{% endif %}>

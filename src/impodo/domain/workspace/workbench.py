@@ -18,7 +18,7 @@ This module has no web-framework or database dependency. See
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -556,6 +556,10 @@ class WorkspaceStateRepository(Protocol):
         """Return the complete current aggregate or raise ``WorkspaceStateNotFoundError``."""
         ...
 
+    def unused_capture_revision(self, workspace_id: str) -> int:
+        """Return a capture-only engine revision, rejecting durable authoring evidence."""
+        ...
+
     def assert_workspace_mutable(self, workspace_id: str) -> None:
         """Reject mutation when Recipe/DataVersion lifecycle seals the workspace."""
         ...
@@ -859,98 +863,13 @@ class WorkspaceStateService:
             expected_revision,
             actor=actor,
         )
-        if workspace.source_mode is not SourceMode.ODOO:
-            raise WorkspaceStateError(
-                "A separate transfer destination is available only for Odoo source data"
-            )
-        if workspace.status is not WorkspaceStatus.REGISTERED:
-            raise WorkspaceStateError(
-                "Finish and register the Odoo source before connecting a destination"
-            )
-        try:
-            connection_mode = OdooConnectionMode(odoo_connection_mode)
-        except ValueError as error:
-            raise WorkspaceStateError("Choose Local Odoo or Remote Odoo") from error
-        try:
-            base_url = validate_odoo_base_url(odoo_base_url, connection_mode)
-        except ValueError as error:
-            raise WorkspaceStateError(str(error)) from error
-        database = _required_text(odoo_database, "Destination Odoo database")
-        destination_hash = target_identity_hash(
-            connection_mode=connection_mode.value,
-            base_url=base_url,
-            database=database,
-        )
-        source_hash = target_identity_hash(
-            connection_mode=(
-                workspace.odoo_connection_mode.value
-                if workspace.odoo_connection_mode is not None
-                else ""
-            ),
-            base_url=workspace.odoo_base_url,
-            database=workspace.odoo_database,
-        )
-        candidate = replace(
+        updated = configure_transfer_destination_state(
             workspace,
-            destination_odoo_connection_mode=connection_mode,
-            destination_odoo_base_url=base_url,
-            destination_odoo_database=database,
-        )
-        same_database = transfer_destination_matches_source(candidate)
-        reset_admitted = bool(
-            workspace.saved_restore_generation_id is not None
-            and (destination_hash == source_hash or same_database)
-            and self.repository.can_restore_to_declared_database(
+            odoo_connection_mode=odoo_connection_mode,
+            odoo_base_url=odoo_base_url,
+            odoo_database=odoo_database,
+            can_restore_to_declared_database=lambda base_url, database: self.repository.can_restore_to_declared_database(
                 workspace_id, base_url=base_url, database=database,
-            )
-        )
-        if (destination_hash == source_hash or same_database) and not reset_admitted:
-            raise WorkspaceStateError(
-                "Choose a different Odoo database, or declare that this database was recreated after the saved source was captured and start a fresh restore"
-            )
-        changed = (
-            workspace.destination_odoo_connection_mode is not connection_mode
-            or workspace.destination_odoo_base_url != base_url
-            or workspace.destination_odoo_database != database
-        )
-        updated = replace(
-            workspace,
-            destination_odoo_connection_mode=connection_mode,
-            destination_odoo_base_url=base_url,
-            destination_odoo_database=database,
-            saved_restore_database_reset_admitted=reset_admitted,
-            destination_company=None if changed else workspace.destination_company,
-            destination_verified_target_hash=(
-                "" if changed else workspace.destination_verified_target_hash
-            ),
-            destination_verified_credential_binding_hash=(
-                ""
-                if changed
-                else workspace.destination_verified_credential_binding_hash
-            ),
-            destination_verified_read_principal_hash=(
-                "" if changed else workspace.destination_verified_read_principal_hash
-            ),
-            destination_verified_odoo_version=(
-                "" if changed else workspace.destination_verified_odoo_version
-            ),
-            destination_verified_at=(
-                None if changed else workspace.destination_verified_at
-            ),
-            destination_match_plan=(
-                None if changed else workspace.destination_match_plan
-            ),
-            transfer_order_plan=(
-                None if changed else workspace.transfer_order_plan
-            ),
-            transfer_review_package=(
-                None if changed else workspace.transfer_review_package
-            ),
-            transfer_review_approval=(
-                None if changed else workspace.transfer_review_approval
-            ),
-            transfer_preflight_report=(
-                None if changed else workspace.transfer_preflight_report
             ),
         )
         return self._save(
@@ -958,7 +877,7 @@ class WorkspaceStateService:
             workspace,
             "WORKSPACE_TRANSFER_DESTINATION_UPDATED",
             actor=actor,
-            detail=f"target={destination_hash}",
+            detail=f"target={transfer_destination_identity_hash(updated)}",
         )
 
     def verify_transfer_destination(
@@ -979,28 +898,12 @@ class WorkspaceStateService:
             expected_revision,
             actor=actor,
         )
-        expected_target_hash = transfer_destination_identity_hash(workspace)
-        if not expected_target_hash or target_hash != expected_target_hash:
-            raise WorkspaceStateError(
-                "The checked Odoo destination no longer matches the saved destination"
-            )
-        if not assess_odoo_operation(odoo_version, OdooOperation.CONNECT).allowed:
-            raise WorkspaceStateError(
-                "The destination Odoo version is not supported for connection"
-            )
-        updated = replace(
+        updated = verify_transfer_destination_state(
             workspace,
-            destination_verified_target_hash=target_hash,
-            destination_verified_credential_binding_hash=_required_text(
-                credential_binding_hash,
-                "Destination credential binding",
-            ),
-            destination_verified_read_principal_hash=_required_text(
-                read_principal_hash,
-                "Destination read principal",
-            ),
-            destination_verified_odoo_version=odoo_version,
-            destination_verified_at=_now(),
+            target_hash=target_hash,
+            credential_binding_hash=credential_binding_hash,
+            read_principal_hash=read_principal_hash,
+            odoo_version=odoo_version,
         )
         return self._save(
             updated,
@@ -1672,6 +1575,49 @@ class WorkspaceStateService:
             actor=actor,
         )
 
+
+    def record_transfer_recovery_credential_event(
+        self,
+        workspace_id: str,
+        *,
+        actor: Actor,
+        execution_run_id: str,
+        receipt_hash: str,
+        original_binding_hash: str,
+        recovery_binding_hash: str,
+        persistent: bool,
+    ) -> None:
+        """Audit a read-only transfer key check without changing original approval."""
+        canonical_workspace_id = _canonical_workspace_id(workspace_id)
+        for value in (receipt_hash, original_binding_hash, recovery_binding_hash):
+            if re.fullmatch(r"sha256:[0-9a-f]{64}", value) is None:
+                raise WorkspaceStateError("Transfer recovery audit evidence is invalid")
+        try:
+            canonical_run_id = str(UUID(execution_run_id))
+        except (ValueError, TypeError, AttributeError) as error:
+            raise WorkspaceStateError("Transfer recovery audit run is invalid") from error
+        if (
+            canonical_run_id != execution_run_id
+            or original_binding_hash == recovery_binding_hash
+        ):
+            raise WorkspaceStateError("Transfer recovery audit authority is invalid")
+        self.authorization.require(
+            actor,
+            Capability.EXPORT_PLAN_EXECUTE,
+            workspace_id=canonical_workspace_id,
+        )
+        self.repository.record_credential_event(
+            canonical_workspace_id,
+            event_type="ODOO_DESTINATION_TRANSFER_RECOVERY_KEY_CHECKED",
+            detail=(
+                f"run {execution_run_id}; check {receipt_hash}; original binding "
+                f"{original_binding_hash}; recovery binding {recovery_binding_hash}; "
+                f"storage {'OPERATING_SYSTEM_VAULT' if persistent else 'SESSION'}; "
+                "resumed write not authorized"
+            ),
+            actor=actor,
+        )
+
     def record_credential_removal_receipt(
         self,
         *,
@@ -1920,6 +1866,145 @@ class WorkspaceStateService:
             actor=actor,
         )
         return saved
+
+
+def configure_transfer_destination_state(
+    workspace: WorkspaceState,
+    *,
+    odoo_connection_mode: str,
+    odoo_base_url: str,
+    odoo_database: str,
+    can_restore_to_declared_database: Callable[[str, str], bool] = lambda _base_url, _database: False,
+) -> WorkspaceState:
+    """Configure a bounded destination without changing its canonical source."""
+    if workspace.source_mode is not SourceMode.ODOO:
+        raise WorkspaceStateError(
+            "A separate transfer destination is available only for Odoo source data"
+        )
+    if workspace.status is not WorkspaceStatus.REGISTERED:
+        raise WorkspaceStateError(
+            "Finish and register the Odoo source before connecting a destination"
+        )
+    try:
+        connection_mode = OdooConnectionMode(odoo_connection_mode)
+    except ValueError as error:
+        raise WorkspaceStateError("Choose Local Odoo or Remote Odoo") from error
+    try:
+        base_url = validate_odoo_base_url(odoo_base_url, connection_mode)
+    except ValueError as error:
+        raise WorkspaceStateError(str(error)) from error
+    database = _required_text(odoo_database, "Destination Odoo database")
+    destination_hash = target_identity_hash(
+        connection_mode=connection_mode.value,
+        base_url=base_url,
+        database=database,
+    )
+    source_hash = target_identity_hash(
+        connection_mode=(
+            workspace.odoo_connection_mode.value
+            if workspace.odoo_connection_mode is not None
+            else ""
+        ),
+        base_url=workspace.odoo_base_url,
+        database=workspace.odoo_database,
+    )
+    candidate = replace(
+        workspace,
+        destination_odoo_connection_mode=connection_mode,
+        destination_odoo_base_url=base_url,
+        destination_odoo_database=database,
+    )
+    same_database = transfer_destination_matches_source(candidate)
+    reset_admitted = bool(
+        workspace.saved_restore_generation_id is not None
+        and (destination_hash == source_hash or same_database)
+        and can_restore_to_declared_database(base_url, database)
+    )
+    if (destination_hash == source_hash or same_database) and not reset_admitted:
+        raise WorkspaceStateError(
+            "Choose a different Odoo database, or declare that this database was recreated after the saved source was captured and start a fresh restore"
+        )
+    changed = (
+        workspace.destination_odoo_connection_mode is not connection_mode
+        or workspace.destination_odoo_base_url != base_url
+        or workspace.destination_odoo_database != database
+    )
+    updated = replace(
+        workspace,
+        destination_odoo_connection_mode=connection_mode,
+        destination_odoo_base_url=base_url,
+        destination_odoo_database=database,
+        saved_restore_database_reset_admitted=reset_admitted,
+        destination_company=None if changed else workspace.destination_company,
+        destination_verified_target_hash=(
+            "" if changed else workspace.destination_verified_target_hash
+        ),
+        destination_verified_credential_binding_hash=(
+            ""
+            if changed
+            else workspace.destination_verified_credential_binding_hash
+        ),
+        destination_verified_read_principal_hash=(
+            "" if changed else workspace.destination_verified_read_principal_hash
+        ),
+        destination_verified_odoo_version=(
+            "" if changed else workspace.destination_verified_odoo_version
+        ),
+        destination_verified_at=(
+            None if changed else workspace.destination_verified_at
+        ),
+        destination_match_plan=(
+            None if changed else workspace.destination_match_plan
+        ),
+        transfer_order_plan=(
+            None if changed else workspace.transfer_order_plan
+        ),
+        transfer_review_package=(
+            None if changed else workspace.transfer_review_package
+        ),
+        transfer_review_approval=(
+            None if changed else workspace.transfer_review_approval
+        ),
+        transfer_preflight_report=(
+            None if changed else workspace.transfer_preflight_report
+        ),
+    )
+    return updated
+
+
+def verify_transfer_destination_state(
+    workspace: WorkspaceState,
+    *,
+    target_hash: str,
+    credential_binding_hash: str,
+    read_principal_hash: str,
+    odoo_version: str,
+) -> WorkspaceState:
+    """Bind read-only evidence to the existing checked destination."""
+    expected_target_hash = transfer_destination_identity_hash(workspace)
+    if not expected_target_hash or target_hash != expected_target_hash:
+        raise WorkspaceStateError(
+            "The checked Odoo destination no longer matches the saved destination"
+        )
+    if not assess_odoo_operation(odoo_version, OdooOperation.CONNECT).allowed:
+        raise WorkspaceStateError(
+            "The destination Odoo version is not supported for connection"
+        )
+    updated = replace(
+        workspace,
+        destination_verified_target_hash=target_hash,
+        destination_verified_credential_binding_hash=_required_text(
+            credential_binding_hash,
+            "Destination credential binding",
+        ),
+        destination_verified_read_principal_hash=_required_text(
+            read_principal_hash,
+            "Destination read principal",
+        ),
+        destination_verified_odoo_version=odoo_version,
+        destination_verified_at=_now(),
+    )
+    return updated
 
 
 def transfer_destination_identity_hash(workspace: WorkspaceState) -> str:

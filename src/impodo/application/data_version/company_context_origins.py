@@ -45,6 +45,12 @@ class _RelationshipProjection:
                 "Company matching source policy is unavailable"
             )
         requested = frozenset(selected)
+        # An authored group already carries the operator's exact direct
+        # relationship actions. Retain their facts once during the same
+        # bounded source scan; do not ask for a second technical field list.
+        authored = model.scope.authoring
+        if authored is not None:
+            requested |= frozenset(authored.admitted_relationship_fields(model.manifest.model))
         fields = tuple(
             (index, name, kind, related)
             for index, (name, kind, related, _) in enumerate(

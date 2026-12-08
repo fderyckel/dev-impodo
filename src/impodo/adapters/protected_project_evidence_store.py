@@ -34,6 +34,9 @@ _ARTIFACT_KINDS = frozenset(
         "odoo-company-observations",
         "odoo-company-capture-schemas",
         "odoo-company-group-drafts",
+        "odoo-company-mapping-selections",
+        "odoo-company-archive-imports",
+        "odoo-company-compiled-drafts",
         "destination-create-fields",
         "destination-identity-aliases",
         "destination-identity-alias-rules",
@@ -83,6 +86,7 @@ class ProtectedProjectEvidenceStore:
         artifact_id: str,
         logical_hash: str,
         payload: bytes,
+        publish_once: bool = False,
     ) -> StoredProjectEvidence:
         project_id = require_uuid(project_id, "project_id")
         artifact_id = require_uuid(artifact_id, "artifact_id")
@@ -99,21 +103,7 @@ class ProtectedProjectEvidenceStore:
         )
         path = self._path(storage_key)
         if path.exists():
-            existing = self.inspect(
-                project_id,
-                storage_key=storage_key,
-                logical_hash=logical_hash,
-            )
-            if self.read(
-                project_id,
-                storage_key=storage_key,
-                logical_hash=logical_hash,
-                expected_artifact_hash=existing.artifact_hash,
-            ) != payload:
-                raise MigrationCutoverError(
-                    "Stored Project evidence is inconsistent"
-                )
-            return existing
+            return self._existing_payload(project_id, storage_key, logical_hash, payload)
 
         path.parent.mkdir(parents=True, exist_ok=True)
         path.parent.chmod(0o700)
@@ -137,7 +127,16 @@ class ProtectedProjectEvidenceStore:
                 stream.flush()
                 os.fsync(stream.fileno())
             temporary.chmod(0o600)
-            temporary.replace(path)
+            if publish_once:
+                # Match the encrypted archive envelope's existing exclusive
+                # publication mechanism. Never replace the winning ciphertext
+                # at a deterministic archival scope path.
+                try:
+                    os.link(temporary, path)
+                except FileExistsError:
+                    return self._existing_payload(project_id, storage_key, logical_hash, payload)
+            else:
+                temporary.replace(path)
         finally:
             if temporary.exists():
                 temporary.unlink()
@@ -146,6 +145,15 @@ class ProtectedProjectEvidenceStore:
             size_bytes=len(encrypted),
             artifact_hash=self._hash(encrypted),
         )
+
+    def _existing_payload(
+        self, project_id: str, storage_key: str, logical_hash: str, payload: bytes,
+    ) -> StoredProjectEvidence:
+        existing = self.inspect(project_id, storage_key=storage_key, logical_hash=logical_hash)
+        if self.read(project_id, storage_key=storage_key, logical_hash=logical_hash,
+                     expected_artifact_hash=existing.artifact_hash) != payload:
+            raise MigrationCutoverError("Stored Project evidence is inconsistent")
+        return existing
 
     def storage_key(
         self,

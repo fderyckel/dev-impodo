@@ -160,6 +160,41 @@ class WorkspaceStateRepository(DuckDbRepository):
         if self.get(workspace_id).status is WorkspaceStatus.CLOSED:
             raise WorkspaceStateError("This MigrationWorkspace is closed and read-only")
 
+    def unused_capture_revision(self, workspace_id: str) -> int:
+        """Check the capture cache and durable downstream work without loading rows."""
+        database_path = self.workspace_directory(workspace_id) / "workspace-engine.duckdb"
+        if not database_path.is_file():
+            raise WorkspaceStateNotFoundError("MigrationWorkspace engine not found")
+        with self._connect(database_path) as connection:
+            self._ensure_workspace_database_schema(connection)
+            row = connection.execute(
+                """SELECT revision FROM workspace_projection_cache
+                   WHERE singleton_id = 1 AND source_mode = 'ODOO' AND status = 'REGISTERED'
+                     AND approval_status = 'NOT_STARTED'
+                     AND destination_odoo_connection_mode IS NULL
+                     AND destination_odoo_base_url = '' AND destination_odoo_database = ''
+                     AND destination_verified_target_hash = '' AND destination_verified_at IS NULL
+                     AND mapping_version IS NULL AND current_run_id IS NULL
+                     AND destination_match_plan_json IS NULL AND transfer_order_plan_json IS NULL
+                     AND transfer_review_package_json IS NULL AND transfer_review_approval_json IS NULL
+                     AND transfer_preflight_report_json IS NULL
+                     AND NOT EXISTS(SELECT 1 FROM mapping_working_draft)
+                     AND NOT EXISTS(SELECT 1 FROM mapping_revision)
+                     AND NOT EXISTS(SELECT 1 FROM mapping_mutation_receipt)
+                     AND NOT EXISTS(SELECT 1 FROM mapping_submission)
+                     AND NOT EXISTS(SELECT 1 FROM canonical_staging_run)
+                     AND NOT EXISTS(SELECT 1 FROM preparation_session)
+                     AND NOT EXISTS(SELECT 1 FROM quality_run)
+                     AND NOT EXISTS(SELECT 1 FROM normalization_run)
+                     AND NOT EXISTS(SELECT 1 FROM readiness_run)
+                     AND NOT EXISTS(SELECT 1 FROM execution_run)"""
+            ).fetchone()
+        if row is None:
+            raise WorkspaceStateError(
+                "This internal capture has authoring or execution evidence, or cannot be verified. Keep its workspace open."
+            )
+        return int(row[0])
+
     def has_audit_event(self, workspace_id: str, event_type: str) -> bool:
         """Return whether the workspace recorded the exact lifecycle event."""
 

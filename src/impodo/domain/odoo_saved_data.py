@@ -28,6 +28,7 @@ from impodo.domain.workspace.errors import WorkspaceError
 
 MAX_SAVED_ODOO_CONFIG_BYTES = 2 * 1024 * 1024
 MAX_SAVED_ODOO_MODELS = 100
+SAVED_ODOO_COMPANY_SET_KIND = "COMPANY_SET"
 _MODEL = re.compile(r"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*\Z")
 _FORBIDDEN_CONFIG_KEYS = frozenset(
     {"api_key", "password", "secret", "credentials", "access_token", "refresh_token"}
@@ -97,11 +98,12 @@ class SavedOdooSetSummary:
     source_target_hash: str
     source_company_hash: str
     imported: bool
+    company_set_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class SavedOdooDataDefinition:
-    """Keep one source database/company configuration and its current version."""
+    """Keep one source database and its singleton or explicitly tagged company set."""
 
     saved_data_id: str
     project_id: str
@@ -150,6 +152,24 @@ class SavedOdooDataDefinition:
         )
 
     @property
+    def is_company_set(self) -> bool:
+        """Recognize the explicit multi-company contract, never a singleton alias."""
+        return (
+            json.loads(self.config_json).get("capture_kind")
+            == SAVED_ODOO_COMPANY_SET_KIND
+        )
+
+    @property
+    def company_set_count(self) -> int | None:
+        """Display a value-free group summary instead of singleton actions."""
+        if not self.is_company_set:
+            return None
+        count = json.loads(self.config_json).get("company_count")
+        if type(count) is not int or count < 2:
+            raise MigrationFoundationError("Saved company set is incomplete")
+        return count
+
+    @property
     def content_hash(self) -> str:
         """Bind every stored definition value to a deterministic integrity hash."""
 
@@ -185,24 +205,7 @@ class SavedOdooDataVersion:
         require_revision(self.configuration_revision, "configuration_revision")
         require_hash(self.source_selection_hash, "source_selection_hash")
         require_aware(self.captured_at, "captured_at")
-        models = tuple(model for model, _ in self.manifest_hashes)
-        if (
-            not models
-            or len(models) > MAX_SAVED_ODOO_MODELS
-            or models != tuple(sorted(set(models)))
-            or any(_MODEL.fullmatch(model) is None for model in models)
-            or tuple(model for model, _ in self.row_counts) != models
-        ):
-            raise MigrationFoundationError(
-                "Saved Odoo version model coverage is invalid"
-            )
-        for _model, manifest_hash in self.manifest_hashes:
-            require_hash(manifest_hash, "manifest_hash")
-        if any(
-            isinstance(count, bool) or not isinstance(count, int) or count < 0
-            for _model, count in self.row_counts
-        ):
-            raise MigrationFoundationError("Saved Odoo version row counts are invalid")
+        validate_saved_model_coverage(self.manifest_hashes, self.row_counts)
 
     @property
     def content_hash(self) -> str:
@@ -210,6 +213,29 @@ class SavedOdooDataVersion:
 
         return content_hash(asdict(self))
 
+
+def validate_saved_model_coverage(
+    manifest_hashes: tuple[tuple[str, str], ...], row_counts: tuple[tuple[str, int], ...]
+) -> None:
+    """Require identical ordered model coverage for every retained evidence variant."""
+    models = tuple(model for model, _ in manifest_hashes)
+    if (
+        not models
+        or len(models) > MAX_SAVED_ODOO_MODELS
+        or models != tuple(sorted(set(models)))
+        or any(_MODEL.fullmatch(model) is None for model in models)
+        or tuple(model for model, _ in row_counts) != models
+    ):
+        raise MigrationFoundationError(
+            "Saved Odoo version model coverage is invalid"
+        )
+    for _model, manifest_hash in manifest_hashes:
+        require_hash(manifest_hash, "manifest_hash")
+    if any(
+        isinstance(count, bool) or not isinstance(count, int) or count < 0
+        for _model, count in row_counts
+    ):
+        raise MigrationFoundationError("Saved Odoo version row counts are invalid")
 
 @dataclass(frozen=True, slots=True)
 class SavedOdooRestoreBinding:

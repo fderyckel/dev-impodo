@@ -602,7 +602,10 @@ keys, field rules, and required-value providers. It contains no API key.
 | `POST /projects/{project_id}/saved-odoo-data/{saved_data_id}/restore` | Checks the destination under the selected version and policies. `Check destination` is read-only; explicitly confirmed `Restore all` can continue through checked execution and read-back. |
 | `GET /projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/compare` | Compares the saved version with its immediate predecessor when the source identity and capture coverage are comparable. It reads retained evidence only. |
 | `GET /projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/retention` | Shows recorded evidence size, direct references and exact retirement blockers. It does not change the version. |
-| `POST /projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/retire` | Requires explicit confirmation, CSRF, exact version hash, definition revision and operation identity. Retires an eligible older version without removing its files or closing its workspace. |
+| `POST /projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/close-capture` | Separately confirms ordinary lifecycle closure of a qualified unused internal refresh capture. Binds the exact version, definition revision, registry workspace revision and capture-workbench revision; leaves the saved version available. |
+| `POST /projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/retire` | Requires explicit confirmation, CSRF, exact version hash, capture workspace identity, definition revision and operation identity. Retires an eligible older version without removing its files or closing its workspace. |
+| `GET /projects/{project_id}/saved-odoo-data/{saved_data_id}/retired` | Lists bounded retired-version numbers for an authorized retention reviewer. |
+| `GET/POST /projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/cleanup-review` | Shows and explicitly records metadata-only published artifact references for the exact isolated retired capture. The command rechecks the preview hash and operation identity; all storage remains protected. |
 | `POST /projects/{project_id}/saved-odoo-data/{saved_data_id}/versions/{version_number}/download` | Exports that exact version and configuration inside a password-protected `.impodo` file. |
 | `POST /projects/{project_id}/saved-odoo-data/import` | Authenticates and validates a complete package before admitting new source ownership in the selected project. |
 
@@ -646,6 +649,53 @@ change. It admits only an isolated older version whose capture workspace is
 already closed; the latest complete version, active or additional runs, and
 shared source/restore/profile references remain protected.
 
+Before archive export, adjacent-version comparison or saved restore
+preparation reads protected artifacts, the saved-data repository records an
+immutable claim for each exact version. It admits adjacent claims together in
+one registry transaction, sharing the DataVersion write-conflict guard with
+retirement and internal capture closure. Independent readers may coexist.
+The admitted actor's exact release removes a blocker. A repeat release is
+idempotent, and elapsed time does not release an interrupted claim.
+The claim lasts across the materializing operation without holding the
+registry transaction open. A restored run's durable references continue to
+protect its version after preparation releases its claim.
+The page reports the outstanding claim count in the same reference query.
+It cannot distinguish an interrupted synchronous reader from an active reader
+by elapsed time, process restart or an empty in-memory job list.
+For local saved-data reads, [read-use recovery](../../../src/impodo/application/odoo_saved_archive_use.py)
+uses an [OS-owned lock](../../../src/impodo/adapters/saved_odoo_archive_locks.py)
+created after authorized version admission and before the exact claim group
+is registered. The registry binds the immutable file identity, content hash
+and complete claim membership in one transaction. Ordinary and group archive
+readers and adjacent-version comparisons hold the original descriptor through
+the protected reads and terminal release. The ordinary restore-preparation
+holder covers synchronous source materialization until durable run and
+restore references are stored. An authorized reviewer can attempt explicit
+recovery. Impodo must acquire the original unchanged lock exclusively,
+recheck every owner and complete claim group, and commit release and its
+audit receipts while the lock remains held. A comparison pair cannot release
+partially. Missing, replaced, locked or unproved holders stay protected.
+The [controlled recovery tests](../../../tests/integration/web/test_saved_odoo_read_use_recovery.py)
+include process death and rejection of a live holder across processes.
+Older claims without holder evidence stay protected, and releasing a restore
+preparation claim never releases existing durable restore-run references.
+This action deletes no captured records or artifacts.
+
+The retention page can offer a separate closure of an open internal refresh
+capture only for the selected source successor. It checks the exact capture
+operation, historical configuration and parent DataVersion, requires workspace
+edit authority in addition to retirement authority, and blocks ordinary
+configured sources, additional references, pending project operations and
+active workspace or saved-data jobs. A compact workspace-engine query checks
+for existing authoring, preparation, comparison and load evidence without
+materializing records. The close command rechecks the confirmed revisions,
+then uses the standard workspace lifecycle CAS and audit event inside the
+registry reference-check transaction. Closing is not retirement; the version
+remains available. Retirement requires its own fresh confirmation and
+reference check. The closure checks durable saved-data read claims, but does
+not assert universal exclusive control of every workspace worker or release
+any evidence.
+
 The immutable [retirement receipt](../../../src/impodo/domain/odoo_saved_data_retention.py) binds the selected version, evidence hash,
 operation, actor and original revision. An exact replay returns that receipt.
 The saved list, export, restore, capture replay and new DataVersion/run/workspace
@@ -656,6 +706,35 @@ to the saved versions and preserves their monotonic numbering.
 No cleanup or workspace closure is performed by retirement. Retired evidence
 remains pinned against ordinary expiration; neither the recorded capture size
 nor the receipt is evidence of reclaimed disk space.
+
+The **Review retired evidence** link opens a separate bounded metadata-only
+review of an explicitly retired singleton capture. The
+[`odoo_saved_cleanup` service](../../../src/impodo/application/odoo_saved_cleanup.py)
+requires retention-management and protected-read authority, zero outstanding
+claims, an exact immutable retirement receipt, a closed isolated root and an
+available latest version. It reconciles the frozen source-package metadata
+with the current and historical manifest references. Missing, extra,
+inconsistent or shared artifact references fail closed. The review records
+published value/origin storage references and their recorded sizes, not
+physical file integrity or complete storage inventory. A fresh exact preview
+hash, bounded registry recheck and operation identity are required to store
+the immutable [review receipt](../../../src/impodo/domain/odoo_saved_cleanup.py).
+A later changed review does not overwrite the
+historical record. No protected record bytes are opened, unpinned or deleted;
+universal worker admission, durable interruption recovery and evidence
+disposition still require qualification before any disposal executor.
+
+The current saved-data admission audit distinguishes materializing protected
+readers from ordinary registry and metadata readers:
+
+| Reader or worker | Current durable boundary | Remaining qualification before disposal |
+| --- | --- | --- |
+| Singleton package export and adjacent comparison | Independent exact saved-version read claims (two versions together for comparison), released after local artifact processing | Interrupted synchronous reader cannot be force-released without durable completion evidence. |
+| Saved restore preparation | Exact read claim before creating and binding the new run and workspace; subsequent durable run/workspace/restore references block retirement | Already admitted execution and generic workspace readers need a common worker-completion and disposal fence. |
+| Group adjacent comparison | Native group-version claims use the same registry conflict fence; a single group archive claim uses that native boundary when its export path is admitted | Group retirement is unavailable. Group reopen and other protected group reads must be fenced before any group disposal. |
+| Capture refresh and ordinary source metadata | Current source definitions, capture operations, successor Data version lineage and pending registry operations constrain retirement. Saved-version pages read catalog/selection metadata, not captured record bytes. | Live saved-action and workspace job listings are informational, not durable proof that every worker has stopped. |
+| Other admitted workspace/Data version readers | Additional run/workspace references and pending registry operations block the bounded isolated-version retirement command | Direct protected origin, snapshot, correction, preflight and preparation readers have not all been qualified under one exclusive cleanup admission protocol. |
+| Metadata-only retired evidence review | Existing immutable retirement receipt, fresh root/reference checks and exact metadata-only review receipt | No physical file inspection, full orphan/history disposition, force release or disposal authority. |
 
 ### Fresh restore ownership and field decisions
 
@@ -710,12 +789,15 @@ unscoped parent that already matches exactly one destination record. Null,
 missing, ambiguous or recursively scoped parents, and inbound links to the
 scoped model, remain blocked. This matching scope does not itself remap source
 companies; explicit reference aliases supply that separate decision. The
-[load workflow](06-load-into-odoo.md#direct-existing-parent-matching-scope)
+[load workflow](06-load-into-odoo.md#direct-parent-matching-scope)
 owns the shared portable identity, matching, execution and recovery boundary.
 
 **Use different destination values** remembers an explicit alias for an
-unscoped existing-only reference dataset with one scalar key. The shared
-matching engine validates the included source identity, target uniqueness,
+unscoped existing-only reference dataset with one scalar key or two to three
+qualified stored, searchable text or selection key components. Composite
+mappings preserve the complete ordered source and destination tuples and bind
+the form to the checked key order. The shared matching engine validates the
+included source identity, target uniqueness,
 access and non-collapsing population on every restore. This permits a saved
 `Company A` reference to use existing `Company B`, including the admitted native
 `account.account.company_ids` Many2many surface, without changing the source or
@@ -1142,6 +1224,7 @@ substeps and collapsed editors for a later permitted capture.
 - [Saved reference aliases, scoped parents, native account company membership, recovery and fresh-key rebinding](../../../tests/application/workspace/test_aliased_saved_odoo_transfer.py), [encrypted rule storage](../../../tests/integration/protected_evidence/test_destination_identity_aliases.py) and [saved-profile forms](../../../tests/integration/web/test_saved_identity_alias_choices.py) cover the bounded alias capability. Raw rules stay out of profile settings and public review evidence.
 - [Encrypted package format and rejection of malformed containers](../../../tests/integration/artifacts/test_odoo_saved_data_package.py).
 - [Independent-installation archive round trips](../../../tests/integration/web/test_saved_odoo_archive_lifecycle.py) cover Odoo 19 and 20 with local and remote source metadata, new keys, filter rebinding, no source access, retry, malformed metadata, and authorization rejection. These are controlled fixtures; they do not qualify live ORM behavior or a complete Chart of Accounts.
+- [Composed multi-company saved data browser routes](../../../tests/integration/web/test_company_saved_data_routes.py).
 - [Saved-data browser routes and destination review](../../../tests/integration/web/test_saved_odoo_data.py), [initial and repeated source capture](../../../tests/integration/web/test_saved_odoo_data_refresh_lifecycle.py), and [checked restoration through the assembled application](../../../tests/integration/web/test_saved_odoo_restore_flow.py).
 - [Assembled saved-alias restoration](../../../tests/integration/web/test_aliased_saved_restore_flow.py) runs one method with four Odoo 19/20 and local/remote cases. Each captures two models into encrypted provenance and Parquet, retains protected profile choices, disables source access, then restores and independently verifies twice through the shared execution flow and a fictional write adapter. Eight verified restores retain stable destination record IDs without duplicate creates. A repeat may reassert writes. This does not qualify live ORM behavior, independent package import or a same-endpoint database reset.
 

@@ -415,6 +415,11 @@ class OdooDatabaseBindingRepositoryTests(TestCase):
     def _downgrade_fixture_to_v4(self):
         with self.database.connect(self.database.registry_path) as connection:
             for table in (
+                "saved_odoo_read_holder",
+                "saved_odoo_cleanup_plan",
+                "saved_odoo_version_use",
+                "company_group_child_context",
+                "company_group_child_provision",
                 "company_transfer_group_revision",
                 "company_transfer_group",
                 "company_transfer_group_identity",

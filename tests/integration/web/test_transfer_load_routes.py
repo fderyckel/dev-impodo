@@ -207,6 +207,9 @@ class TransferLoadRouteTests(unittest.TestCase):
             "same-destination-secret",
             persistent=False,
         )
+        snapshot = replace(
+            snapshot, read_credential_binding_hash=credential.binding_hash
+        )
         run = ExecutionRun(
             run_id=str(uuid4()),
             workspace_id=workspace.workspace_id,

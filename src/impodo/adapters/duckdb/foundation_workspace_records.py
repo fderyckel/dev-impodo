@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from impodo.application.workspace.access import WorkspaceAccessContext
 from impodo.domain.project.foundation import (
-    MigrationConflictError,
     MigrationNotFoundError,
-    require_revision,
     require_uuid,
 )
 from impodo.domain.run.setup import MigrationRunTargetSetup
@@ -16,6 +14,7 @@ from ...domain.data_version.models import DataVersion
 from ...domain.project.models import MigrationProject
 from ...domain.run.models import MigrationRun
 from ...domain.workspace.models import MigrationWorkspace
+from .foundation_record_codecs import FoundationRecordCodecs
 from .foundation_repository_mixin import FoundationRepositoryMixin
 
 
@@ -132,6 +131,13 @@ class FoundationWorkspaceRecords(FoundationRepositoryMixin):
                    AND a.data_version_id = w.data_version_id
                    AND a.workspace_id = w.workspace_id
                  WHERE w.workspace_id = ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM company_group_child_context c
+                        WHERE c.workspace_id = w.workspace_id
+                   )
+                   AND NOT EXISTS (SELECT 1 FROM project_operation_intent i
+                                   WHERE i.kind = 'COMPANY_ARCHIVE_RESTORE_COORDINATOR'
+                                     AND i.owner_kind = 'MIGRATION_RUN' AND i.owner_id = w.migration_run_id)
                    AND (
                        w.recipe_application_id IS NULL
                        OR a.application_id IS NOT NULL
@@ -196,46 +202,10 @@ class FoundationWorkspaceRecords(FoundationRepositoryMixin):
         event_type: str,
         actor: Actor,
     ) -> MigrationWorkspace:
-        expected_revision = require_revision(expected_revision)
-        if workspace.optimistic_revision != expected_revision:
-            raise MigrationConflictError("MigrationWorkspace revision is stale")
-        new_revision = expected_revision + 1
         with self._registry_transactions.transaction() as connection:
-            updated = connection.execute(
-                """
-                UPDATE migration_workspace
-                       SET display_name = ?, state = ?, setup_state = ?,
-                       optimistic_revision = ?, updated_at = ?,
-                       setup_completed_at = ?, closed_at = ?
-                 WHERE workspace_id = ? AND optimistic_revision = ?
-                 RETURNING workspace_id
-                """,
-                [
-                    workspace.display_name,
-                    workspace.state.value,
-                    workspace.setup_state.value,
-                    new_revision,
-                    workspace.updated_at.isoformat(),
-                    self._time(workspace.setup_completed_at),
-                    self._time(workspace.closed_at),
-                    workspace.workspace_id,
-                    expected_revision,
-                ],
-            ).fetchone()
-            if updated is None:
-                raise MigrationConflictError(
-                    "MigrationWorkspace changed; reload and retry"
-                )
-            self._insert_event(
-                connection,
-                project_id=workspace.project_id,
-                aggregate_kind="MIGRATION_WORKSPACE",
-                aggregate_id=workspace.workspace_id,
-                aggregate_revision=new_revision,
-                event_type=event_type,
-                detail={},
-                actor=actor,
-                occurred_at=workspace.updated_at,
+            FoundationRecordCodecs.write_workspace_revision(
+                connection, workspace, expected_revision=expected_revision,
+                event_type=event_type, actor=actor,
             )
         return self.get_migration_workspace(workspace.workspace_id)
 

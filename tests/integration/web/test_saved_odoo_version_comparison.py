@@ -8,6 +8,11 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from impodo.adapters.duckdb.request_timing import collect_duckdb_request_timings
+from impodo.domain.odoo_saved_data_retention import (
+    SavedOdooRetirementBlocker,
+    SavedOdooVersionUseKind,
+)
+from impodo.domain.project.foundation import MigrationConflictError
 from impodo.domain.workspace.workbench import OdooConnectionMode
 from tests.integration.web import test_saved_odoo_data_refresh_lifecycle as refresh
 from tests.support import browser_scenarios
@@ -64,14 +69,61 @@ class SavedOdooVersionComparisonTests(ProjectSetupBrowserTestCase):
                 self.assertEqual(sum("FROM paired" in query for query in statements), 1)
                 print("comparison budget", timings.connection_count, timings.schema_check_count, len(statements))
                 self.assertEqual(timings.lock_retry_count, 0)
-                result = service.local_operation(lambda: compare.compare_previous(*identity, 2, actor=actor))
+                original_compare = compare.reader.compare
+                def protected_comparison(
+                    *args, original_compare=original_compare, first=first, second=second,
+                    service=service, recovery=context.saved_odoo_read_use_recovery,
+                    owner_actor=actor, identity=identity, **kwargs,
+                ):
+                    for saved_version in (first, second):
+                        self.assertIn(
+                            SavedOdooRetirementBlocker.PROTECTED_USE,
+                            service.repository.retention_impact_references(saved_version).retirement_blockers,
+                        )
+                    older, = recovery.review(*identity, 1, actor=owner_actor)
+                    newer, = recovery.review(*identity, 2, actor=owner_actor)
+                    self.assertEqual(older.claim.kind, SavedOdooVersionUseKind.COMPARISON)
+                    self.assertIsNotNone(older.holder)
+                    self.assertEqual(older.holder, newer.holder)
+                    self.assertEqual(older.claims, newer.claims)
+                    with self.assertRaises(MigrationConflictError):
+                        recovery.recover(*identity, 1, older.claim.use_id, expected_evidence_hash=older.content_hash, actor=owner_actor)
+                    with self.assertRaises(MigrationConflictError):
+                        service.repository.release_version_uses((older.claim,), actor=owner_actor.identity)
+                    return original_compare(*args, **kwargs)
+                with patch.object(compare.reader, "compare", side_effect=protected_comparison):
+                    result = service.local_operation(
+                        lambda compare=compare, identity=identity, actor=actor: compare.compare_previous(*identity, 2, actor=actor),
+                    )
                 self.assertIsNone(result.unavailable)
                 self.assertEqual([(row.added, row.changed, row.removed, row.unchanged) for row in result.models], [(1, 1, 1, 0)])
                 self.assertEqual(service.repository.get_version(*identity, 1), first)
                 self.assertEqual(service.repository.get_version(*identity, 2), second)
                 self.assertEqual(service.get(*identity, actor=actor), revision_before)
+                if major == 20 and mode is OdooConnectionMode.REMOTE:
+                    recovery = context.saved_odoo_read_use_recovery
+                    with (
+                        patch.object(service.repository, "release_version_uses", side_effect=RuntimeError("Fictional comparison interruption")),
+                        self.assertRaisesRegex(RuntimeError, "comparison interruption"),
+                    ):
+                        service.local_operation(lambda compare=compare, identity=identity, actor=actor: compare.compare_previous(*identity, 2, actor=actor))
+                    older, = recovery.review(*identity, 1, actor=actor)
+                    newer, = recovery.review(*identity, 2, actor=actor)
+                    review_url = url.removesuffix("/compare") + "/protected-reads"
+                    self.assertIn("Recover both versions", self.client.get(review_url).text)
+                    recovery.recover(*identity, 2, newer.claim.use_id, expected_evidence_hash=newer.content_hash, actor=actor)
+                    self.assertFalse(recovery.review(*identity, 1, actor=actor))
+                    self.assertFalse(recovery.review(*identity, 2, actor=actor))
+                    previous_receipt = service.repository.get_read_use(*identity, 1, older.claim.use_id)[2]
+                    current_receipt = service.repository.get_read_use(*identity, 2, newer.claim.use_id)[2]
+                    self.assertEqual(previous_receipt.recovered_at, current_receipt.recovered_at)
                 # A missing origin sidecar must not fabricate zero changes.
                 with patch.object(service.provenance, "read_current_origins", return_value=None):
                     unavailable = self.client.get(url)
                 self.assertIn("Comparison unavailable", unavailable.text)
                 self.assertIn("protected source identities are unavailable", unavailable.text)
+                for saved_version in (first, second):
+                    self.assertNotIn(
+                        SavedOdooRetirementBlocker.PROTECTED_USE,
+                        service.repository.retention_impact_references(saved_version).retirement_blockers,
+                    )

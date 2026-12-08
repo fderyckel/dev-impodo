@@ -28,7 +28,10 @@ from impodo.application.run.recipe_run_jobs import (
 from impodo.application.workspace.access import WorkspaceAccessContext
 from impodo.application.workspace.execution.job_models import LoadJob
 from impodo.application.workspace.execution.load_jobs import LoadWork
-from impodo.application.workspace.odoo_capture_jobs import OdooCaptureJob
+from impodo.application.workspace.odoo_capture_jobs import (
+    OdooCaptureJob,
+    OdooCaptureWork,
+)
 from impodo.application.workspace.preparation.job_models import (
     PreparationJob,
     PreparationWorkspace,
@@ -217,6 +220,11 @@ class OdooCaptureJobRuntime(Protocol):
         *,
         access_context: WorkspaceAccessContext,
         actor: Actor,
+    ) -> OdooCaptureJob: ...
+
+    def enqueue_group(
+        self, workspace_id: str, migration_project_name: str, work: OdooCaptureWork,
+        *, access_context: WorkspaceAccessContext,
     ) -> OdooCaptureJob: ...
 
     def get(self, workspace_id: str, job_id: str) -> OdooCaptureJob: ...

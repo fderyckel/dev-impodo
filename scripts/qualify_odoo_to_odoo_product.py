@@ -19,8 +19,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter, deque
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from shutil import rmtree
@@ -35,7 +36,12 @@ if str(ROOT) not in sys.path:
 
 from fastapi.testclient import TestClient
 
-from impodo.adapters.odoo.connectors import Json2Config, Json2ReadConnector
+from impodo.adapters.odoo.connectors import (
+    Json2Config,
+    Json2ReadConnector,
+    Json2ReadFailureDiagnostic,
+    observe_json2_read_failures,
+)
 from impodo.adapters.odoo.writer import Json2WriteExecutor
 from impodo.adapters.protected_evidence.credential_vault import MemorySecretStore
 from impodo.application.destination_matching_service import (
@@ -43,6 +49,11 @@ from impodo.application.destination_matching_service import (
     DestinationMatchKeyChoice,
 )
 from impodo.application.shared.build_contract import PROCESS_BUILD_CONTRACT
+from impodo.domain.execution.models import (
+    ExecutionRowStatus,
+    ExecutionRun,
+    ExecutionRunStatus,
+)
 from impodo.domain.execution.odoo_scope import OdooApiScope, OdooModelScope
 from impodo.domain.execution_snapshot import ExecutionSnapshot
 from impodo.domain.odoo.company import OdooCompanySelection
@@ -59,6 +70,11 @@ from impodo.domain.odoo_source_scope import (
     propose_related_odoo_data,
     related_model_can_be_selected,
 )
+from impodo.domain.reconciliation import (
+    ReconciliationRowStatus,
+    ReconciliationRun,
+    ReconciliationRunStatus,
+)
 from impodo.domain.shared.access import Capability
 from impodo.domain.shared.models import (
     TargetRecord,
@@ -66,8 +82,14 @@ from impodo.domain.shared.models import (
     target_identity_hash,
 )
 from impodo.domain.source_binding import OdooSourceBinding
-from impodo.domain.workspace.contracts import OdooSchemaCatalog, SchemaOrigin
+from impodo.domain.workspace.contracts import (
+    OdooSchemaCatalog,
+    SchemaOrigin,
+    SourceDataset,
+    SourceSelection,
+)
 from impodo.domain.workspace.destination_matching import (
+    DestinationMatchPlan,
     carry_destination_create_field_reviews,
 )
 from impodo.domain.workspace.hierarchical_transfer_identity import (
@@ -79,8 +101,21 @@ from impodo.domain.workspace.workbench import (
 )
 from impodo.web.app import create_local_app
 from impodo.web.composition.odoo_company import read_company_access
+from impodo.web.composition.page_reads import run_local_operation_sync
 from impodo.web.target_credentials import TargetCredentialRole, get_target_credential
-from scripts.qualify_row_inclusion_transfer import stop_context
+from scripts.qualify_row_inclusion_transfer import (
+    SourceConnectionQualificationError,
+    SourceMatchingQualificationError,
+    check_source_connection,
+    read_qualification_repeat_source_evidence,
+    stop_context,
+)
+from scripts.qualify_saved_odoo_product import (
+    SavedProductQualificationError,
+    qualify_saved_product,
+    require_disposable_source_control,
+    saved_failure_diagnostics,
+)
 from tests.support.browser_scenarios import (
     POST_HEADERS,
     ProjectWorkspaceBuilder,
@@ -150,6 +185,9 @@ def _post(
 
 def _fresh_match(context, workspace, selection, schema, credential):
     actor = resolve_local_actor(context)
+    approved = workspace.destination_match_plan
+    if approved is None:
+        raise QualificationError("The repeat preview lost its approved matching plan")
     choices = tuple(
         DestinationMatchKeyChoice(
             dataset_id=item.dataset_id,
@@ -158,7 +196,7 @@ def _fresh_match(context, workspace, selection, schema, credential):
             destination_handling=item.destination_handling,
             scope_fields=item.scope_fields,
         )
-        for item in workspace.destination_match_plan.model_matches
+        for item in approved.model_matches
     )
     destination = replace(
         transfer_destination_workspace(workspace),
@@ -166,20 +204,34 @@ def _fresh_match(context, workspace, selection, schema, credential):
             sorted({item.source.model for item in selection.datasets})
         ),
     )
+    def read_matching_evidence():
+        source_origins, relationship_scope = read_qualification_repeat_source_evidence(
+            context,
+            workspace.workspace_id,
+            selection,
+            actor=actor,
+        )
+        protected = None
+        if approved.create_field_evidence_id is not None:
+            access = context.workspace_access.resolve(
+                workspace.workspace_id,
+                actor=actor,
+                capability=Capability.PROTECTED_EVIDENCE_READ,
+            )
+            protected = context.destination_create_fields.read(
+                access.project_id,
+                approved,
+            )
+        return source_origins, relationship_scope, protected
+
+    source_origins, relationship_scope, protected = run_local_operation_sync(
+        read_matching_evidence,
+    )
     identity = context.read_identity_probe(
         destination,
         credential.secret,
         destination.intended_models,
     )
-    source_origins = {}
-    for dataset in selection.datasets:
-        protected = context.odoo_provenance.read_current_origins(
-            workspace.workspace_id,
-            actor=actor,
-            dataset_id=dataset.dataset_id,
-        )
-        if protected is not None:
-            source_origins[dataset.dataset_id] = protected[1]
     plan = DestinationMatchingService(context.categorical_coverage).check(
         workspace,
         selection,
@@ -191,19 +243,8 @@ def _fresh_match(context, workspace, selection, schema, credential):
         reader=context.destination_match_reader,
         recorded_by=actor.identity.display_name,
         source_origins=source_origins,
+        relationship_scope=relationship_scope,
     )
-    protected = None
-    approved = workspace.destination_match_plan
-    if approved.create_field_evidence_id is not None:
-        access = context.workspace_access.resolve(
-            workspace.workspace_id,
-            actor=actor,
-            capability=Capability.PROTECTED_EVIDENCE_READ,
-        )
-        protected = context.destination_create_fields.read(
-            access.project_id,
-            approved,
-        )
     return carry_destination_create_field_reviews(plan, approved, protected)
 
 
@@ -221,6 +262,10 @@ def _arguments() -> argparse.Namespace:
         help="Authorize the synthetic Product seed, transfer and cleanup in both disposable databases.",
     )
     parser.add_argument("--output-directory", type=Path, required=True)
+    parser.add_argument(
+        "--saved-roundtrip-source-control", type=Path,
+        help="Also qualify saved archive/import/restore with a supervisor-owned offline disposable source.",
+    )
     return parser.parse_args()
 
 
@@ -588,8 +633,92 @@ def _require_exact_create(snapshot: ExecutionSnapshot | None, fixture: ProductFi
         raise QualificationError("The final preview is outside the synthetic Product namespace")
 
 
-def _dataset_by_model(selection, selected_models: tuple[str, ...]) -> dict[str, object]:
-    result = {}
+def _require_supporting_reuse(
+    snapshot: ExecutionSnapshot, expected_by_model: Mapping[str, int],
+) -> int:
+    """Require the reviewed supporting rows to stay unchanged, never written."""
+    unchanged = Counter(
+        row.target_model for row in snapshot.rows if row.disposition == "UNCHANGED"
+    )
+    expected = sum(expected_by_model.values())
+    if (
+        unchanged != Counter(expected_by_model)
+        or snapshot.counts.get("UNCHANGED", 0) != expected
+        or len(snapshot.rows) != snapshot.write_count + expected
+    ):
+        raise QualificationError("The final preview changed the reviewed supporting reuse")
+    return expected
+
+
+def _require_verified_product_load(
+    snapshot: ExecutionSnapshot,
+    run: ExecutionRun | None,
+    reconciliation: ReconciliationRun | None,
+    load: Mapping[str, object],
+    expected_unchanged_by_model: Mapping[str, int],
+) -> int:
+    """Bind one verified create to its exact preview, journal, and read-back."""
+    expected_unchanged = _require_supporting_reuse(
+        snapshot, expected_unchanged_by_model,
+    )
+    writing = tuple(
+        row for row in snapshot.rows if row.disposition in {"CREATE", "UPDATE"}
+    )
+    if (
+        snapshot.write_count != 1 or len(writing) != 1
+        or writing[0].disposition != "CREATE" or writing[0].target_model != PRODUCT_MODEL
+        or run is None or reconciliation is None
+        or load.get("status") != "SUCCEEDED"
+        or load.get("verification_complete") is not True
+        or load.get("failure_message")
+        or run.status is not ExecutionRunStatus.COMPLETED
+        or run.committed_count != snapshot.write_count
+        or len(run.rows) != 1
+        or run.workspace_id != snapshot.workspace_id
+        or run.preflight_run_id != snapshot.preflight_run_id
+        or run.snapshot_hash != snapshot.semantic_hash
+        or run.snapshot_root_hash != snapshot.root_hash
+        or run.target_hash != snapshot.target_hash
+        or run.target_database != snapshot.target_database
+        or reconciliation.workspace_id != run.workspace_id
+        or reconciliation.execution_run_id != run.run_id
+        or reconciliation.snapshot_hash != run.snapshot_hash
+        or reconciliation.target_hash != run.target_hash
+        or reconciliation.target_database != run.target_database
+        or reconciliation.readback_scope != "FULL"
+        or reconciliation.status is not ReconciliationRunStatus.VERIFIED
+        or reconciliation.verified_write_count != snapshot.write_count
+        or reconciliation.unchanged_count != expected_unchanged
+        or reconciliation.total_count != len(snapshot.rows)
+        or reconciliation.verified_count != reconciliation.total_count
+        or reconciliation.fallout_count or reconciliation.unknown_count
+        or len(reconciliation.rows) != 1
+    ):
+        raise QualificationError("The Product load did not finish verified")
+    preview, journal, verified = writing[0], run.rows[0], reconciliation.rows[0]
+    if (
+        journal.status is not ExecutionRowStatus.COMMITTED
+        or verified.status is not ReconciliationRowStatus.VERIFIED
+        or verified.execution_status != journal.status.value
+        or journal.operation != preview.disposition
+        or verified.operation != journal.operation
+        or journal.row_id != preview.row_id or verified.row_id != journal.row_id
+        or journal.dataset != preview.dataset or verified.dataset != journal.dataset
+        or journal.source_row != preview.source_row or verified.source_row != journal.source_row
+        or journal.target_model != preview.target_model
+        or verified.target_model != journal.target_model
+        or journal.odoo_id is None or type(journal.odoo_id) is not int
+        or journal.odoo_id <= 0 or verified.odoo_id != journal.odoo_id
+        or verified.differing_fields
+    ):
+        raise QualificationError("The Product load did not verify the exact created row")
+    return journal.odoo_id
+
+
+def _dataset_by_model(
+    selection: SourceSelection, selected_models: tuple[str, ...]
+) -> dict[str, SourceDataset]:
+    result: dict[str, SourceDataset] = {}
     for dataset in selection.datasets:
         if not isinstance(dataset.source, OdooSourceBinding):
             raise QualificationError("The frozen source contains a non-Odoo table")
@@ -599,7 +728,7 @@ def _dataset_by_model(selection, selected_models: tuple[str, ...]) -> dict[str, 
     return result
 
 
-def _column_key(dataset, source_name: str) -> str:
+def _column_key(dataset: SourceDataset, source_name: str) -> str:
     column = next(
         (item for item in dataset.columns if item.source_name == source_name),
         None,
@@ -611,8 +740,100 @@ def _column_key(dataset, source_name: str) -> str:
     return column.stable_key
 
 
+def _matching_diagnostics(plan: DestinationMatchPlan) -> dict[str, object]:
+    """Retain bounded status codes, counts and technical names, never values."""
+    return {
+        "ready": plan.ready,
+        "row_inclusion_confirmed": plan.row_inclusion_confirmed,
+        "create_field_defaults_complete": plan.create_field_defaults_complete,
+        "model_count": len(plan.model_matches),
+        "models": [
+            {
+                "model": match.model,
+                "handling": match.destination_handling,
+                "source_rows": match.source_row_count,
+                "source_blank_keys": match.source_blank_row_count,
+                "source_duplicate_keys": match.source_duplicate_key_count,
+                "destination_existing": match.destination_existing_key_count,
+                "destination_create": match.destination_create_key_count,
+                "destination_duplicate_keys": match.destination_duplicate_key_count,
+                "blocking_reasons": list(match.blocking_reasons),
+                "write_blocking_reasons": list(match.write_blocking_reasons),
+            }
+            for match in plan.model_matches[:8]
+        ],
+        "relationship_count": len(plan.relationship_matches),
+        "relationships": [
+            {
+                "model": match.model,
+                "field": match.field_name,
+                "related_model": match.related_model,
+                "required": match.required,
+                "source_evidence_available": match.source_evidence_available,
+                "source_owners": match.source_owner_count,
+                "source_links": match.source_link_count,
+                "source_blank_owners": match.source_blank_owner_count,
+                "destination_reused_links": match.destination_reused_link_count,
+                "incoming_links": match.incoming_link_count,
+                "missing_related_records": match.missing_related_record_count,
+                "ambiguous_destination_links": match.ambiguous_destination_link_count,
+                "blocking_reasons": list(match.blocking_reasons),
+            }
+            for match in plan.relationship_matches[:128]
+        ],
+        "create_field_decision_count": len(plan.create_field_decisions),
+        "pending_create_field_decision_count": len(plan.pending_create_field_decisions),
+        "create_field_decisions": [
+            {
+                "model": decision.model,
+                "field": decision.field_name,
+                "provider": decision.provider_kind,
+                "decision": decision.decision_kind,
+                "reviewed": decision.reviewed,
+            }
+            for decision in plan.create_field_decisions[:128]
+        ],
+    }
+
+
+def _require_matching_ready(plan: DestinationMatchPlan) -> None:
+    by_model = {item.model: item for item in plan.model_matches}
+    blocking = sorted(
+        {reason for item in plan.model_matches for reason in item.blocking_reasons}
+        | {reason for item in plan.relationship_matches for reason in item.blocking_reasons}
+        | set(by_model[PRODUCT_MODEL].write_blocking_reasons)
+    )
+    if not plan.ready or blocking:
+        raise QualificationError(
+            "Destination Product matching remained blocked"
+            + (f": {','.join(blocking)}" if blocking else "")
+        )
+
+
+def _require_repeat_matching_ready(plan: DestinationMatchPlan) -> None:
+    by_model = {item.model: item for item in plan.model_matches}
+    if by_model[PRODUCT_MODEL].destination_create_key_count != 0:
+        raise QualificationError("The repeat preview proposed a duplicate Product")
+    if by_model[PRODUCT_MODEL].destination_existing_key_count != 1:
+        raise QualificationError("The repeat preview did not find the Product")
+    _require_matching_ready(plan)
+
+
 def qualify(args: argparse.Namespace) -> dict[str, object]:
+    """Keep bounded, value-free native read diagnostics when a trial fails."""
+    failures: deque[Json2ReadFailureDiagnostic] = deque(maxlen=20)
+    with observe_json2_read_failures(failures.append):
+        result = _qualify(args)
+    if result.get("status") != "PASSED":
+        result["json2_read_failures"] = [asdict(failure) for failure in failures]
+    return result
+
+
+def _qualify(args: argparse.Namespace) -> dict[str, object]:
     targets = _qualification_targets(args)
+    saved_control = getattr(args, "saved_roundtrip_source_control", None)
+    if saved_control is not None:
+        require_disposable_source_control(targets, saved_control)
     support_models = (*SUPPORT_MODELS, "res.company") if args.odoo_major == 20 else SUPPORT_MODELS
     selected_models = (PRODUCT_MODEL, *support_models)
     fixture = _new_fixture(targets)
@@ -696,13 +917,11 @@ def qualify(args: argparse.Namespace) -> dict[str, object]:
             raise QualificationError("Impodo launch authentication failed")
         csrf_token = _csrf(client.get("/projects").text)
 
+        phase = "source_connection"
+        check_source_connection(client, csrf_token, context, workspace_id, source)
+        evidence["source_connection_reviewed"] = True
+
         phase = "source_schema"
-        _post(
-            client,
-            csrf_token,
-            f"/workspaces/{workspace_id}/sources/odoo-read-credential",
-            {"read_api_key": source.api_key},
-        )
         _post(client, csrf_token, f"/workspaces/{workspace_id}/schema/models/refresh", {})
         _post(
             client,
@@ -875,15 +1094,19 @@ def qualify(args: argparse.Namespace) -> dict[str, object]:
             },
         )
         current = context.queries.get(workspace_id)
-        pending = current.destination_match_plan.pending_create_field_decisions
+        plan = current.destination_match_plan
+        if plan is None:
+            raise QualificationError("The destination matching plan was not saved")
+        pending = plan.pending_create_field_decisions
         if pending:
+            evidence["destination_matching_before_defaults"] = _matching_diagnostics(plan)
             _post(
                 client,
                 csrf_token,
                 f"/workspaces/{workspace_id}/destination-matching/defaults",
                 {
                     "revision": str(current.revision),
-                    "match_plan_hash": current.destination_match_plan.content_hash,
+                    "match_plan_hash": plan.content_hash,
                     "default_field": [
                         f"{item.model}::{item.field_name}" for item in pending
                     ],
@@ -891,6 +1114,9 @@ def qualify(args: argparse.Namespace) -> dict[str, object]:
             )
             current = context.queries.get(workspace_id)
         plan = current.destination_match_plan
+        if plan is None:
+            raise QualificationError("The reviewed destination matching plan was not saved")
+        evidence["destination_matching"] = _matching_diagnostics(plan)
         by_model = {item.model: item for item in plan.model_matches}
         if any(by_model[model].destination_duplicate_key_count for model in selected_models):
             raise QualificationError("A destination supporting identity is ambiguous")
@@ -898,23 +1124,7 @@ def qualify(args: argparse.Namespace) -> dict[str, object]:
             raise QualificationError("The destination did not propose one Product create")
         if any(by_model[model].destination_create_key_count for model in support_models):
             raise QualificationError("A required supporting record is missing in the destination")
-        if (
-            not plan.ready
-            or any(item.blocking_reasons for item in plan.model_matches)
-            or by_model[PRODUCT_MODEL].write_blocking_reasons
-        ):
-            blocking = sorted(
-                {
-                    reason
-                    for item in plan.model_matches
-                    for reason in item.blocking_reasons
-                }
-                | set(by_model[PRODUCT_MODEL].write_blocking_reasons)
-            )
-            raise QualificationError(
-                "Destination Product matching remained blocked"
-                + (f": {','.join(blocking)}" if blocking else "")
-            )
+        _require_matching_ready(plan)
         if any(
             not item.source_evidence_available
             or item.missing_related_record_count
@@ -992,6 +1202,11 @@ def qualify(args: argparse.Namespace) -> dict[str, object]:
             current, selection, schema
         )
         _require_exact_create(snapshot, fixture, destination_hash)
+        expected_unchanged_by_model = {
+            model: by_model[model].destination_existing_key_count
+            for model in support_models
+        }
+        _require_supporting_reuse(snapshot, expected_unchanged_by_model)
         if snapshot.target_odoo_version != targets.destination_version:
             raise QualificationError("The reviewed destination version changed during qualification")
         if _fixture_records(destination_reader, fixture):
@@ -1019,17 +1234,10 @@ def qualify(args: argparse.Namespace) -> dict[str, object]:
             and row.operation == "CREATE"
             and row.odoo_id is not None
         )
-        if len(journal_ids) != 1:
-            raise QualificationError(
-                "The Product load journal did not retain one exact created ID"
-            )
-        destination_id = journal_ids[0]
-        _require_fixture_shape(destination_reader, fixture, destination_id,
-                               fixture.destination_category_id, fixture.destination_uom_id)
         reconciliation = context.reconciliation.current(workspace_id)
         evidence["load"] = {
             "status": load.get("status"),
-            "writes": 1,
+            "writes": run.committed_count if run is not None else None,
             "journaled_product_ids": len(journal_ids),
             "verification_complete": bool(load.get("verification_complete")),
             "failure_reported": bool(load.get("failure_message")),
@@ -1037,17 +1245,18 @@ def qualify(args: argparse.Namespace) -> dict[str, object]:
             "reconciliation": {
                 "status": reconciliation.status.value,
                 "verified": reconciliation.verified_count,
+                "verified_writes": reconciliation.verified_write_count,
+                "unchanged": reconciliation.unchanged_count,
+                "total": reconciliation.total_count,
                 "fallout": reconciliation.fallout_count,
                 "unknown": reconciliation.unknown_count,
             } if reconciliation is not None else None,
         }
-        if (
-            load.get("status") != "SUCCEEDED" or not load.get("verification_complete")
-            or run is None or run.committed_count != 1
-            or reconciliation is None or reconciliation.verified_count != 1
-            or reconciliation.fallout_count or reconciliation.unknown_count
-        ):
-            raise QualificationError("The Product load did not finish verified")
+        destination_id = _require_verified_product_load(
+            snapshot, run, reconciliation, load, expected_unchanged_by_model,
+        )
+        _require_fixture_shape(destination_reader, fixture, destination_id,
+                               fixture.destination_category_id, fixture.destination_uom_id)
 
         phase = "repeat_preview"
         current = context.queries.get(workspace_id)
@@ -1059,11 +1268,8 @@ def qualify(args: argparse.Namespace) -> dict[str, object]:
         if credential is None:
             raise QualificationError("The destination credential disappeared")
         repeat = _fresh_match(context, current, selection, schema, credential)
-        repeat_by_model = {item.model: item for item in repeat.model_matches}
-        if repeat_by_model[PRODUCT_MODEL].destination_create_key_count != 0:
-            raise QualificationError("The repeat preview proposed a duplicate Product")
-        if repeat_by_model[PRODUCT_MODEL].destination_existing_key_count != 1:
-            raise QualificationError("The repeat preview did not find the Product")
+        evidence["repeat_destination_matching"] = _matching_diagnostics(repeat)
+        _require_repeat_matching_ready(repeat)
         evidence["repeat_match"] = {
             "product_existing": 1,
             "product_create": 0,
@@ -1071,12 +1277,45 @@ def qualify(args: argparse.Namespace) -> dict[str, object]:
         _require_fixture_shape(source_reader, fixture, source_id,
                                fixture.source_category_id, fixture.source_uom_id)
         evidence["source_fixture_unchanged"] = True
+        evidence["ordinary_transfer_verified"] = True
+        if saved_control is not None:
+            phase = "saved_roundtrip"
+            previous_destination_id = destination_id
+            destination_id = None
+
+            def verify_restored_product() -> int:
+                rows = _fixture_records(destination_reader, fixture)
+                if len(rows) != 1:
+                    raise QualificationError("The saved restore did not retain one synthetic Product")
+                restored_id = rows[0].odoo_id
+                _require_fixture_shape(
+                    destination_reader, fixture, restored_id,
+                    fixture.destination_category_id, fixture.destination_uom_id,
+                )
+                return restored_id
+
+            saved_evidence: dict[str, object] = {}
+            evidence["saved_roundtrip"] = saved_evidence
+            destination_id = qualify_saved_product(
+                context, workspace_id=workspace_id, targets=targets,
+                fixture=fixture, expected_rows={model: dataset.row_count for model, dataset in datasets.items()},
+                root=trial, control=saved_control,
+                remove_previous_product=lambda: _cleanup(destination, fixture, previous_destination_id),
+                verify_destination=verify_restored_product, evidence=saved_evidence,
+            )
+            _require_fixture_shape(
+                source_reader, fixture, source_id,
+                fixture.source_category_id, fixture.source_uom_id,
+            )
+            saved_evidence["source_fixture_unchanged"] = True
         evidence["status"] = "PASSED"
     except Exception as error:  # noqa: BLE001 - Private runner failures must enter exact cleanup without printing arbitrary exception text.
         evidence["status"] = "FAILED"
         evidence["phase"] = phase
         evidence["error_type"] = type(error).__name__
-        if isinstance(error, QualificationError):
+        if phase == "saved_roundtrip":
+            evidence["saved_failure"] = saved_failure_diagnostics(error)
+        if isinstance(error, (QualificationError, SourceConnectionQualificationError, SourceMatchingQualificationError, SavedProductQualificationError)):
             evidence["error_detail"] = str(error)
     finally:
         workers_stopped = False
@@ -1124,7 +1363,7 @@ def main() -> int:
             "error_type": type(error).__name__,
             "completed_at": datetime.now(UTC).isoformat(),
         }
-        if isinstance(error, QualificationError):
+        if isinstance(error, (QualificationError, SavedProductQualificationError)):
             result["error_detail"] = str(error)
     result_path.write_text(
         json.dumps(result, sort_keys=True, indent=2) + "\n",

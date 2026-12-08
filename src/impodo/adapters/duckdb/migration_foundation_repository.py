@@ -8,6 +8,8 @@ from impodo.application.data_version.source_packages import (
 )
 
 from .foundation_company_acceptance import FoundationCompanyAcceptanceCommands
+from .foundation_company_archive_coordinator import FoundationCompanyArchiveCoordinator
+from .foundation_company_archive_import import FoundationCompanyArchiveImports
 from .foundation_data_version_commands import FoundationDataVersionCommands
 from .foundation_data_version_records import FoundationDataVersionRecords
 from .foundation_migration_run_commands import FoundationMigrationRunCommands
@@ -32,6 +34,8 @@ class MigrationFoundationRepository(
     FoundationWorkspaceRecords,
     FoundationDataVersionCommands,
     FoundationCompanyAcceptanceCommands,
+    FoundationCompanyArchiveImports,
+    FoundationCompanyArchiveCoordinator,
     FoundationMigrationRunCommands,
     FoundationWorkspaceCommands,
     FoundationOperationIntents,

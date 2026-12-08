@@ -145,12 +145,14 @@ stages:
     developer_doc: docs/developer/workflow/01-source-data.md
     router_modules:
       - src/impodo/web/routers/sources.py
+      - src/impodo/web/routers/company_source.py
       - src/impodo/web/routers/derived_entities.py
     templates:
       - src/impodo/web/templates/workspace_sources.html
       - src/impodo/web/templates/workspace_datasets.html
       - src/impodo/web/templates/workspace_derived_entities.html
       - src/impodo/web/templates/workspace_odoo_capture_selection.html
+      - src/impodo/web/templates/workspace_company_source.html
       - src/impodo/web/templates/workspace_odoo_capture_progress.html
     code_references:
       - src/impodo/application/source_workspace_service.py::SourceWorkspaceService
@@ -438,6 +440,11 @@ stages:
       - src/impodo/web/routers/saved_odoo_data.py
     templates:
       - src/impodo/web/templates/workspace_schema.html
+      - src/impodo/web/templates/saved_odoo_data/protected_reads.html
+      - src/impodo/web/templates/saved_odoo_data/cleanup_review.html
+      - src/impodo/web/templates/saved_odoo_data/comparison.html
+      - src/impodo/web/templates/saved_odoo_data/retention.html
+      - src/impodo/web/templates/saved_odoo_data/retired.html
     code_references:
       - src/impodo/web/presenters/schema_journey.py::resolve_schema_journey
       - src/impodo/application/schema_workspace_service.py::SchemaWorkspaceService
@@ -476,8 +483,16 @@ stages:
       - src/impodo/web/routers/saved_odoo_data.py::build_saved_odoo_data_router
       - src/impodo/application/odoo_saved_data_comparison.py::SavedOdooVersionComparisonService
       - src/impodo/application/odoo_saved_data_retention.py::saved_version_retention_impact
+      - src/impodo/application/odoo_saved_data_retention.py::close_saved_internal_capture
       - src/impodo/application/odoo_saved_data_retention.py::retire_saved_version
       - src/impodo/domain/odoo_saved_data_retention.py::SavedOdooVersionRetirement
+      - src/impodo/domain/odoo_saved_data_retention.py::SavedOdooVersionUse
+      - src/impodo/application/odoo_saved_archive_use.py::SavedOdooReadUseRecoveryService
+      - src/impodo/adapters/saved_odoo_archive_locks.py::LocalSavedOdooReadLocks
+      - src/impodo/domain/odoo_saved_data_retention.py::SavedOdooReadUseRecovery
+      - src/impodo/application/odoo_saved_cleanup.py::preview_retired_cleanup
+      - src/impodo/application/odoo_saved_cleanup.py::record_retired_cleanup_plan
+      - src/impodo/domain/odoo_saved_cleanup.py::SavedOdooCleanupPlan
       - src/impodo/web/composition/saved_odoo_data.py::saved_capture_access
       - src/impodo/web/composition/saved_odoo_restore.py::restore_saved_odoo_data
       - src/impodo/domain/odoo_saved_data.py::saved_identity_alias_rule_owner
@@ -565,7 +580,9 @@ stages:
       - tests/integration/web/test_transfer_matching_scope_choices.py
       - tests/integration/artifacts/test_odoo_saved_data_package.py
       - tests/integration/web/test_saved_odoo_archive_lifecycle.py
+      - tests/integration/web/test_saved_odoo_read_use_recovery.py
       - tests/integration/web/test_saved_odoo_data.py
+      - tests/integration/web/test_company_saved_data_routes.py
       - tests/integration/web/test_saved_odoo_data_refresh_lifecycle.py
       - tests/integration/web/test_saved_odoo_version_comparison.py
       - tests/integration/web/test_saved_odoo_version_retention.py
@@ -1199,6 +1216,7 @@ stages:
       - src/impodo/web/routers/continuation.py
       - src/impodo/web/routers/corrections.py
       - src/impodo/web/routers/transfer_destination.py
+      - src/impodo/web/routers/company_archive_destination.py
       - src/impodo/web/routers/destination_matching.py
       - src/impodo/web/routers/transfer_order.py
       - src/impodo/web/routers/transfer_review.py
@@ -1214,6 +1232,10 @@ stages:
       - src/impodo/web/templates/workspace_correction.html
       - src/impodo/web/templates/workspace_correction_progress.html
       - src/impodo/web/templates/workspace_transfer_destination.html
+      - src/impodo/web/templates/project_archive_destination.html
+      - src/impodo/web/templates/transfer/company_destination.html
+      - src/impodo/web/templates/transfer/company_group_matching.html
+      - src/impodo/web/templates/transfer/company_group_matching_progress.html
       - src/impodo/web/templates/workspace_destination_matching.html
       - src/impodo/web/templates/workspace_transfer_row_review.html
       - src/impodo/web/templates/workspace_transfer_order.html
@@ -1329,6 +1351,9 @@ stages:
       - src/impodo/application/transfer_preflight_service.py::TransferPreflightService
       - src/impodo/application/transfer_execution_service.py::TransferExecutionService
       - src/impodo/application/transfer_execution_service.py::TransferExecutionService.resume
+      - src/impodo/web/composition/transfer_recovery_review.py::confirm_transfer_recovery
+      - src/impodo/application/workspace/execution/transfer_recovery_review.py::require_confirmed_replacement_recovery
+      - src/impodo/domain/execution/transfer_recovery.py::TransferRecoveryConfirmation
       - src/impodo/application/transfer_execution_service.py::compile_transfer_execution_snapshot
       - src/impodo/application/workspace/execution/service.py::ExecutionService.execute_transfer
       - src/impodo/application/workspace/execution/service.py::ExecutionService.current_transfer_run
@@ -1460,6 +1485,7 @@ stages:
       - tests/integration/odoo/test_row_transfer_qualification.py
       - tests/integration/odoo/test_row_recipe_qualification.py
       - tests/integration/web/test_transfer_load_routes.py
+      - tests/integration/web/test_transfer_recovery_key_check_route.py
       - tests/integration/web/test_scoped_transfer_load.py
       - tests/integration/duckdb/test_transfer_order_persistence.py
     contracts:

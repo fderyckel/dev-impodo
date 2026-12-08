@@ -29,11 +29,13 @@ from impodo.domain.odoo.company_scoped_capture import (
 )
 from impodo.domain.odoo.company_transfer import OdooCompanyValueScope
 from impodo.domain.odoo.source_company_scope import OdooSourceCompanyScope
+from impodo.domain.odoo_capture import MAX_ODOO_CAPTURE_ROOT_DATASETS
 from impodo.domain.odoo_database_binding import OdooDatabaseBinding
 from impodo.domain.odoo_source_capture import (
     CancellationProbe,
     CaptureScalar,
     OdooCapturePage,
+    OdooSourceCaptureConfigurationError,
     OdooSourceCaptureConsistencyError,
     OdooSourceCaptureLimitError,
     OdooSourceCaptureRequest,
@@ -97,30 +99,71 @@ class CompanyScopedCaptureService:
         actor: Actor,
         cancellation: CancellationProbe | None = None,
     ) -> OdooCompanyScopedCapturePlan:
-        """Qualify every exact context against the saved draft, without reading values."""
+        """Qualify one model through the shared model-set admission."""
+        return self.prepare_many(
+            binding, gateway, selections=(selection,),
+            expected_package_revision=expected_package_revision, actor=actor,
+            cancellation=cancellation,
+        )[0]
+
+    def prepare_many(
+        self,
+        binding: OdooDatabaseBinding,
+        gateway: CompanyScopedCaptureGateway,
+        *,
+        selections: tuple[OdooCompanyCaptureSelection, ...] | None,
+        expected_package_revision: int,
+        actor: Actor,
+        cancellation: CancellationProbe | None = None,
+        source_authority_hash: str | None = None,
+        expected_reviewed_selection_hash: str | None = None,
+    ) -> tuple[OdooCompanyScopedCapturePlan, ...]:
+        """Qualify a bounded distinct model set under one exact scope review."""
+        if selections is not None and (
+            not selections
+            or len(selections) > MAX_ODOO_CAPTURE_ROOT_DATASETS
+            or len({selection.model for selection in selections}) != len(selections)
+        ):
+            raise OdooSourceCaptureConfigurationError("Choose a bounded set of distinct company capture models.")
         require_not_cancelled(cancellation)
         admission = self._scopes.admit_capture(
-            binding,
-            expected_package_revision=expected_package_revision,
-            actor=actor,
+            binding, expected_package_revision=expected_package_revision, actor=actor,
         )
         scope = admission.scope
+        if scope.authoring is not None:
+            scope.authoring.require_authority(source_authority_hash)
+            if (
+                selections is not None
+                or expected_reviewed_selection_hash != scope.authoring.selection_set_hash
+            ):
+                raise OdooSourceCaptureConfigurationError("Review the exact saved company model set before preparing it.")
+            selections = tuple(OdooCompanyCaptureSelection(
+                model=item.model,
+                field_names=tuple(field.name for field in item.projection),
+                relationship_names=tuple(field.name for field in item.relationship_projection),
+            ) for item in scope.authoring.models)
+        elif selections is None or expected_reviewed_selection_hash is not None:
+            raise OdooSourceCaptureConfigurationError("Save the exact reviewed source company choices first.")
         gateway.recheck_scope(scope, cancellation=cancellation)
-        spec, proofs, _ = _probe_contexts(gateway, scope, selection, cancellation)
-        plan = OdooCompanyScopedCapturePlan(
-            scope.data_version_id,
-            scope.content_hash,
-            admission.package_revision,
-            scope.choice.selected.odoo_major,
-            selection,
-            spec,
-            proofs,
-        )
-        plan.require_scope(scope)
+        plans = []
+        for selection in selections:
+            require_not_cancelled(cancellation)
+            spec, proofs, _ = _probe_contexts(gateway, scope, selection, cancellation)
+            plan = OdooCompanyScopedCapturePlan(
+                scope.data_version_id,
+                scope.content_hash,
+                admission.package_revision,
+                scope.choice.selected.odoo_major,
+                selection,
+                spec,
+                proofs,
+            )
+            plan.require_scope(scope)
+            plans.append(plan)
         gateway.recheck_scope(scope, cancellation=cancellation)
         self._scopes.assert_capture_current(binding, admission, actor=actor)
         require_not_cancelled(cancellation)
-        return plan
+        return tuple(plans)
 
     def capture(
         self,
@@ -131,11 +174,14 @@ class CompanyScopedCaptureService:
         actor: Actor,
         cancellation: CancellationProbe | None = None,
         admission: OdooCompanyCaptureAdmission | None = None,
+        source_authority_hash: str | None = None,
     ) -> OdooCompanyScopedCapture:
         """Count first, capture once per context, and independently re-read all facts."""
         require_not_cancelled(cancellation)
         admission = self._admit_plan(binding, plan, actor, admission)
         scope = admission.scope
+        if scope.authoring is not None:
+            scope.authoring.require_authority(source_authority_hash)
         plan.require_scope(scope)
         gateway.recheck_scope(scope, cancellation=cancellation)
         schema = _require_proofs(gateway, scope, plan, cancellation)
@@ -220,11 +266,14 @@ class CompanyScopedCaptureService:
         actor: Actor,
         cancellation: CancellationProbe | None = None,
         admission: OdooCompanyCaptureAdmission | None = None,
+        source_authority_hash: str | None = None,
     ) -> None:
         """Recheck a candidate after other models have been read, without retaining rows."""
         require_not_cancelled(cancellation)
         admission = self._admit_plan(binding, plan, actor, admission)
         scope = admission.scope
+        if scope.authoring is not None:
+            scope.authoring.require_authority(source_authority_hash)
         plan.require_scope(scope)
         gateway.recheck_scope(scope, cancellation=cancellation)
         _require_proofs(gateway, scope, plan, cancellation)

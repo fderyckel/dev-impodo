@@ -15,6 +15,10 @@
     {% endif %}
   </div>
 
+  {% if definition and definition.latest_version %}
+    <p><a href="/projects/{{ project.project_id }}/saved-odoo-data/{{ definition.saved_data_id }}/retired">Review retired evidence</a></p>
+  {% endif %}
+
   {% if versions %}
     <div class="table-scroll">
       <table class="data-table">

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -10,6 +11,9 @@ from pathlib import Path
 from impodo.application.data_version.company_acceptance_receipt import (
     MULTI_COMPANY_ACCEPTED_SOURCE_MESSAGE,
     CompanySourceAcceptanceReceipt,
+)
+from impodo.application.data_version.company_projection_admission import (
+    AcceptedArchiveCompanyProjectionAdmission,
 )
 from impodo.application.data_version.source_packages import (
     DataVersionSourcePackage,
@@ -20,6 +24,7 @@ from impodo.application.data_version.source_packages import (
 from impodo.application.odoo_database_binding_ports import OdooDatabaseBindingRepository
 from impodo.application.odoo_saved_data_ports import SavedOdooDataRepository
 from impodo.domain.data_version.models import DataVersionState
+from impodo.domain.odoo.company import OdooCompanySelection
 from impodo.domain.odoo_database_binding import (
     OdooDatabaseBinding,
     OdooDatabaseBindingRole,
@@ -30,6 +35,7 @@ from impodo.domain.project.foundation import (
     MigrationOperationState,
     utc_now,
 )
+from impodo.domain.run.models import MigrationRunPurpose, MigrationRunState
 from impodo.domain.run.setup import MigrationRunTargetSetup
 from impodo.domain.shared.access import Actor
 from impodo.domain.workspace.workbench import (
@@ -41,7 +47,9 @@ from impodo.domain.workspace.workbench import (
     WorkspaceStateError,
     WorkspaceStateNotFoundError,
     WorkspaceStatus,
+    configure_transfer_destination_state,
     transfer_destination_matches_source,
+    verify_transfer_destination_state,
 )
 
 from ...domain.workspace.models import (
@@ -106,9 +114,24 @@ class MigrationWorkspaceStateRepository(WorkspaceStateRepository):
             if target is not None and target.company_workspace_id is not None
             else None
         )
+        self._initialize_workbench_store(workspace, company, actor=actor, group_child=False)
+
+    def initialize_group_child_workbench(self, workspace: WorkspaceState, *, actor: Actor,
+                                         require_admission: Callable[[], None]) -> None:
+        """Materialize only a journal-owned child after its exact registry CAS."""
+        require_admission()
+        child = self.foundation.get_migration_workspace(workspace.workspace_id)
+        if child.state is not MigrationWorkspaceState.OPEN or workspace.odoo_company is None:
+            raise WorkspaceStateError("Company execution child workspace changed")
+        self._initialize_workbench_store(workspace, workspace.odoo_company, actor=actor, group_child=True)
+
+    def _initialize_workbench_store(self, workspace: WorkspaceState, company: OdooCompanySelection | None,
+                                    *, actor: Actor, group_child: bool) -> None:
         directory = self.workspace_directory(workspace.workspace_id)
         database_path = directory / "workspace-engine.duckdb"
         if database_path.is_file():
+            if group_child:
+                raise MigrationConflictError("Company child journal already exists; verify its original outcome")
             current = self.get(workspace.workspace_id)
             if current != workspace:
                 raise MigrationConflictError(
@@ -167,6 +190,196 @@ class MigrationWorkspaceStateRepository(WorkspaceStateRepository):
             workspace_id, accepted_receipt=accepted_receipt, verified_binding=verified_binding,
         )[0]
 
+    def get_company_destination_setup_state(
+        self, workspace_id: str, *, accepted_receipt: CompanySourceAcceptanceReceipt,
+    ) -> WorkspaceState:
+        """Read a fresh accepted capture only for its initial group destination setup."""
+        if workspace_id != accepted_receipt.source_workspace_id:
+            raise MigrationConflictError("The group destination setup must own the accepted source workspace")
+        return self._get_with_source_package(
+            workspace_id, accepted_receipt=accepted_receipt, group_setup=True,
+        )[0]
+
+    def get_company_destination_status_state(
+        self, workspace_id: str, *, accepted_receipt: CompanySourceAcceptanceReceipt,
+    ) -> WorkspaceState:
+        """Read the accepted source's separate destination, without granting authority."""
+        if workspace_id != accepted_receipt.source_workspace_id:
+            raise MigrationConflictError("The group destination belongs to another source workspace")
+        return self._get_with_source_package(
+            workspace_id, accepted_receipt=accepted_receipt, group_status=True,
+        )[0]
+
+    def get_company_source_restart_state(
+        self, workspace_id: str, *, accepted_receipt: CompanySourceAcceptanceReceipt,
+    ) -> WorkspaceState:
+        """Read the exact authored group source settings for a fresh draft only."""
+        if workspace_id != accepted_receipt.source_workspace_id:
+            raise MigrationConflictError("The saved company source belongs to another workspace")
+        state = self.get_company_destination_status_state(workspace_id, accepted_receipt=accepted_receipt)
+        if (
+            state.source_mode is not SourceMode.ODOO
+            or not state.odoo_base_url or not state.odoo_database
+            or database_scope_hash(state.odoo_base_url, state.odoo_database) != accepted_receipt.database_scope_hash
+        ):
+            raise MigrationConflictError("The retained company source target changed")
+        return state
+
+    def save_company_destination_setup(
+        self,
+        workspace_id: str,
+        *,
+        accepted_receipt: CompanySourceAcceptanceReceipt,
+        verified_binding: OdooDatabaseBinding,
+        expected_revision: int,
+        odoo_connection_mode: str,
+        odoo_base_url: str,
+        odoo_database: str,
+        target_hash: str,
+        credential_binding_hash: str,
+        read_principal_hash: str,
+        odoo_version: str,
+        actor: Actor,
+    ) -> WorkspaceState:
+        """Publish only checked initial destination evidence, not ordinary authoring state."""
+        current = self.get_company_destination_setup_state(
+            workspace_id, accepted_receipt=accepted_receipt,
+        )
+        if current.revision != expected_revision:
+            raise MigrationConflictError("The company destination setup changed; reload it")
+        return self._publish_company_destination_setup(
+            current,
+            project_id=accepted_receipt.project_id,
+            organization_id=accepted_receipt.organization_id,
+            historical_database_scope_hash=accepted_receipt.database_scope_hash,
+            verified_binding=verified_binding,
+            odoo_connection_mode=odoo_connection_mode, odoo_base_url=odoo_base_url,
+            odoo_database=odoo_database, target_hash=target_hash,
+            credential_binding_hash=credential_binding_hash, read_principal_hash=read_principal_hash,
+            odoo_version=odoo_version, actor=actor,
+        )
+
+    def get_archive_company_destination_state(
+        self, accepted: AcceptedArchiveCompanyProjectionAdmission, *, for_setup: bool,
+    ) -> WorkspaceState:
+        """Read only the explicit archive-owned local coordinator, never a source binding."""
+        coordinator = self.foundation.require_archive_restore_coordinator(accepted.receipt)
+        if coordinator != accepted.coordinator:
+            raise MigrationConflictError("The archive restore coordinator changed")
+        workspace_id = coordinator.workspace_id
+        database_path = self.workspace_directory(workspace_id) / "workspace-engine.duckdb"
+        if not database_path.is_file():
+            # There is no source capture workbench in an independent archive.
+            # Model only the accepted local preparation; initialize explicitly
+            # after a successful checked destination, not on a page read.
+            project = self.foundation.get_project(accepted.receipt.project_id)
+            return WorkspaceState(
+                workspace_id, "Multi-company archive restore", project.source_system_identity,
+                source_mode=SourceMode.ODOO,
+                data_classification=DataClassification(project.data_classification.value),
+                retention_days=project.retention_days,
+                status=WorkspaceStatus.REGISTERED, created_at=coordinator.created_at,
+                updated_at=coordinator.created_at, registered_at=coordinator.created_at,
+            )
+        current = self._get_workspace_unresolved(workspace_id, include_source_files=False)
+        if (
+            current.workspace_id != workspace_id
+            or current.status is not WorkspaceStatus.REGISTERED
+            or current.source_mode is not SourceMode.ODOO
+            or current.odoo_connection_mode is not None
+            or current.odoo_base_url or current.odoo_database or current.odoo_company is not None
+            or current.source_database_binding is not None
+            or current.registered_at != coordinator.created_at
+            or any(item is not None for item in (
+                current.destination_match_plan, current.transfer_order_plan,
+                current.transfer_review_package, current.transfer_review_approval,
+                current.transfer_preflight_report,
+            ))
+            or (for_setup and self.unused_capture_revision(workspace_id) != current.revision)
+        ):
+            raise MigrationConflictError("The archive restore coordinator is not available for destination setup")
+        return current
+
+    def initialize_archive_company_destination_state(
+        self, accepted: AcceptedArchiveCompanyProjectionAdmission, *,
+        expected: WorkspaceState, actor: Actor,
+    ) -> None:
+        """Initialize exact archive-only local state before storing destination evidence."""
+        current = self.get_archive_company_destination_state(accepted, for_setup=True)
+        if current != expected:
+            raise MigrationConflictError("The archive destination setup changed")
+        database_path = self.workspace_directory(current.workspace_id) / "workspace-engine.duckdb"
+        if not database_path.is_file():
+            self._initialize_workbench_store(current, None, actor=actor, group_child=True)
+
+    def save_archive_company_destination_setup(
+        self, accepted: AcceptedArchiveCompanyProjectionAdmission, *,
+        verified_binding: OdooDatabaseBinding, organization_id: str, expected_revision: int,
+        odoo_connection_mode: str, odoo_base_url: str, odoo_database: str,
+        target_hash: str, credential_binding_hash: str, read_principal_hash: str,
+        odoo_version: str, actor: Actor,
+    ) -> WorkspaceState:
+        """Publish only the separately checked archive restore destination."""
+        current = self.get_archive_company_destination_state(accepted, for_setup=True)
+        if current.revision != expected_revision:
+            raise MigrationConflictError("The archive destination setup changed; reload it")
+        return self._publish_company_destination_setup(
+            current, project_id=accepted.receipt.project_id, organization_id=organization_id,
+            historical_database_scope_hash=accepted.scope.choice.database_scope_hash,
+            verified_binding=verified_binding,
+            odoo_connection_mode=odoo_connection_mode, odoo_base_url=odoo_base_url,
+            odoo_database=odoo_database, target_hash=target_hash,
+            credential_binding_hash=credential_binding_hash, read_principal_hash=read_principal_hash,
+            odoo_version=odoo_version, actor=actor,
+        )
+
+    def _publish_company_destination_setup(
+        self, current: WorkspaceState, *, project_id: str, organization_id: str,
+        historical_database_scope_hash: str, verified_binding: OdooDatabaseBinding,
+        odoo_connection_mode: str, odoo_base_url: str, odoo_database: str,
+        target_hash: str, credential_binding_hash: str, read_principal_hash: str,
+        odoo_version: str, actor: Actor,
+    ) -> WorkspaceState:
+        workspace_id = current.workspace_id
+        candidate = configure_transfer_destination_state(
+            current, odoo_connection_mode=odoo_connection_mode,
+            odoo_base_url=odoo_base_url, odoo_database=odoo_database,
+        )
+        if (
+            self.database_bindings is None
+            or verified_binding.role is not OdooDatabaseBindingRole.DESTINATION
+            or verified_binding.workspace_id != workspace_id
+            or verified_binding.project_id != project_id
+            or verified_binding.organization_id != organization_id
+            or verified_binding.scope_hash == historical_database_scope_hash
+            or verified_binding.scope_hash != database_scope_hash(
+                candidate.destination_odoo_base_url, candidate.destination_odoo_database,
+            )
+            or self.database_bindings.assert_current(
+                workspace_id, verified_binding.role, verified_binding.scope_hash,
+                project_id=project_id,
+            ) != verified_binding
+        ):
+            raise MigrationConflictError("The checked group destination database authority changed")
+        updated = verify_transfer_destination_state(
+            candidate, target_hash=target_hash,
+            credential_binding_hash=credential_binding_hash,
+            read_principal_hash=read_principal_hash, odoo_version=odoo_version,
+        )
+        updated = replace(
+            updated, revision=current.revision + 1, updated_at=utc_now(),
+            destination_database_binding=verified_binding,
+            destination_database_generation_hash=verified_binding.generation_hash,
+        )
+        # Keep the source-run setup untouched. This is only its separate
+        # destination evidence, for subsequent group mapping admission.
+        super().save(
+            updated, expected_revision=current.revision,
+            event_type="COMPANY_DESTINATION_SETUP_VERIFIED",
+            event_detail=f"target={target_hash}", actor=actor,
+        )
+        return updated
+
     def _get_with_source_package(
         self,
         workspace_id: str,
@@ -174,6 +387,8 @@ class MigrationWorkspaceStateRepository(WorkspaceStateRepository):
         verified_package: DataVersionSourcePackage | None = None,
         accepted_receipt: CompanySourceAcceptanceReceipt | None = None,
         verified_binding: OdooDatabaseBinding | None = None,
+        group_setup: bool = False,
+        group_status: bool = False,
     ) -> tuple[WorkspaceState, DataVersionSourcePackage]:
         workspace = self.foundation.get_migration_workspace(workspace_id)
         database_path = self.workspace_directory(workspace_id) / "workspace-engine.duckdb"
@@ -289,6 +504,28 @@ class MigrationWorkspaceStateRepository(WorkspaceStateRepository):
                     source_database_generation_hash=source_current or "")
             if accepted_receipt is None:
                 projected = self.with_destination_binding(projected, workspace.project_id)
+        if group_setup or group_status:
+            if accepted_receipt is None or verified_binding is not None or (group_setup and group_status):
+                raise MigrationConflictError("The group destination requires accepted source evidence")
+            run = self.foundation.get_migration_run(workspace.migration_run_id)
+            if (
+                workspace_id != accepted_receipt.source_workspace_id
+                or run.purpose is not MigrationRunPurpose.AUTHORING
+                or run.state is not MigrationRunState.DRAFT
+                or run.target_binding_id is not None
+                or projected.status is not WorkspaceStatus.REGISTERED
+                or (
+                    group_setup
+                    and self.unused_capture_revision(workspace_id) != projected.revision
+                )
+                or any(item is not None for item in (
+                    projected.destination_match_plan, projected.transfer_order_plan,
+                    projected.transfer_review_package, projected.transfer_review_approval,
+                    projected.transfer_preflight_report,
+                ))
+            ):
+                raise MigrationConflictError("The accepted group source is not available for destination setup")
+            return projected, package
         if accepted_receipt is not None:
             if (
                 verified_binding is None

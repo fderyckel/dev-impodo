@@ -132,6 +132,11 @@ class SavedProjectStartupTests(unittest.TestCase):
                     # Model actual v2: later capture recovery, database
                     # authority, and retirement tables did not exist.
                     for table in (
+                        "saved_odoo_read_holder",
+                        "saved_odoo_cleanup_plan",
+                        "saved_odoo_version_use",
+                        "company_group_child_context",
+                        "company_group_child_provision",
                         "company_transfer_group_revision",
                         "company_transfer_group",
                         "company_transfer_group_identity",
@@ -209,6 +214,11 @@ class SavedProjectStartupTests(unittest.TestCase):
                                     (4, 5, "odoo-database-generation-authority-v5"),
                                     (5, 6, "saved-odoo-version-retirement-v6"),
                                     (6, 7, "company-transfer-group-draft-v7"),
+                                    (7, 8, "company-group-child-draft-v8"),
+                                    (8, 9, "saved-odoo-version-use-v9"),
+                                    (9, 10, "saved-odoo-cleanup-plan-v10"),
+                                    (10, 11, "saved-odoo-archive-holder-v11"),
+                                    (11, 12, "saved-odoo-read-holder-batch-v12"),
                                 ]
                                 if historical_registry and path.name == "registry.duckdb"
                                 else [(1, 2, "odoo-source-company-scope-v2")]

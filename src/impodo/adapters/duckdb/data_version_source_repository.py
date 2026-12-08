@@ -90,6 +90,7 @@ class DataVersionOwnedSourceRepository(SourceRepository):
                 for item in package.configurations
             ),
             selection=selection,
+            company_scope_selected=package.odoo_company_scope is not None,
         )
 
     def get_source_catalogs(

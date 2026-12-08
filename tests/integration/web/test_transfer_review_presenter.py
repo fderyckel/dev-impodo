@@ -12,6 +12,7 @@ from tests.application.workspace.test_aliased_odoo_transfer import (
     AliasedTransferFixture,
 )
 from tests.application.workspace.test_hierarchy_update_transfer import _HierarchyUpdates
+from tests.application.workspace.test_hierarchy_upsert_transfer import _MixedHierarchy
 from tests.application.workspace.test_transfer_order import _model
 from tests.support.paths import REPOSITORY_ROOT
 
@@ -83,6 +84,22 @@ class TransferReviewPresenterTests(unittest.TestCase):
         self.assertIn(f'name="policy_{model.dataset_id}" value="upsert"', html)
         self.assertNotIn(f'<select id="policy_{model.dataset_id}"', html)
         self.assertIn("Only non-identity scalar fields are included", html)
+
+    def test_mixed_hierarchy_review_has_fixed_create_and_scalar_update_policy(self) -> None:
+        fixture = _MixedHierarchy(20, optional_scope=True)
+        plan = fixture.check()
+        model = next(item for item in plan.model_matches if item.model == "x.node")
+        html = self.templates.get_template("workspace_transfer_review.html").render(
+            migration_project=SimpleNamespace(display_name="Test project"),
+            transfer_review_approved=False, transfer_review_current=False,
+            transfer_review_stale=False, transfer_review_package=None,
+            transfer_match_models=(model,), workspace_state=SimpleNamespace(revision=7),
+            workspace_id="workspace-1", csrf_token="csrf",
+        )
+        self.assertIn("Update hierarchy values and create missing records", html)
+        self.assertIn(f'name="policy_{model.dataset_id}" value="upsert_hierarchy"', html)
+        self.assertNotIn(f'<select id="policy_{model.dataset_id}"', html)
+        self.assertIn("Existing records keep their identity and relationships", html)
 
     def test_reference_only_model_is_locked_and_names_ignored_records(self) -> None:
         company = replace(

@@ -117,6 +117,30 @@ class SavedOdooPackageTests(unittest.TestCase):
             read_saved_odoo_package(package, output, password=PASSWORD)
         self.assertEqual(sentinel.read_text(), "keep")
 
+    def test_preverified_member_change_cannot_publish_an_archive(self) -> None:
+        path = self.root / "immutable.parquet"
+        path.write_bytes(b"previous immutable bytes")
+        expected = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        package = self.root / "fenced.impodo"
+        path.write_bytes(b"fictional changed bytes")
+        with self.assertRaisesRegex(SavedOdooPackageError, "changed during export"):
+            write_saved_odoo_package(
+                package,
+                {"payload/data.parquet": path},
+                password=PASSWORD,
+                expected_member_hashes={"payload/data.parquet": expected},
+            )
+        self.assertFalse(package.exists())
+        self.assertFalse(any(self.root.glob(".impodo-saved-export-*")))
+        path.write_bytes(b"previous immutable bytes")
+        manifest = write_saved_odoo_package(
+            package,
+            {"payload/data.parquet": path},
+            password=PASSWORD,
+            expected_member_hashes={"payload/data.parquet": expected},
+        )
+        self.assertEqual(manifest.members[0].sha256, expected)
+
     def test_export_rejects_nonportable_paths_and_case_collisions(self) -> None:
         bad_names = (
             "../outside",

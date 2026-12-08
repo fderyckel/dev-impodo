@@ -265,7 +265,7 @@ class ScopedTransferFixture:
         self.records = self.captured[0]
         return self.match_plan
 
-    def approve(self):
+    def approve(self, model_policies=None):
         match = self.match()
         matched = replace(self.workspace, destination_match_plan=match)
         order = TransferOrderService().build(matched, match, recorded_by="Data manager")
@@ -277,7 +277,7 @@ class ScopedTransferFixture:
             run_id=str(uuid4()),
             data_version_id=self.selection.data_version_id,
             built_by=LOCAL_ACTOR.identity,
-            model_policies={"x.scope_parent": "reuse_only"},
+            model_policies={"x.scope_parent": "reuse_only"} if model_policies is None else model_policies,
         )
         self.approval = TransferReviewApproval.approve(
             self.package,

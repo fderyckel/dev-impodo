@@ -49,8 +49,17 @@ CANONICAL_IDENTITY_FIELDS = {
     ("src/impodo/domain/odoo_saved_data.py", "SavedOdooDataVersion"): {
         "project_id", "saved_data_id", "workspace_id", "data_version_id",
     },
+    ("src/impodo/domain/odoo_saved_company_data.py", "SavedOdooCompanyDataVersion"): {
+        "project_id", "saved_data_id", "workspace_id", "data_version_id", "operation_id",
+    },
     ("src/impodo/domain/odoo_saved_data_retention.py", "SavedOdooVersionRetirement"): {
         "project_id", "saved_data_id", "data_version_id", "operation_id",
+    },
+    ("src/impodo/domain/odoo_saved_data_retention.py", "SavedOdooVersionUse"): {
+        "project_id", "saved_data_id", "data_version_id", "workspace_id", "use_id",
+    },
+    ("src/impodo/domain/odoo_saved_cleanup.py", "SavedOdooRetiredCleanupContext"): {
+        "project_id", "saved_data_id", "data_version_id", "workspace_id",
     },
     ("src/impodo/domain/odoo_saved_data.py", "SavedOdooRestoreBinding"): {
         "project_id", "saved_data_id", "workspace_id", "source_workspace_id",
@@ -67,6 +76,12 @@ CANONICAL_IDENTITY_FIELDS = {
     },
     ("src/impodo/application/data_version/company_group_draft_contracts.py", "CompanyGroupDraftOwner"): {
         "group_id", "project_id", "data_version_id", "source_workspace_id", "destination_workspace_id",
+    },
+    ("src/impodo/application/data_version/company_group_child_contracts.py", "CompanyGroupChildDraftRequest"): {
+        "group_id", "project_id", "data_version_id", "operation_id",
+    },
+    ("src/impodo/application/data_version/company_group_child_contracts.py", "CompanyGroupChildDraft"): {
+        "migration_run_id", "workspace_id",
     },
     ("src/impodo/application/data_version/company_acceptance_receipt.py", "CompanySourceAcceptanceReceipt"): {
         "project_id", "data_version_id", "source_workspace_id", "organization_id",
@@ -89,7 +104,15 @@ TRUE_PROJECT_ID_TYPES = frozenset(
         "domain/odoo_saved_data.py::SavedOdooDataDefinition",
         "domain/odoo_saved_data.py::SavedOdooCaptureOperation",
         "domain/odoo_saved_data.py::SavedOdooDataVersion",
+        "domain/odoo_saved_company_data.py::SavedOdooCompanyDataVersion",
+        # Receiving Project ownership, never the archive sender or source workspace.
+        "application/odoo_saved_company_archive.py::RetainedCompanyArchiveImport",
+        # Review cache uses one authenticated Project and a separate workspace identity.
+        "web/company_destination_review.py::CompanyDestinationReviewKey",
+        "application/odoo_saved_company_data_service.py::_RefreshRequest",
         "domain/odoo_saved_data_retention.py::SavedOdooVersionRetirement",
+        "domain/odoo_saved_data_retention.py::SavedOdooVersionUse",
+        "domain/odoo_saved_cleanup.py::SavedOdooRetiredCleanupContext",
         "domain/odoo_saved_data.py::SavedOdooRestoreBinding",
         "domain/odoo_saved_data.py::SavedOdooRestoreProfile",
         "domain/odoo_database_binding.py::OdooDatabaseBinding",
@@ -98,7 +121,10 @@ TRUE_PROJECT_ID_TYPES = frozenset(
         "domain/odoo/source_company_scope.py::OdooSourceCompanyScope",
         "domain/odoo/company_capture_manifest.py::OdooCompanyCaptureManifest",
         "application/data_version/company_acceptance_receipt.py::CompanySourceAcceptanceReceipt",
+        # Receiver-owned archived DataVersion, never the sender Project.
+        "application/data_version/company_acceptance_receipt.py::CompanyArchiveSourceAcceptanceReceipt",
         "application/data_version/company_group_draft_contracts.py::CompanyGroupDraftOwner",
+        "application/data_version/company_group_child_contracts.py::CompanyGroupChildDraftRequest",
         "domain/cutover/models.py::ApplicationQualificationEvidence",
         "domain/cutover/models.py::CutoverPlan",
         "domain/cutover/models.py::CutoverPlanQualification",
@@ -177,7 +203,10 @@ CURRENT_IDENTITY_SURFACES = {
     "saved Odoo capture and restore ownership": (
         ("src/impodo/domain/odoo_saved_data.py", "class SavedOdooDataDefinition"),
         ("src/impodo/domain/odoo_saved_data.py", "class SavedOdooDataVersion"),
+        ("src/impodo/domain/odoo_saved_company_data.py", "class SavedOdooCompanyDataVersion"),
         ("src/impodo/domain/odoo_saved_data_retention.py", "class SavedOdooVersionRetirement"),
+        ("src/impodo/domain/odoo_saved_data_retention.py", "class SavedOdooVersionUse"),
+        ("src/impodo/domain/odoo_saved_cleanup.py", "class SavedOdooRetiredCleanupContext"),
         ("src/impodo/domain/odoo_saved_data.py", "class SavedOdooRestoreBinding"),
         ("src/impodo/domain/odoo_saved_data.py", "class SavedOdooRestoreProfile"),
         ("src/impodo/application/odoo_saved_data_jobs.py", "class SavedOdooJob"),

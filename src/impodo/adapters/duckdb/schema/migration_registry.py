@@ -18,10 +18,30 @@ from .structure import read_table_columns
 
 MIGRATION_REGISTRY_GENERATION = "impodo-migration-registry-2026-10-31-project-root"
 MIGRATION_REGISTRY_BASELINE_VERSION = 1
-MIGRATION_REGISTRY_VERSION = 7
+MIGRATION_REGISTRY_VERSION = 12
 
 
 EXPECTED_REGISTRY_COLUMNS = {
+    "saved_odoo_read_holder": (
+        "use_id", "holder_id", "claim_hash", "holder_json", "holder_hash",
+        "recovery_json", "recovery_hash", "batch_hash",
+    ),
+    "saved_odoo_cleanup_plan": (
+        "operation_id", "project_id", "saved_data_id", "version_number",
+        "data_version_id", "plan_json", "content_hash",
+    ),
+    "saved_odoo_version_use": (
+        "use_id", "project_id", "saved_data_id", "version_number", "data_version_id",
+        "claim_json", "content_hash", "released_at",
+    ),
+    "company_group_child_provision": (
+        "group_id", "draft_revision", "operation_id", "request_hash",
+        "receipt_json", "receipt_hash", "state",
+    ),
+    "company_group_child_context": (
+        "group_id", "draft_revision", "source_context_hash", "destination_context_hash",
+        "migration_run_id", "workspace_id", "projection_hash",
+    ),
     "company_transfer_group_identity": ("group_id", "project_id"),
     "company_transfer_group": (
         "group_id", "project_id", "data_version_id", "source_workspace_id",
@@ -852,6 +872,115 @@ def _create_company_transfer_group(connection: duckdb.DuckDBPyConnection) -> Non
         )
     """)
 
+def _create_company_group_children(connection: duckdb.DuckDBPyConnection) -> None:
+    connection.execute("""
+        CREATE TABLE company_group_child_provision (
+            group_id VARCHAR NOT NULL REFERENCES company_transfer_group_identity(group_id),
+            draft_revision INTEGER NOT NULL CHECK (draft_revision >= 1),
+            operation_id VARCHAR NOT NULL UNIQUE,
+            request_hash VARCHAR NOT NULL,
+            receipt_json VARCHAR NOT NULL,
+            receipt_hash VARCHAR NOT NULL,
+            state VARCHAR NOT NULL CHECK (state IN ('PENDING', 'COMMITTED')),
+            PRIMARY KEY (group_id, draft_revision)
+        );
+        CREATE TABLE company_group_child_context (
+            group_id VARCHAR NOT NULL REFERENCES company_transfer_group_identity(group_id),
+            draft_revision INTEGER NOT NULL CHECK (draft_revision >= 1),
+            source_context_hash VARCHAR NOT NULL,
+            destination_context_hash VARCHAR NOT NULL,
+            migration_run_id VARCHAR NOT NULL UNIQUE REFERENCES migration_run_identity(migration_run_id),
+            workspace_id VARCHAR NOT NULL UNIQUE REFERENCES migration_workspace_identity(workspace_id),
+            projection_hash VARCHAR NOT NULL,
+            PRIMARY KEY (group_id, draft_revision, source_context_hash)
+        )
+    """)
+
+
+def _create_saved_odoo_version_use(connection: duckdb.DuckDBPyConnection) -> None:
+    """Preserve independent protected readers until exact durable release."""
+    connection.execute("""
+        CREATE TABLE saved_odoo_version_use (
+            use_id VARCHAR PRIMARY KEY,
+            project_id VARCHAR NOT NULL REFERENCES migration_project_identity(project_id),
+            saved_data_id VARCHAR NOT NULL,
+            version_number INTEGER NOT NULL CHECK (version_number >= 1),
+            data_version_id VARCHAR NOT NULL REFERENCES data_version_identity(data_version_id),
+            claim_json VARCHAR NOT NULL,
+            content_hash VARCHAR NOT NULL,
+            released_at VARCHAR,
+            FOREIGN KEY (saved_data_id, version_number) REFERENCES
+                saved_odoo_data_version(saved_data_id, version_number)
+        )
+    """)
+
+
+def _create_saved_odoo_cleanup_plan(connection: duckdb.DuckDBPyConnection) -> None:
+    """Keep exact metadata-only assessments; never release or delete evidence."""
+    connection.execute("""
+        CREATE TABLE saved_odoo_cleanup_plan (
+            operation_id VARCHAR PRIMARY KEY,
+            project_id VARCHAR NOT NULL REFERENCES migration_project_identity(project_id),
+            saved_data_id VARCHAR NOT NULL,
+            version_number INTEGER NOT NULL CHECK (version_number >= 1),
+            data_version_id VARCHAR NOT NULL REFERENCES data_version_identity(data_version_id),
+            plan_json VARCHAR NOT NULL,
+            content_hash VARCHAR NOT NULL,
+            FOREIGN KEY (saved_data_id, version_number) REFERENCES
+                saved_odoo_data_version(saved_data_id, version_number)
+        )
+    """)
+
+
+def _create_saved_odoo_archive_holder(connection: duckdb.DuckDBPyConnection) -> None:
+    """Add exact new OS-owned archive claims; existing claims remain unproved."""
+    connection.execute("""
+        CREATE TABLE saved_odoo_archive_holder (
+            -- The exact parent claim is verified in the same transaction as
+            -- insertion and again at recovery. DuckDB cannot UPDATE the
+            -- parent's release marker while a child foreign key refers to it.
+            use_id VARCHAR PRIMARY KEY,
+            holder_id VARCHAR UNIQUE NOT NULL,
+            claim_hash VARCHAR NOT NULL,
+            holder_json VARCHAR NOT NULL,
+            holder_hash VARCHAR NOT NULL,
+            recovery_json VARCHAR,
+            recovery_hash VARCHAR,
+            CHECK ((recovery_json IS NULL) = (recovery_hash IS NULL))
+        )
+    """)
+
+
+def _create_saved_odoo_read_holder(connection: duckdb.DuckDBPyConnection) -> None:
+    """Allow one original lock to bind an exact one- or two-claim read group."""
+    connection.execute("""
+        CREATE TABLE saved_odoo_read_holder (
+            use_id VARCHAR PRIMARY KEY,
+            holder_id VARCHAR NOT NULL,
+            claim_hash VARCHAR NOT NULL,
+            holder_json VARCHAR NOT NULL,
+            holder_hash VARCHAR NOT NULL,
+            recovery_json VARCHAR,
+            recovery_hash VARCHAR,
+            batch_hash VARCHAR NOT NULL,
+            CHECK ((recovery_json IS NULL) = (recovery_hash IS NULL))
+        )
+    """)
+
+
+def _upgrade_saved_odoo_read_holder(connection: duckdb.DuckDBPyConnection) -> None:
+    """Migrate v11 singleton evidence without changing its review/recovery hashes."""
+    _create_saved_odoo_read_holder(connection)
+    connection.execute("""
+        INSERT INTO saved_odoo_read_holder
+        SELECT use_id, holder_id, claim_hash, holder_json, holder_hash,
+               recovery_json, recovery_hash,
+               'sha256:' || sha256(to_json([[use_id, claim_hash]]))
+          FROM saved_odoo_archive_holder
+    """)
+    connection.execute("DROP TABLE saved_odoo_archive_holder")
+
+
 MIGRATION_REGISTRY_UPGRADES: dict[int, ForwardSchemaUpgrade] = {
     1: ForwardSchemaUpgrade("saved-odoo-data-and-restore-v2", _create_saved_odoo_data),
     2: ForwardSchemaUpgrade(
@@ -861,6 +990,11 @@ MIGRATION_REGISTRY_UPGRADES: dict[int, ForwardSchemaUpgrade] = {
     4: ForwardSchemaUpgrade("odoo-database-generation-authority-v5", _create_odoo_database_bindings),
     5: ForwardSchemaUpgrade("saved-odoo-version-retirement-v6", _create_saved_odoo_version_retirement),
     6: ForwardSchemaUpgrade("company-transfer-group-draft-v7", _create_company_transfer_group),
+    7: ForwardSchemaUpgrade("company-group-child-draft-v8", _create_company_group_children),
+    8: ForwardSchemaUpgrade("saved-odoo-version-use-v9", _create_saved_odoo_version_use),
+    9: ForwardSchemaUpgrade("saved-odoo-cleanup-plan-v10", _create_saved_odoo_cleanup_plan),
+    10: ForwardSchemaUpgrade("saved-odoo-archive-holder-v11", _create_saved_odoo_archive_holder),
+    11: ForwardSchemaUpgrade("saved-odoo-read-holder-batch-v12", _upgrade_saved_odoo_read_holder),
 }
 
 
@@ -1432,6 +1566,10 @@ def _initialize_migration_registry(
         _create_odoo_database_bindings(connection)
         _create_saved_odoo_version_retirement(connection)
         _create_company_transfer_group(connection)
+        _create_company_group_children(connection)
+        _create_saved_odoo_version_use(connection)
+        _create_saved_odoo_cleanup_plan(connection)
+        _create_saved_odoo_read_holder(connection)
         create_schema_migration_ledger(connection)
         connection.commit()
     except Exception:

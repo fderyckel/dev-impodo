@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import secrets
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +20,7 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from impodo.domain.odoo_saved_data import SavedOdooRestoreProfile
+from impodo.web.app import create_local_app
 from scripts.capture_match_data_recovery_screenshots import _start_server, _stop_server
 from tests.integration.web.test_saved_odoo_archive_lifecycle import (
     SavedOdooArchiveLifecycleTests,
@@ -181,8 +183,17 @@ def serve() -> None:
         definition, _version, _publication = fixture._captured_version(
             19, connection_mode="LOCAL"
         )
-        server, thread, port = _start_server(fixture.app)
-        print(f"http://127.0.0.1:{port}/launch?token=launch-secret", flush=True)
+        # The TestClient already consumed its one-use launch token. Reopen the
+        # same fictional data in a new app instance with its own session.
+        token = secrets.token_urlsafe(32)
+        browser_app = create_local_app(
+            fixture.temporary.name,
+            launch_token=token,
+            session_secret=secrets.token_urlsafe(32),
+            secret_store=fixture.secrets,
+        )
+        server, thread, port = _start_server(browser_app)
+        print(f"http://127.0.0.1:{port}/launch?token={token}", flush=True)
         print(
             f"http://127.0.0.1:{port}/projects/{definition.project_id}/saved-odoo-data?selected={definition.saved_data_id}",
             flush=True,

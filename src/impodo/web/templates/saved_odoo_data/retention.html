@@ -25,7 +25,12 @@
       <div><dt>Restore generations</dt><dd>{{ references.restore_binding_count }}</dd></div>
       <div><dt>Child Data versions</dt><dd>{{ references.child_data_version_count }}</dd></div>
       <div><dt>Destination profiles using these workspaces</dt><dd>{{ references.credential_profile_count }}</dd></div>
+      <div><dt>Outstanding protected saved-data uses</dt><dd>{{ references.protected_use_count }}</dd></div>
     </dl>
+    {% if references.protected_use_count %}
+      <p class="status review">Protected reads have not all released their admission.</p>
+      <p>Wait for the current archive, comparison or restore preparation to finish. An interrupted read cannot be distinguished safely from an active reader using only elapsed time or an empty job list. Restarting does not release it. If a read was interrupted, keep this evidence protected and request qualified recovery; manual release and cleanup are not available here.</p>
+    {% endif %}
   </section>
   <section class="form-card" aria-label="Runs sharing saved evidence">
     <h2>Runs sharing this Data version</h2>
@@ -50,11 +55,12 @@
     <h2>Retire saved version</h2>
     {% if not retirement_authorized %}
       <p>You do not have permission to retire saved versions.</p>
-    {% elif references.retirement_blockers or retirement_job_active %}
+    {% elif references.retirement_blockers or retirement_job_active or capture_workspace_job_active %}
       <p class="status review">This version cannot be retired yet.</p>
       <ul>
         {% for blocker in references.retirement_blockers %}<li>{{ blocker.explanation }}</li>{% endfor %}
         {% if retirement_job_active %}<li>Wait for the current saved data action to finish.</li>{% endif %}
+        {% if capture_workspace_job_active %}<li>Wait for the capture workspace action to finish.</li>{% endif %}
       </ul>
     {% else %}
       <p>Retiring version {{ impact.version_number }} prevents future restores and downloads. The captured data remains stored; retirement does not free disk space.</p>
@@ -63,10 +69,35 @@
         <input type="hidden" name="revision" value="{{ references.definition_revision }}">
         <input type="hidden" name="version_hash" value="{{ impact.version_hash }}">
         <input type="hidden" name="operation_id" value="{{ retirement_operation_id }}">
+        <input type="hidden" name="capture_workspace_id" value="{{ impact.workspace_id }}">
         <label class="checkbox"><input type="checkbox" name="confirm_retirement" value="yes" required><span>Confirm retirement of version {{ impact.version_number }}</span></label>
         <div class="actions"><button class="button action" type="submit">Retire saved version</button></div>
       </form>
     {% endif %}
   </section>
-  <div class="actions"><a class="button navigation" href="/projects/{{ project.project_id }}/saved-odoo-data?selected={{ saved_data_id }}#saved-data-versions">Back to saved versions</a></div>
+  {% if retirement_authorized and (references.internal_capture_workspace_revision is not none or capture_close_blocker) %}
+    <section class="form-card" aria-label="Close internal capture">
+      <h2>Close internal capture</h2>
+      {% if retirement_job_active or capture_workspace_job_active %}
+        <p>Wait until current saved data and workspace actions have finished.</p>
+      {% elif capture_close_blocker %}
+        <p class="status review">{{ capture_close_blocker }}</p>
+      {% elif capture_workbench_revision is not none %}
+        <p>This older version has its own unused internal capture workspace. Closing it ends ordinary editing in that workspace. The captured data and this saved version remain available. Review retirement separately after closing.</p>
+        <form method="post" action="/projects/{{ project.project_id }}/saved-odoo-data/{{ saved_data_id }}/versions/{{ impact.version_number }}/close-capture">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="revision" value="{{ references.definition_revision }}">
+          <input type="hidden" name="version_hash" value="{{ impact.version_hash }}">
+          <input type="hidden" name="workspace_revision" value="{{ references.internal_capture_workspace_revision }}">
+          <input type="hidden" name="workbench_revision" value="{{ capture_workbench_revision }}">
+          <label class="checkbox"><input type="checkbox" name="confirm_capture_close" value="yes" required><span>Confirm closure of the internal capture for version {{ impact.version_number }}</span></label>
+          <div class="actions"><button class="button action" type="submit">Close internal capture</button></div>
+        </form>
+      {% endif %}
+    </section>
+  {% endif %}
+  <div class="actions">
+    {% if read_recovery_available %}<a class="button navigation" href="/projects/{{ project.project_id }}/saved-odoo-data/{{ saved_data_id }}/versions/{{ impact.version_number }}/protected-reads">Review protected saved-data reads</a>{% endif %}
+    <a class="button navigation" href="/projects/{{ project.project_id }}/saved-odoo-data?selected={{ saved_data_id }}#saved-data-versions">Back to saved versions</a>
+  </div>
 {% endblock %}

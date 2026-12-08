@@ -13,11 +13,19 @@ from datetime import datetime
 
 import duckdb
 
+from impodo.application.data_version.company_acceptance_receipt import (
+    CompanyArchiveSourceAcceptanceReceipt,
+)
 from impodo.application.data_version.company_group_draft_contracts import (
+    CompanyGroupControlRequest,
     CompanyGroupDraftArtifactReference,
     CompanyGroupDraftOwner,
     CompanyGroupDraftRequest,
     CompanyGroupDraftRevision,
+)
+from impodo.application.data_version.company_mapping_selection_contracts import (
+    CompanyMappingSelectionReceipt,
+    company_mapping_group_id,
 )
 from impodo.domain.odoo_database_binding import (
     OdooDatabaseBinding,
@@ -38,8 +46,11 @@ from impodo.domain.project.foundation import (
 from impodo.domain.serialization import canonical_json
 from impodo.domain.shared.access import Actor
 
+from .company_group_child_root_proof import require_group_draft_intent
+from .company_group_execution_guard import require_no_group_execution
 from .migration_foundation_repository import MigrationFoundationRepository
 from .odoo_database_binding_repository import DuckDbOdooDatabaseBindingRepository
+from .project_evidence_fences import require_no_pending_project_deletion
 from .registry_transaction import RegistryTransactionCoordinator
 from .schema.migration_registry import ensure_migration_registry_schema
 
@@ -82,6 +93,8 @@ class DuckDbCompanyTransferGroupRepository:
                 if existing.state is MigrationOperationState.COMMITTED:
                     return self._committed_revision(connection, request.owner, existing)
             self._fence_owners(connection, request)
+            require_no_group_execution(connection, request.owner.group_id)
+            self._require_current_mapping_selection(connection, request)
             self._require_group_revision(connection, request)
             if existing is None:
                 intent = self.foundation._reserve_intent(
@@ -117,6 +130,8 @@ class DuckDbCompanyTransferGroupRepository:
             if intent.state is MigrationOperationState.COMMITTED:
                 return self._committed_revision(connection, request.owner, intent)
             project_revision = self._fence_owners(connection, request)
+            require_no_group_execution(connection, request.owner.group_id)
+            self._require_current_mapping_selection(connection, request)
             self._require_group_revision(connection, request)
             revision = CompanyGroupDraftRevision(
                 request, manifest, intent.actor, utc_now()
@@ -192,6 +207,25 @@ class DuckDbCompanyTransferGroupRepository:
                 )
             return checked
 
+    def require_review_edit_allowed(self, checked: CompanyGroupDraftRevision) -> None:
+        """Read exact current live draft and execution fence before review work."""
+        owner = checked.request.owner
+        with self._transaction() as connection:
+            require_no_pending_project_deletion(connection, owner.project_id)
+            root = self._root(connection, owner.group_id)
+            if (
+                checked.request.archive_coordinator is not None
+                or root is None
+                or tuple(root[:7]) != (
+                    owner.group_id, owner.project_id, owner.data_version_id,
+                    owner.source_workspace_id, owner.destination_workspace_id,
+                    checked.revision, checked.content_hash,
+                )
+            ):
+                raise MigrationConflictError("The editable company review changed")
+            self._require_current_mapping_selection(connection, checked.request)
+            require_no_group_execution(connection, owner.group_id)
+
     def manifest_is_referenced(
         self, request: CompanyGroupDraftRequest, artifact_id: str
     ) -> bool:
@@ -216,6 +250,69 @@ class DuckDbCompanyTransferGroupRepository:
                     "Company group draft operation changed"
                 )
             return revision.manifest.artifact_id == artifact_id
+
+    @staticmethod
+    def decode_mapping_selection(intent: MigrationOperationIntent) -> CompanyMappingSelectionReceipt:
+        receipt = CompanyMappingSelectionReceipt.from_dict(intent.result.get("mapping_selection"))
+        request = receipt.request
+        if (
+            intent.owner_kind != _OWNER_KIND
+            or intent.kind is not MigrationOperationKind.COMPANY_GROUP_MAPPING_SAVE
+            or intent.state is not MigrationOperationState.COMMITTED
+            or intent.stage != "GROUP_MAPPING_SELECTED"
+            or intent.last_error
+            or intent.owner_id != request.owner.group_id
+            or intent.project_id != request.owner.project_id
+            or intent.operation_id != request.operation_id
+            or intent.request_hash != request.request_hash
+            or intent.expected_revision != request.expected_revision
+            or intent.actor != receipt.actor
+            or intent.detail != {"mapping_request": request.to_dict()}
+            or intent.result != {"mapping_selection": receipt.to_dict(), "receipt_hash": receipt.content_hash}
+        ):
+            raise MigrationConflictError("Stored company mapping selection receipt changed")
+        return receipt
+
+    def current_mapping_selection(
+        self, connection: duckdb.DuckDBPyConnection, owner: CompanyGroupDraftOwner,
+    ) -> CompanyMappingSelectionReceipt | None:
+        """Resolve the latest exact selection for this accepted source owner."""
+        group_id = company_mapping_group_id(owner.source_workspace_id)
+        rows = self.foundation._rows(connection, """
+            SELECT * FROM project_operation_intent
+             WHERE project_id = ? AND owner_kind = ? AND owner_id = ?
+               AND kind = 'COMPANY_GROUP_MAPPING_SAVE' AND state = 'COMMITTED'
+             ORDER BY COALESCE(expected_revision, 0) DESC LIMIT 2
+        """, [owner.project_id, _OWNER_KIND, group_id])
+        receipts = tuple(self.decode_mapping_selection(self.foundation._intent_from_row(row)) for row in rows)
+        if not receipts:
+            return None
+        current = receipts[0]
+        if (
+            current.request.owner.source_workspace_id != owner.source_workspace_id
+            or current.request.owner.project_id != owner.project_id
+            or current.request.owner.data_version_id != owner.data_version_id
+            or current.request.owner.group_id != group_id
+            or (current.revision == 1 and len(receipts) != 1)
+            or (current.revision > 1 and (len(receipts) != 2 or receipts[1].revision != current.revision - 1))
+        ):
+            raise MigrationConflictError("Company mapping selection history changed")
+        return current
+
+    def _require_current_mapping_selection(self, connection: duckdb.DuckDBPyConnection, request: CompanyGroupDraftRequest) -> None:
+        current = self.current_mapping_selection(connection, request.owner)
+        if request.mapping_selection_receipt_hash != (current.content_hash if current else None) or (
+            current is not None and (
+                current.request.owner != request.owner
+                or current.request.acceptance != request.acceptance
+                or current.request.source_archive_coordinator != request.source_archive_coordinator
+                or current.request.destination_organization_id != request.destination_organization_id
+                or current.request.historical_database_scope_hash != request.historical_database_scope_hash
+                or current.request.mapping_hash != request.mapping_hash
+                or current.request.authority != request.authority
+            )
+        ):
+            raise MigrationConflictError("The checked group draft does not match the current company mapping selection")
 
     def _intent(
         self, connection: duckdb.DuckDBPyConnection, operation_id: str
@@ -327,31 +424,7 @@ class DuckDbCompanyTransferGroupRepository:
     def _require_committed_receipt(
         intent: MigrationOperationIntent, revision: CompanyGroupDraftRevision
     ) -> None:
-        request = revision.request
-        if (
-            intent.operation_id != request.operation_id
-            or intent.state is not MigrationOperationState.COMMITTED
-            or intent.stage != _STAGE
-            or intent.last_error
-            or intent.kind is not MigrationOperationKind.COMPANY_GROUP_DRAFT_SAVE
-            or intent.owner_kind != _OWNER_KIND
-            or intent.owner_id != request.owner.group_id
-            or intent.project_id != request.owner.project_id
-            or intent.request_hash != request.request_hash
-            or intent.expected_revision != request.expected_revision
-            or intent.actor != revision.actor
-            or canonical_json(intent.detail)
-            != canonical_json({"draft_request": request.to_dict()})
-            or intent.result
-            != {
-                "group_id": request.owner.group_id,
-                "revision": revision.revision,
-                "revision_hash": revision.content_hash,
-            }
-        ):
-            raise MigrationConflictError(
-                "Company group draft receipt is incomplete or changed"
-            )
+        require_group_draft_intent(intent, revision)
 
     def _insert_revision(
         self,
@@ -411,11 +484,18 @@ class DuckDbCompanyTransferGroupRepository:
             ],
         )
 
+    def require_archive_draft_owner(self, request: CompanyGroupDraftRequest):
+        if not isinstance(request.acceptance, CompanyArchiveSourceAcceptanceReceipt):
+            raise MigrationConflictError("Company draft archive owner is unavailable")
+        coordinator = self.foundation.require_archive_restore_coordinator(request.acceptance)
+        if coordinator != request.source_archive_coordinator:
+            raise MigrationConflictError("Company draft archive coordinator changed")
+        return coordinator
+
     def _fence_owners(
-        self, connection: duckdb.DuckDBPyConnection, request: CompanyGroupDraftRequest
+        self, connection: duckdb.DuckDBPyConnection, request: CompanyGroupControlRequest
     ) -> int:
         owner = request.owner
-        receipt = request.acceptance
         project = connection.execute(
             """UPDATE migration_project SET optimistic_revision = optimistic_revision
                  WHERE project_id = ? AND status IN ('DRAFT', 'ACTIVE')
@@ -453,7 +533,7 @@ class DuckDbCompanyTransferGroupRepository:
                 project_id=owner.project_id,
                 role=OdooDatabaseBindingRole.DESTINATION,
                 scope_hash=authority.destination_scope_hash,
-                organization_id=receipt.organization_id,
+                organization_id=request.destination_organization_id,
                 expected_binding_hash=authority.destination_binding_hash,
                 expected_generation_hash=authority.destination_generation_hash,
             )
@@ -464,7 +544,7 @@ class DuckDbCompanyTransferGroupRepository:
         return int(project[0])
 
     def _fence_accepted_source(
-        self, connection: duckdb.DuckDBPyConnection, request: CompanyGroupDraftRequest
+        self, connection: duckdb.DuckDBPyConnection, request: CompanyGroupControlRequest
     ) -> None:
         owner = request.owner
         receipt = request.acceptance
@@ -494,6 +574,15 @@ class DuckDbCompanyTransferGroupRepository:
             raise MigrationConflictError(
                 "Company group accepted source receipt changed"
             )
+        if isinstance(receipt, CompanyArchiveSourceAcceptanceReceipt):
+            coordinator = self.foundation.require_archive_restore_coordinator_in_transaction(connection, receipt)
+            if (
+                request.source_archive_coordinator != coordinator
+                or owner.source_workspace_id != coordinator.workspace_id
+                or owner.destination_workspace_id != coordinator.workspace_id
+            ):
+                raise MigrationConflictError("Company group archive coordinator changed")
+            return
         if (
             connection.execute(
                 "SELECT workspace_id FROM migration_workspace WHERE workspace_id = ? AND project_id = ? AND data_version_id = ?",

@@ -17,6 +17,9 @@ from impodo.application.workspace.execution.navigation import (
     ExecutionNavigationState,
     ExecutionReviewProjection,
 )
+from impodo.application.workspace.execution.transfer_recovery_review import (
+    require_confirmed_replacement_recovery,
+)
 from impodo.domain.execution.batch_policy import validated_create_batch_rows
 from impodo.domain.execution.identity import portable_key
 from impodo.domain.execution.load_control import (
@@ -32,6 +35,7 @@ from impodo.domain.execution.models import (
     ExecutionRunStatus,
 )
 from impodo.domain.execution.odoo_scope import (
+    OdooApiScope,
     execution_api_scope,
 )
 from impodo.domain.execution.odoo_write import (
@@ -46,6 +50,7 @@ from impodo.domain.execution.operator_errors import (
 from impodo.domain.execution.recovery import (
     classify_recovery,
 )
+from impodo.domain.execution.transfer_recovery import TransferRecoveryConfirmation
 from impodo.domain.execution.validation import execution_snapshot_issue
 from impodo.domain.execution_snapshot import (
     ExecutionSnapshot,
@@ -1171,13 +1176,16 @@ class ExecutionService:
         write_identity: OdooWriteIdentity,
         protected_values: Mapping[str, Any] | None = None,
         progress: Callable[[ExecutionProgress], None] | None = None,
+        replacement_confirmation: TransferRecoveryConfirmation | None = None,
+        require_current_key: Callable[[], None] | None = None,
     ) -> ExecutionRun:
         """Recover an interrupted Odoo-to-Odoo transfer after source rechecks.
 
         Called by the transfer-load worker. It mirrors ``resume`` but preserves
         transfer-specific source evidence and external-ID create semantics.
         """
-        """Resume one interrupted transfer from exact same-key read-back."""
+        if (replacement_confirmation is None) != (require_current_key is None):
+            raise WorkspaceError("Explicit replacement recovery confirmation is incomplete")
 
         def admit() -> _RecoveryAdmission:
             self.authorization.require(
@@ -1247,12 +1255,22 @@ class ExecutionService:
                     "The recovery writer is not bound to this transfer preview",
                     load_failure_code="LOAD_THE_RECOVERY_WRITER_IS_NOT_BOUND_TO_THIS_TRANSFER_PREVIEW",
                 )
-            _validate_read_identity(
-                preview,
-                read_identity,
-                credential_binding_hash,
-                required=True,
-            )
+            if replacement_confirmation is None:
+                _validate_read_identity(
+                    preview,
+                    read_identity,
+                    credential_binding_hash,
+                    required=True,
+                )
+            else:
+                require_confirmed_replacement_recovery(
+                    replacement_confirmation, source_workspace, snapshot, run, recovery,
+                    actor=actor, credential_binding_hash=credential_binding_hash,
+                    read_identity=read_identity, write_identity=write_identity,
+                )
+                if require_current_key is None:
+                    raise WorkspaceError("The checked replacement key is unavailable")
+                require_current_key()
             _validate_write_identity(
                 preview,
                 write_identity,
@@ -1314,14 +1332,22 @@ class ExecutionService:
             metadata,
             executor,
         )
-        if not already_applied:
+        if not already_applied or replacement_confirmation is not None:
             def publish_recovery() -> ExecutionRun:
-                self.journal.record_recovery(
-                    workspace_id,
-                    run.run_id,
-                    recovered,
-                    actor=actor,
-                )
+                if replacement_confirmation is None:
+                    self.journal.record_recovery(
+                        workspace_id, run.run_id, recovered, actor=actor,
+                    )
+                else:
+                    # The absence checks above are remote. Re-admit their
+                    # exact old authority before the atomic journal CAS.
+                    current = admit()
+                    if current.run != run:
+                        raise WorkspaceError("The confirmed recovery journal changed")
+                    self.journal.record_recovery(
+                        workspace_id, run.run_id, recovered, actor=actor,
+                        expected_run=run, replacement_confirmation=replacement_confirmation,
+                    )
                 saved = self.journal.get_run(workspace_id, run.run_id)
                 if saved is None:
                     raise WorkspaceError(
@@ -1342,6 +1368,8 @@ class ExecutionService:
             by_source,
             executor,
         )
+        if require_current_key is not None:
+            self._local_execution_check(require_current_key)
         return self._continue_run(
             destination_workspace,
             snapshot,
@@ -1636,23 +1664,41 @@ def _validate_write_identity(
                 load_failure_code="LOAD_THE_WRITE_CREDENTIAL_HAS_NO_PRINCIPAL_EVIDENCE",
             )
         return
+    require_scoped_write_identity(
+        preview.api_scope,
+        identity,
+        credential_binding_hash,
+        target_hash=preview.snapshot.target_hash,
+        context_hash=preview.snapshot.read_context_hash,
+    )
+
+
+def require_scoped_write_identity(
+    scope: OdooApiScope,
+    identity: OdooWriteIdentity,
+    credential_binding_hash: str,
+    *,
+    target_hash: str,
+    context_hash: str,
+) -> None:
+    """Bind independently observed write access to any owning native plan's scope."""
     if not credential_binding_hash:
         raise WorkspaceError(
             "The write principal has no credential-generation binding",
             load_failure_code="LOAD_THE_WRITE_PRINCIPAL_HAS_NO_CREDENTIAL_GENERATION_BINDING",
         )
-    expected_readable = tuple(item.model for item in preview.api_scope.models)
+    expected_readable = tuple(item.model for item in scope.models)
     expected_writable = tuple(
-        item.model for item in preview.api_scope.models if item.write_fields
+        item.model for item in scope.models if item.write_fields
     )
-    if identity.target_hash != preview.snapshot.target_hash:
+    if identity.target_hash != target_hash:
         raise WorkspaceError(
             "The write principal belongs to a different Odoo target",
             load_failure_code="LOAD_THE_WRITE_PRINCIPAL_BELONGS_TO_A_DIFFERENT_ODOO_TARGET",
         )
     if (
-        preview.snapshot.read_context_hash
-        and identity.context_hash != preview.snapshot.read_context_hash
+        context_hash
+        and identity.context_hash != context_hash
     ):
         raise WorkspaceError(
             "The write credential does not use the reviewed Odoo company context; "

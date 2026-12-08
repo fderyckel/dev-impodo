@@ -12,6 +12,49 @@ from scripts import qualify_row_inclusion_transfer as qualification
 
 
 class RowTransferQualificationSafetyTests(unittest.TestCase):
+    def test_repeat_matching_reads_every_origin_and_reviewed_scope_once(self):
+        selection = SimpleNamespace(
+            datasets=(
+                SimpleNamespace(dataset_id="records"),
+                SimpleNamespace(dataset_id="empty_reference"),
+            )
+        )
+        actor, scope = object(), object()
+        origins = {"records": (object(),), "empty_reference": ()}
+        provenance = Mock()
+        provenance.read_current_origins_by_dataset.return_value = origins
+        queries = Mock()
+        queries.get_current_odoo_relationship_scope.return_value = scope
+        context = SimpleNamespace(odoo_provenance=provenance, queries=queries)
+        actual = qualification.read_qualification_repeat_source_evidence(
+            context, "workspace", selection, actor=actor,
+        )
+        self.assertEqual(actual, (origins, scope))
+        provenance.read_current_origins_by_dataset.assert_called_once_with(
+            "workspace", actor=actor, dataset_ids=("records", "empty_reference"),
+        )
+        provenance.read_current_origins.assert_not_called()
+        queries.get_current_odoo_relationship_scope.assert_called_once_with("workspace")
+
+    def test_repeat_matching_refuses_missing_origin_or_scope(self):
+        selection = SimpleNamespace(
+            datasets=(SimpleNamespace(dataset_id="records"),)
+        )
+        for origins, scope in (({}, object()), ({"records": ()}, None)):
+            with self.subTest(has_origin=bool(origins), has_scope=scope is not None):
+                provenance = Mock()
+                provenance.read_current_origins_by_dataset.return_value = origins
+                queries = Mock()
+                queries.get_current_odoo_relationship_scope.return_value = scope
+                context = SimpleNamespace(odoo_provenance=provenance, queries=queries)
+                with self.assertRaisesRegex(
+                    qualification.SourceMatchingQualificationError,
+                    "complete protected source evidence and a reviewed scope",
+                ):
+                    qualification.read_qualification_repeat_source_evidence(
+                        context, "workspace", selection, actor=object(),
+                    )
+
     def test_write_flag_is_checked_before_any_credential_is_read(self):
         key_file = Mock()
         with self.assertRaisesRegex(RuntimeError, "allow-write"):

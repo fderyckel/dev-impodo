@@ -50,6 +50,7 @@ from impodo.domain.workspace.destination_matching import (
     set_destination_field_exclusion,
 )
 from impodo.domain.workspace.errors import WorkspaceError
+from impodo.domain.workspace.portable_identity import direct_scoped_integer_key_problem
 from impodo.domain.workspace.transfer_identity_aliases import (
     is_composite_identity_alias_field,
 )
@@ -458,10 +459,30 @@ def _matching_rows(
             else ()
         )
         recursive_scope_fields = {candidate["field_name"] for candidate in available_scopes if candidate["recursive"]}
-        primary_candidates = tuple(item for item in available if item["field_name"] in text_fields or bool(recursive_scope_fields))
+        direct_integer_scopes_by_field = {
+            key_name: {
+                candidate["field_name"] for candidate in available_scopes
+                if not candidate["recursive"] and direct_scoped_integer_key_problem(
+                    key_field, model_fields[candidate["field_name"]],
+                    model_fields[candidate["field_name"]].relation or "",
+                ) is None
+            }
+            for item in available
+            for key_name in (item["field_name"],)
+            for key_field in (model_fields[key_name],)
+            if key_field.type == "integer" and workspace_state.saved_restore_generation_id is None
+        }
+        direct_integer_fields = {name for name, scopes in direct_integer_scopes_by_field.items() if scopes}
+        primary_candidates = tuple(item for item in available if item["field_name"] in text_fields or bool(recursive_scope_fields) or item["field_name"] in direct_integer_fields)
         if submitted is None and dataset.dataset_id not in result_by_dataset and governed_identity is None and model in schema_models:
             recommendation = recommend_business_key(schema_models[model])
-            if recommendation is not None and recommendation.scope_fields and recommendation.scope_fields[0] in recursive_scope_fields:
+            if recommendation is not None and recommendation.scope_fields and (
+                recommendation.scope_fields[0] in recursive_scope_fields
+                or (
+                    len(recommendation.scope_fields) == len(recommendation.key_fields) == 1
+                    and recommendation.scope_fields[0] in direct_integer_scopes_by_field.get(recommendation.key_fields[0], ())
+                )
+            ):
                 available_fields = {item["field_name"]: item["stable_key"] for item in available}
                 if set(recommendation.key_fields).issubset(available_fields) and set(recommendation.scope_fields).issubset(item["field_name"] for item in available_scopes):
                     selected_keys = tuple(available_fields[name] for name in recommendation.key_fields)
@@ -530,6 +551,7 @@ def _matching_rows(
                 "model_label": model_labels.get(model) or dataset.name,
                 "candidates": available,
                 "primary_candidates": primary_candidates,
+                "direct_integer_key_available": bool(direct_integer_fields),
                 "selected_keys": selected_keys,
                 "scope_candidates": available_scopes,
                 "hierarchy_external_candidates": tuple(item for item in available_scopes if not item["recursive"]) if recursive_scope_fields else (),
@@ -1045,6 +1067,9 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
                 read_identity=identity,
                 reader=context.destination_match_reader,
                 allow_hierarchy_updates=True,
+                allow_scoped_integer_keys=True,
+                allow_incoming_direct_scope=True,
+                allow_populated_hierarchy_scope=True,
                 allow_composite_identity_aliases=True,
                 recorded_by=actor.identity.display_name,
                 source_origins=source_origins,
@@ -1545,6 +1570,9 @@ def build_destination_matching_router(context: WebContext) -> APIRouter:
                 read_identity=identity,
                 reader=context.destination_match_reader,
                 allow_hierarchy_updates=True,
+                allow_scoped_integer_keys=True,
+                allow_incoming_direct_scope=True,
+                allow_populated_hierarchy_scope=True,
                 allow_composite_identity_aliases=True,
                 recorded_by=actor.identity.display_name,
                 source_origins=source_origins,

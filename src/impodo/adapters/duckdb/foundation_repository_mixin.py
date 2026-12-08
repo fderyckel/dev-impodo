@@ -13,16 +13,25 @@ if TYPE_CHECKING:
     import duckdb
 
     from impodo.application.data_version.company_acceptance_receipt import (
-        CompanySourceAcceptanceReceipt,
+        CompanyArchiveSourceAcceptanceReceipt,
+        CompanyCaptureAcceptanceReceipt,
+    )
+    from impodo.application.data_version.company_archive_coordinator import (
+        CompanyArchiveRestoreCoordinator,
     )
     from impodo.application.data_version.source_packages import (
         DataVersionSourcePackage,
         WorkspaceSourceProjection,
     )
+    from impodo.application.odoo_saved_company_archive import (
+        RetainedCompanyArchiveImport,
+    )
+    from impodo.domain.odoo.source_company_scope import CompanyArchiveSourceOrigin
     from impodo.domain.project.foundation import (
         FaultInjector,
         MigrationOperationIntent,
         MigrationOperationKind,
+        MigrationOperationState,
     )
     from impodo.domain.run.setup import MigrationRunTargetSetup
     from impodo.domain.shared.access import Actor
@@ -135,11 +144,26 @@ class FoundationRepositoryMixin:
             stage: str,
         ) -> None: ...
 
+        def create_data_version(
+            self, data_version: DataVersion, *, expected_workspace_revision: int,
+            operation_id: str, request_hash: str, actor: Actor, fault: FaultInjector | None = None,
+        ) -> DataVersion: ...
+
         def _insert_data_version_if_needed(
             self,
             data_version: DataVersion,
             intent: MigrationOperationIntent,
             actor: Actor,
+        ) -> None: ...
+
+        def _complete_data_version_store(
+            self, stored: DataVersion, intent: MigrationOperationIntent,
+            *, fault: FaultInjector | None = None,
+        ) -> DataVersion: ...
+
+        def _insert_data_version_in_transaction(
+            self, connection: duckdb.DuckDBPyConnection, data_version: DataVersion,
+            intent: MigrationOperationIntent, actor: Actor,
         ) -> None: ...
 
         def _insert_run_if_needed(
@@ -217,6 +241,29 @@ class FoundationRepositoryMixin:
             package: DataVersionSourcePackage,
         ) -> None: ...
 
+        def require_archive_source_owner(
+            self, project_id: str, data_version_id: str, origin: CompanyArchiveSourceOrigin,
+        ) -> RetainedCompanyArchiveImport: ...
+
+        def _require_archive_source_owner_in_transaction(
+            self, connection: duckdb.DuckDBPyConnection, project_id: str, data_version_id: str,
+            origin: CompanyArchiveSourceOrigin,
+        ) -> RetainedCompanyArchiveImport: ...
+
+        def _archive_source_owner_in_transaction(
+            self, connection: duckdb.DuckDBPyConnection, project_id: str, data_version_id: str,
+            origin: CompanyArchiveSourceOrigin,
+        ) -> tuple[RetainedCompanyArchiveImport, CompanyArchiveRestoreCoordinator | None, MigrationOperationState | None]: ...
+
+        def _require_archive_coordinator_owner_in_transaction(
+            self, connection: duckdb.DuckDBPyConnection, project_id: str, data_version_id: str,
+            origin: CompanyArchiveSourceOrigin,
+        ) -> tuple[CompanyArchiveRestoreCoordinator, MigrationOperationState]: ...
+
+        def _fence_archive_company_source(
+            self, connection: duckdb.DuckDBPyConnection, receipt: CompanyArchiveSourceAcceptanceReceipt,
+        ) -> None: ...
+
         def _freeze_source_store(
             self,
             data_version: DataVersion,
@@ -225,7 +272,7 @@ class FoundationRepositoryMixin:
             expected_package_revision: int,
             frozen_at: datetime,
             actor: Actor,
-            company_acceptance: CompanySourceAcceptanceReceipt | None = None,
+            company_acceptance: CompanyCaptureAcceptanceReceipt | None = None,
         ) -> None: ...
 
         def _commit_source_freeze(

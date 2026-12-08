@@ -18,6 +18,9 @@ from impodo.application.destination_matching_service import (
     destination_match_scope_candidates,
 )
 from impodo.application.odoo_saved_data_jobs import SavedOdooActionError
+from impodo.application.odoo_saved_restore_identity import (
+    resolve_saved_restore_identity,
+)
 from impodo.application.schema_workspace_service import _schema_field_from_metadata
 from impodo.application.transfer_order_service import TransferOrderService
 from impodo.application.transfer_preflight_service import TransferPreflightService
@@ -29,7 +32,11 @@ from impodo.domain.odoo_database_binding import (
     OdooDatabaseGeneration,
     database_scope_hash,
 )
-from impodo.domain.odoo_relationship_scope import OdooRelationshipCaptureAction
+from impodo.domain.odoo_provenance import OdooOriginBatch
+from impodo.domain.odoo_relationship_scope import (
+    OdooRelationshipCaptureAction,
+    OdooRelationshipScope,
+)
 from impodo.domain.odoo_restore import (
     OdooRestorePlan,
     RestoreCreateDefault,
@@ -43,8 +50,11 @@ from impodo.domain.odoo_saved_data import (
 from impodo.domain.shared.access import Actor, Capability
 from impodo.domain.shared.tenancy import AuthorizationReceipt, RequestOrganizationScope
 from impodo.domain.source_binding import OdooSourceBinding
-from impodo.domain.workspace.business_keys import recommend_business_key
-from impodo.domain.workspace.contracts import SchemaModel
+from impodo.domain.workspace.contracts import (
+    OdooSchemaCatalog,
+    SchemaModel,
+    SourceSelection,
+)
 from impodo.domain.workspace.errors import WorkspaceError
 from impodo.domain.workspace.transfer_identity_aliases import (
     ProtectedIdentityAliasRulesReference,
@@ -64,7 +74,7 @@ from impodo.web.target_credentials import (
 
 from .database_bindings import frozen_database_guard, review_database_binding
 from .page_reads import run_local_operation_sync
-from .target_readers import _company_choice_connector
+from .target_readers import company_choice_connector
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +258,45 @@ def _pending_restore(
         offset += len(bindings)
 
 
+def _read_restore_source_projection(
+    context: WebContext,
+    workspace_id: str,
+) -> tuple[SourceSelection, OdooSchemaCatalog, OdooRelationshipScope | None]:
+    """Read the local frozen selection, schema and scope in one owned phase."""
+
+    def read():
+        return (
+            context.queries.get_source_selection(workspace_id),
+            context.queries.get_odoo_schema_catalog(workspace_id),
+            context.queries.get_current_odoo_relationship_scope(workspace_id),
+        )
+
+    selection, schema, relationship_scope = run_local_operation_sync(read)
+    if selection is None or schema is None:
+        raise WorkspaceError("The complete saved data version is unavailable")
+    return selection, schema, relationship_scope
+
+
+def _read_restore_origins(
+    context: WebContext,
+    workspace_id: str,
+    selection: SourceSelection,
+    *,
+    actor: Actor,
+) -> dict[str, tuple[OdooOriginBatch, ...]]:
+    """Authenticate all selected manifests with one bounded local owner."""
+
+    dataset_ids = tuple(dataset.dataset_id for dataset in selection.datasets)
+    origins = run_local_operation_sync(
+        lambda: context.odoo_provenance.read_current_origins_by_dataset(
+            workspace_id, actor=actor, dataset_ids=dataset_ids,
+        )
+    )
+    if set(origins) != set(dataset_ids):
+        raise WorkspaceError("A saved relationship artifact is missing")
+    return origins
+
+
 def restore_saved_odoo_data(
     context: WebContext,
     project_id: str,
@@ -378,7 +427,7 @@ def restore_saved_odoo_data(
     )
     destination_guard()
     companies = (
-        _company_choice_connector(destination, credential.secret)
+        company_choice_connector(destination, credential.secret)
         .get_company_access()
         .choices
     )
@@ -398,8 +447,25 @@ def restore_saved_odoo_data(
             expected_revision=state.revision,
         )
     )
-    destination = transfer_destination_workspace(state)
-    models = tuple(sorted(state.intended_models))
+    # The destination projection intentionally omits the source workspace's
+    # model-selection fields. Use the immutable saved capture's exact selected
+    # datasets, including linked/reference-only models and empty providers,
+    # rather than source UI roots or destination auto-discovery.
+    selection, schema, relationship_scope = _read_restore_source_projection(
+        context, state.workspace_id
+    )
+    source_by_model = {model.name: model for model in schema.models}
+    if not selection.datasets or any(
+        not isinstance(dataset.source, OdooSourceBinding)
+        or dataset.source.model not in source_by_model
+        for dataset in selection.datasets
+    ):
+        raise WorkspaceError("The complete saved Odoo record types are unavailable")
+    models = tuple(sorted({
+        dataset.source.model for dataset in selection.datasets
+        if isinstance(dataset.source, OdooSourceBinding)
+    }))
+    destination = replace(transfer_destination_workspace(state), intended_models=models)
     identity = context.read_identity_probe(destination, credential.secret, models)
     metadata = context.schema_reader(destination, credential.secret)
     state = run_local_operation_sync(
@@ -413,21 +479,9 @@ def restore_saved_odoo_data(
             odoo_version=metadata.fingerprint.odoo_version,
         )
     )
-    selection = run_local_operation_sync(
-        lambda: context.queries.get_source_selection(state.workspace_id)
-    )
-    schema = run_local_operation_sync(
-        lambda: context.queries.get_odoo_schema_catalog(state.workspace_id)
-    )
-    relationship_scope = run_local_operation_sync(
-        lambda: context.queries.get_current_odoo_relationship_scope(state.workspace_id)
-    )
-    if selection is None or schema is None:
-        raise WorkspaceError("The complete saved data version is unavailable")
     settings = json.loads(profile.settings_json)
     plans: dict[str, OdooRestorePlan] = {}
     choices: list[DestinationMatchKeyChoice] = []
-    source_by_model = {model.name: model for model in schema.models}
     scope_candidates = destination_match_scope_candidates(selection, schema, relationship_scope)
     errors: list[str] = []
     field_rows: list[dict[str, object]] = []
@@ -439,27 +493,19 @@ def restore_saved_odoo_data(
             raise WorkspaceError("Choose an Odoo saved data version")
         source = source_by_model[dataset.source.model]
         columns = {column.source_name: column.stable_key for column in dataset.columns}
-        recommendation = recommend_business_key(source)
-        supplied_keys = settings.get("keys", {}).get(source.name)
-        keys = (
-            tuple(supplied_keys)
-            if supplied_keys
-            else recommendation.key_fields
-            if recommendation
-            else ()
+        matching_identity = resolve_saved_restore_identity(
+            source, odoo_version=schema.odoo_version,
+            supplied_keys=settings.get("keys", {}).get(source.name, ()),
+            supplied_scopes=settings.get("scopes", {}).get(source.name, ()),
+            scope_candidates=dict(scope_candidates.get(dataset.dataset_id, ())),
         )
-        matching_scopes = tuple(settings.get("scopes", {}).get(source.name, ()))
+        keys, matching_scopes = matching_identity.keys, matching_identity.scopes
+        if matching_identity.problem is not None:
+            errors.append(f"{source.label}: {matching_identity.problem}")
+            continue
         aliases = alias_rules_by_model.get(source.name)
         if aliases is not None and (aliases.key_fields != keys or matching_scopes):
             errors.append(f"Review the reference mappings and matching fields for {source.label}")
-            continue
-        if matching_scopes and (
-            len(matching_scopes) != 1
-            or matching_scopes[0] not in {
-                name for name, _label in scope_candidates.get(dataset.dataset_id, ())
-            }
-        ):
-            errors.append(f"Review the parent or company used to match {source.label}")
             continue
         if not keys or any(key not in columns for key in keys):
             errors.append(f"Choose portable matching fields for {source.label}")
@@ -648,16 +694,9 @@ def restore_saved_odoo_data(
             tuple(field_rows),
             tuple(default_rows),
         )
-    origins = {}
-    for dataset in selection.datasets:
-        protected = run_local_operation_sync(
-            lambda dataset=dataset: context.odoo_provenance.read_current_origins(
-                state.workspace_id, actor=actor, dataset_id=dataset.dataset_id
-            )
-        )
-        if protected is None:
-            raise WorkspaceError("A saved relationship artifact is missing")
-        origins[dataset.dataset_id] = protected[1]
+    origins = _read_restore_origins(
+        context, state.workspace_id, selection, actor=actor
+    )
     matching = DestinationMatchingService(context.categorical_coverage, local_operation=run_local_operation_sync)
     records = []
 
@@ -675,6 +714,8 @@ def restore_saved_odoo_data(
             reader=context.destination_match_reader,
             record_snapshot_sink=records.append,
             allow_composite_identity_aliases=True,
+            allow_populated_hierarchy_scope=True,
+            allow_scoped_integer_keys=True,
             recorded_by=actor.identity.display_name,
             source_origins=origins,
             relationship_scope=relationship_scope,

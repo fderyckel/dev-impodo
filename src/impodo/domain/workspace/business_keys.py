@@ -368,6 +368,16 @@ def governed_transfer_identity(
     return identity
 
 
+def governed_transfer_identity_requires_blank_hierarchy_scope(
+    *, model: str, odoo_version: str,
+) -> bool:
+    """Keep the versioned native hierarchy boundary explicitly blank."""
+    major = recognize_odoo_version(odoo_version).major
+    profile = _TRANSFER_IDENTITY_PROFILES.get((model, major)) if major is not None else None
+    spec = profile.identity.hierarchy_spec if profile is not None else None
+    return spec is not None and len(spec.scope_fields) == 2
+
+
 def governed_transfer_identity_shape_problem(
     *, model: str, odoo_version: str, key_fields: Sequence[str], scope_fields: Sequence[str],
 ) -> str | None:
@@ -537,7 +547,7 @@ def _constraint_candidates(
     candidates = []
     seen: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
     for constraint in model.unique_constraints:
-        names = _unique_fields(constraint.definition)
+        names = unique_constraint_fields(constraint.definition)
         if not names or any(name not in fields for name in names):
             continue
         selected = tuple(fields[name] for name in names)
@@ -566,7 +576,8 @@ def _constraint_candidates(
     return candidates
 
 
-def _unique_fields(definition: str) -> tuple[str, ...]:
+def unique_constraint_fields(definition: str) -> tuple[str, ...]:
+    """Return exact native UNIQUE column names, never inferred expressions or indexes."""
     match = _UNIQUE_DEFINITION.fullmatch(definition)
     if match is None:
         return ()

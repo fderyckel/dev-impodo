@@ -91,7 +91,17 @@ def read_retirement_references(
                EXISTS(SELECT 1 FROM data_version d WHERE d.parent_data_version_id = s.data_version_id),
                EXISTS(SELECT 1 FROM saved_odoo_restore_profile p
                       JOIN migration_workspace w ON w.workspace_id = p.credential_workspace_id
-                      WHERE w.data_version_id = s.data_version_id)
+                      WHERE w.data_version_id = s.data_version_id),
+               EXISTS(SELECT 1 FROM project_operation_intent i
+                      WHERE i.project_id = s.project_id AND i.state = 'PENDING'
+                        AND (i.owner_id IN (s.workspace_id, s.data_version_id)
+                             OR EXISTS(SELECT 1 FROM migration_run r
+                                       WHERE r.migration_run_id = i.owner_id
+                                         AND r.data_version_id = s.data_version_id))),
+               (SELECT COUNT(*) FROM saved_odoo_version_use u
+                      WHERE u.released_at IS NULL AND
+                        (u.data_version_id = s.data_version_id OR
+                         (u.saved_data_id = s.saved_data_id AND u.version_number = ?)))
            FROM scope s""",
         [
             version.project_id,
@@ -99,11 +109,12 @@ def read_retirement_references(
             version.data_version_id,
             version.workspace_id,
             version.operation_id,
+            version.version_number,
         ],
     ).fetchone()
     if row is None:
         raise MigrationConflictError("Saved version references could not be verified")
-    counts = tuple(int(value) for value in row[:8])
+    counts = (*tuple(int(value) for value in row[:8]), int(row[18]))
     B = SavedOdooRetirementBlocker
     blockers = tuple(
         reason
@@ -117,6 +128,8 @@ def read_retirement_references(
             (row[10], B.RUN_REFERENCE),
             (row[11], B.OTHER_WORKSPACE),
             (row[12], B.OPEN_CAPTURE),
+            (row[17], B.PENDING_WORK),
+            (row[18], B.PROTECTED_USE),
         )
         if blocked
     )
@@ -154,12 +167,13 @@ def insert_saved_version_retirement(
 
 
 def retirement_for_operation(
-    connection: duckdb.DuckDBPyConnection, operation_id: str
+    connection: duckdb.DuckDBPyConnection, operation_id: str, *,
+    expected_workspace_id: str | None = None,
 ) -> SavedOdooVersionRetirement | None:
     """Read and verify the immutable result of a retirement operation."""
     row = connection.execute(
         """SELECT t.project_id, t.saved_data_id, t.version_number, t.data_version_id,
-                  t.operation_id, t.retirement_json, t.content_hash, v.content_hash
+                  t.operation_id, t.retirement_json, t.content_hash, v.content_hash, v.workspace_id
            FROM saved_odoo_version_retirement t
            JOIN saved_odoo_data_version v
              ON v.saved_data_id = t.saved_data_id AND v.version_number = t.version_number
@@ -169,6 +183,8 @@ def retirement_for_operation(
     ).fetchone()
     if row is None:
         return None
+    if expected_workspace_id is not None and str(row[8]) != expected_workspace_id:
+        raise MigrationConflictError("Retirement operation belongs to another capture workspace")
     try:
         payload = json.loads(str(row[5]))
         if not isinstance(payload, dict):

@@ -145,6 +145,7 @@ def write_saved_odoo_package(
     members: Mapping[str, Path | bytes],
     *,
     password: str,
+    expected_member_hashes: Mapping[str, str] | None = None,
 ) -> SavedOdooPackageManifest:
     """Encrypt explicit members into a new package without replacing a file.
 
@@ -152,12 +153,20 @@ def write_saved_odoo_package(
     All metadata and member bytes are encrypted. The caller must omit API keys
     and other credentials from the selected members. Source artifacts are read
     in bounded chunks, and failed exports leave no destination package.
+    Optional expected member hashes fence bytes against previously verified
+    immutable evidence before the encrypted container can be published.
     """
 
     password_bytes = _password_bytes(password)
     destination = Path(destination).absolute()
     _require_new_destination(destination)
     names = _member_names(members)
+    expected = dict(expected_member_hashes or {})
+    if not expected.keys() <= set(names) or any(
+        not isinstance(value, str) or _HASH.fullmatch(value) is None
+        for value in expected.values()
+    ):
+        raise SavedOdooPackageError("The saved data member evidence is invalid")
     try:
         with tempfile.TemporaryDirectory(
             prefix=".impodo-saved-export-", dir=destination.parent
@@ -169,6 +178,10 @@ def write_saved_odoo_package(
             with ZipFile(archive_path, "w", compression=ZIP_STORED) as archive:
                 for name in names:
                     member = _write_member(archive, name, members[name])
+                    if name in expected and member.sha256 != expected[name]:
+                        raise SavedOdooPackageError(
+                            "A saved data member changed during export"
+                        )
                     total_bytes += member.size_bytes
                     if total_bytes > SAVED_ODOO_PACKAGE_MAX_TOTAL_BYTES:
                         raise SavedOdooPackageError(

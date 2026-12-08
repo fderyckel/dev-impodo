@@ -17,7 +17,7 @@ The application continues its existing release numbering.
 | Application release | [`pyproject.toml`](../../../pyproject.toml), currently `26.11.1` | Use `YY.MM.W` for the maintainer-selected weekly slot and create the matching `v<version>` Git tag when releasing. Synchronize the package entry in `uv.lock` with uv after changing the release version. |
 | Release bundle | [`scripts/internal_release.py`](../../../scripts/internal_release.py) | Keep the application version, Git revision, artifact hashes, and validation evidence together in the immutable manifest. |
 | Workspace engine | [`domain/shared/schema.py`](../../../src/impodo/domain/shared/schema.py) | Baseline version 1 in generation `impodo-workspace-engine-2026-10-31-workspace-owned`. Version 9 records which validation each mapping revision currently uses. |
-| Project registry | [`schema/migration_registry.py`](../../../src/impodo/adapters/duckdb/schema/migration_registry.py) | Baseline version 1 in generation `impodo-migration-registry-2026-10-31-project-root`; version 2 adds saved Odoo data, and current version 3 ensures that restore profiles are available. |
+| Project registry | [`schema/migration_registry.py`](../../../src/impodo/adapters/duckdb/schema/migration_registry.py) | Baseline version 1 in generation `impodo-migration-registry-2026-10-31-project-root`; current version 12 binds one local read-holder proof to the complete exact claim group, including an adjacent comparison pair. Version 11 introduced singleton archive holder proofs; version 10 added metadata-only retired-evidence review receipts. |
 | Data version store | [`schema/data_version_store.py`](../../../src/impodo/adapters/duckdb/schema/data_version_store.py) | Start at version 1 in generation `impodo-data-version-store-2026-10-31-project-owned`. |
 | Workspace reference store | [`schema/migration_workspace_store.py`](../../../src/impodo/adapters/duckdb/schema/migration_workspace_store.py) | Start at version 1 in generation `impodo-migration-workspace-2026-10-31-reference-only`. |
 | PostgreSQL control schema | [`control_schema.py`](../../../src/impodo/adapters/postgresql/control_schema.py) and [`migrations.py`](../../../src/impodo/adapters/postgresql/migrations.py) | Start at version 1 in generation `impodo-control-2026-10-31`, with one checksummed initial migration. |
@@ -45,6 +45,24 @@ and rolls back its table, version, and migration-ledger changes.
 The [registry upgrade tests](../../../tests/integration/duckdb/test_registry_restore_profile_upgrade.py)
 check row preservation and rollback. The [saved-project startup tests](../../../tests/integration/web/test_saved_project_startup.py)
 also reopen the application and the project's saved files after the upgrade.
+
+Registry version 4 adds durable saved Odoo capture recovery, version 5 adds
+database generation authority, and version 6 adds saved Odoo version retirement
+records. Version 7 adds company transfer group identities, draft owners and
+immutable revisions. The group draft registry stores local ownership, evidence
+digests and authenticated artifact pointers; protected record values remain in
+the encrypted Project evidence store. A persisted draft is not a group or child
+approval and cannot authorize transfers. The [version 7 upgrade test](../../../tests/integration/duckdb/test_company_group_draft_upgrade.py)
+checks the additive upgrade and preservation of prior identities.
+Version 8 adds protected group child-draft ownership. Version 9 records
+individual saved-version uses before a reader materializes protected data.
+Readers release the claims explicitly; interrupted claims continue to protect
+the exact version from retirement. The
+[registry tests](../../../tests/integration/duckdb/test_odoo_saved_data_repository.py)
+check the upgrade, independent readers and competing retirement transactions.
+Version 10 also retains exact reviewed metadata inventories for isolated
+retired singleton captures. It preserves version 9 claims and records no
+deletion authority, storage release or reclaimable space.
 
 ## Change storage after this baseline
 

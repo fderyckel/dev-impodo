@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import StrEnum
 
+from impodo.domain.odoo_saved_company_data import SavedOdooCompanyDataVersion
+from impodo.domain.odoo_saved_data import SavedOdooDataVersion
 from impodo.domain.project.foundation import (
     MigrationConflictError,
     require_aware,
@@ -18,6 +20,161 @@ from impodo.domain.serialization import content_hash
 from impodo.domain.shared.access import ActorIdentity
 
 MAX_RETENTION_RUN_DETAILS = 50
+
+
+class SavedOdooVersionUseKind(StrEnum):
+    """Name the protected operation holding an immutable saved version."""
+
+    ARCHIVE = "ARCHIVE"
+    COMPARISON = "COMPARISON"
+    RESTORE = "RESTORE"
+
+
+@dataclass(frozen=True, slots=True)
+class SavedOdooVersionUse:
+    """A durable shared-read claim incompatible with exclusive retirement.
+
+    There is intentionally no time-based expiry or implicit takeover. A stopped
+    process cannot prove that all outstanding readers have stopped. A claim
+    remains protective until the exact holder releases it.
+    """
+
+    use_id: str
+    project_id: str
+    saved_data_id: str
+    version_number: int
+    workspace_id: str
+    data_version_id: str
+    version_hash: str
+    kind: SavedOdooVersionUseKind
+    actor: ActorIdentity
+    acquired_at: datetime
+
+    def __post_init__(self) -> None:
+        for name in (
+            "use_id", "project_id", "saved_data_id", "workspace_id", "data_version_id",
+        ):
+            require_uuid(getattr(self, name), name)
+        require_revision(self.version_number, "version_number")
+        require_hash(self.version_hash, "version_hash")
+        object.__setattr__(self, "kind", SavedOdooVersionUseKind(self.kind))
+        require_aware(self.acquired_at, "acquired_at")
+
+    @classmethod
+    def for_version(
+        cls, version: SavedOdooDataVersion | SavedOdooCompanyDataVersion, *, use_id: str,
+        actor: ActorIdentity, kind: SavedOdooVersionUseKind, acquired_at: datetime,
+    ) -> SavedOdooVersionUse:
+        """Bind the exact validated version to one new independent use."""
+        return cls(
+            use_id, version.project_id, version.saved_data_id, version.version_number,
+            version.workspace_id, version.data_version_id, version.content_hash,
+            kind, actor, acquired_at,
+        )
+
+    @property
+    def content_hash(self) -> str:
+        """Hash the immutable claim, excluding the later release marker."""
+        return content_hash(asdict(self))
+
+
+@dataclass(frozen=True, slots=True)
+class SavedOdooReadHolder:
+    """Immutable identity of a local OS-owned lock acquired before a claim."""
+
+    holder_id: str
+    device: int
+    inode: int
+    file_hash: str
+
+    def __post_init__(self) -> None:
+        require_uuid(self.holder_id, "holder_id")
+        require_hash(self.file_hash, "holder_file_hash")
+        if (
+            type(self.device) is not int or self.device < 0
+            or type(self.inode) is not int or self.inode < 1
+        ):
+            raise MigrationConflictError("The saved-data holder file identity is unavailable")
+
+    @property
+    def content_hash(self) -> str:
+        """Hash the immutable original local lock identity."""
+        return content_hash(asdict(self))
+
+
+@dataclass(frozen=True, slots=True)
+class SavedOdooReadUseEvidence:
+    """Bind the exact whole read operation to its original local holder proof."""
+
+    claim: SavedOdooVersionUse
+    holder: SavedOdooReadHolder | None
+    companions: tuple[SavedOdooVersionUse, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "companions", tuple(sorted(self.companions, key=lambda item: item.use_id)))
+        claims = self.claims
+        if self.holder is None:
+            if self.companions:
+                raise MigrationConflictError("An unproved read cannot assert companion claims")
+            return
+        if (
+            len({item.use_id for item in claims}) != len(claims)
+            or any(
+                (item.project_id, item.saved_data_id, item.kind, item.actor, item.acquired_at)
+                != (self.claim.project_id, self.claim.saved_data_id, self.claim.kind, self.claim.actor, self.claim.acquired_at)
+                for item in claims
+            )
+            or (
+                self.claim.kind is SavedOdooVersionUseKind.COMPARISON
+                and (len(claims) != 2 or abs(claims[0].version_number - claims[1].version_number) != 1)
+            )
+            or (self.claim.kind is not SavedOdooVersionUseKind.COMPARISON and len(claims) != 1)
+        ):
+            raise MigrationConflictError("The exact saved-data read group is incomplete")
+
+    @property
+    def claims(self) -> tuple[SavedOdooVersionUse, ...]:
+        """Return all claims protected by the same original descriptor."""
+        return tuple(sorted((self.claim, *self.companions), key=lambda item: item.use_id))
+
+    @property
+    def batch_hash(self) -> str:
+        """Hash the complete immutable claim membership independent of selection."""
+        return saved_read_batch_hash(tuple((item.use_id, item.content_hash) for item in self.claims))
+
+    @property
+    def content_hash(self) -> str:
+        """Bind the selected claim, entire batch and holder into a review identity."""
+        payload = asdict(self)
+        if not self.companions:
+            # Preserve the exact singleton review hash committed by v11.
+            payload.pop("companions")
+        return content_hash(payload)
+
+
+def saved_read_batch_hash(identities: tuple[tuple[str, str], ...]) -> str:
+    """Bind exact claim identifiers and hashes in deterministic order."""
+    return content_hash(tuple(sorted(identities)))
+
+
+@dataclass(frozen=True, slots=True)
+class SavedOdooReadUseRecovery:
+    """Audit explicit abandoned-read recovery, not normal holder release."""
+
+    use_id: str
+    evidence_hash: str
+    actor: ActorIdentity
+    recovered_at: datetime
+
+    def __post_init__(self) -> None:
+        require_uuid(self.use_id, "use_id")
+        require_hash(self.evidence_hash, "read_use_evidence_hash")
+        require_aware(self.recovered_at, "read_recovered_at")
+
+    @property
+    def content_hash(self) -> str:
+        """Bind the audited explicit release to its exact reviewed evidence."""
+        return content_hash(asdict(self))
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +200,8 @@ class SavedOdooRetirementBlocker(StrEnum):
     RUN_REFERENCE = "RUN_REFERENCE"
     OTHER_WORKSPACE = "OTHER_WORKSPACE"
     OPEN_CAPTURE = "OPEN_CAPTURE"
+    PENDING_WORK = "PENDING_WORK"
+    PROTECTED_USE = "PROTECTED_USE"
 
     @property
     def explanation(self) -> str:
@@ -59,6 +218,8 @@ class SavedOdooRetirementBlocker(StrEnum):
             self.RUN_REFERENCE: "An active, incomplete, or additional run uses these records. Keep this version until those references are resolved.",
             self.OTHER_WORKSPACE: "Another workspace uses these records. Keep this version while that workspace remains.",
             self.OPEN_CAPTURE: "The originating capture workspace is open. Retirement is available only after it has been closed.",
+            self.PENDING_WORK: "Finish or recover pending project operations on this capture before changing saved-version retention.",
+            self.PROTECTED_USE: "Finish the protected saved-data read or restore preparation before changing retention. An interrupted read needs verified recovery; elapsed time cannot release its claim.",
         }[self]
 
 
@@ -78,6 +239,9 @@ class SavedOdooRetentionReferences:
     runs: tuple[SavedOdooRunReference, ...]
     definition_revision: int
     retirement_blockers: tuple[SavedOdooRetirementBlocker, ...]
+    internal_capture_workspace_revision: int | None
+    internal_capture_close_blocker: str | None
+    protected_use_count: int
 
 
 class SavedOdooVersionRetiredError(MigrationConflictError):

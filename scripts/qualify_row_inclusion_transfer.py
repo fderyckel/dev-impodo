@@ -25,20 +25,33 @@ from impodo.application.destination_matching_service import (
     DestinationMatchingService,
     DestinationMatchKeyChoice,
 )
+from impodo.application.odoo_connection_service import OdooConnectionPurpose
 from impodo.application.shared.build_contract import PROCESS_BUILD_CONTRACT
 from impodo.domain.execution.odoo_scope import OdooApiScope, OdooModelScope
 from impodo.domain.odoo.contracts import ConnectorError, RecordRequest
+from impodo.domain.odoo_provenance import OdooOriginBatch
+from impodo.domain.odoo_relationship_scope import OdooRelationshipScope
 from impodo.domain.odoo_source_scope import (
     propose_related_odoo_data,
     related_model_can_be_selected,
 )
-from impodo.domain.shared.models import canonical_json_bytes
+from impodo.domain.shared.access import Actor
+from impodo.domain.shared.models import canonical_json_bytes, target_identity_hash
+from impodo.domain.workspace.contracts import SourceSelection
 from impodo.domain.workspace.errors import WorkspaceError
-from impodo.domain.workspace.workbench import transfer_destination_workspace
+from impodo.domain.workspace.workbench import (
+    SourceMode,
+    WorkspaceState,
+    WorkspaceStatus,
+    transfer_destination_workspace,
+)
 from impodo.web.app import create_local_app
 from impodo.web.composition.odoo_company import read_company_access
+from impodo.web.composition.page_reads import run_local_operation_sync
+from impodo.web.context import WebContext
 from impodo.web.target_credentials import TargetCredentialRole, get_target_credential
 from tests.support.browser_scenarios import (
+    POST_HEADERS,
     ProjectWorkspaceBuilder,
     _csrf,
     _wait_for_load,
@@ -69,6 +82,101 @@ CASES = (
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+class SourceConnectionQualificationError(RuntimeError):
+    """A value-free qualification source-connection failure."""
+
+
+class SourceMatchingQualificationError(RuntimeError):
+    """A value-free qualification repeat-matching evidence failure."""
+
+
+def read_qualification_repeat_source_evidence(
+    context: WebContext,
+    workspace_id: str,
+    selection: SourceSelection,
+    *,
+    actor: Actor,
+) -> tuple[dict[str, tuple[OdooOriginBatch, ...]], OdooRelationshipScope]:
+    """Read exact protected origins and scope within the caller's local operation."""
+
+    dataset_ids = tuple(dataset.dataset_id for dataset in selection.datasets)
+    origins = context.odoo_provenance.read_current_origins_by_dataset(
+        workspace_id, actor=actor, dataset_ids=dataset_ids,
+    )
+    scope = context.queries.get_current_odoo_relationship_scope(workspace_id)
+    if set(origins) != set(dataset_ids) or scope is None:
+        raise SourceMatchingQualificationError(
+            "Repeat matching requires complete protected source evidence and a reviewed scope"
+        )
+    return origins, scope
+
+
+def check_source_connection(
+    client: TestClient,
+    csrf_token: str,
+    context: WebContext,
+    workspace_id: str,
+    source_config: Json2Config,
+) -> None:
+    """Check a registered fixture's exact source through the binding-owning route."""
+
+    expected_hash = target_identity_hash(
+        connection_mode=source_config.connection_mode,
+        base_url=source_config.base_url,
+        database=source_config.database,
+    )
+
+    def matches(state: WorkspaceState) -> bool:
+        return (
+            state.workspace_id == workspace_id
+            and state.source_mode is SourceMode.ODOO
+            and state.status is WorkspaceStatus.REGISTERED
+            and state.odoo_connection_mode is not None
+            and target_identity_hash(
+                connection_mode=state.odoo_connection_mode.value,
+                base_url=state.odoo_base_url,
+                database=state.odoo_database,
+            ) == expected_hash
+        )
+
+    current = context.queries.get(workspace_id)
+    if not matches(current):
+        raise SourceConnectionQualificationError(
+            "The qualification workspace does not match the configured Odoo source"
+        )
+    response = client.post(
+        f"/workspaces/{workspace_id}/target",
+        data={
+            "csrf_token": csrf_token,
+            "revision": str(current.revision),
+            "odoo_connection_mode": source_config.connection_mode,
+            "odoo_base_url": source_config.base_url,
+            "odoo_database": source_config.database,
+            "intended_applications": list(current.intended_applications),
+            "read_api_key": source_config.api_key,
+            "read_api_key_storage": "session",
+            "action": "test",
+        },
+        headers=POST_HEADERS,
+        follow_redirects=False,
+    )
+    if response.status_code != 303:
+        raise SourceConnectionQualificationError(
+            f"Source connection check returned HTTP {response.status_code}"
+        )
+    checked = context.queries.get(workspace_id)
+    if not matches(checked):
+        raise SourceConnectionQualificationError(
+            "The qualification source changed during connection checking"
+        )
+    # REMOTE failures can also redirect, so HTTP 303 alone is not evidence.
+    status = context.remote_connections.get(checked, OdooConnectionPurpose.SOURCE_READ)
+    if not status.ready or status.target_hash != expected_hash:
+        raise SourceConnectionQualificationError(
+            "The Odoo source connection check did not establish readiness"
+        )
 
 
 @dataclass(frozen=True)
@@ -290,9 +398,16 @@ def run_case(source, destination, case, storage):
             state.workspace_id, actor=actor, expected_revision=state.revision
         )
         workspace_id, base = state.workspace_id, f"/workspaces/{state.workspace_id}"
+        phase = "source_connection"
+        check_source_connection(
+            client,
+            _csrf(client.get("/projects").text),
+            context,
+            workspace_id,
+            source.config(),
+        )
         phase = "source_schema"
         print(case + ": capturing live source", flush=True)
-        post(base + "/sources/odoo-read-credential", {"read_api_key": source.key})
         post(base + "/schema/models/refresh", {})
         post(base + "/schema/capture", {"return_to_sources": "1"})
         phase = "relationship_review"
@@ -611,16 +726,25 @@ def run_case(source, destination, case, storage):
             counters["accepted_rows"] == 2 and counters["accepted_batches"] == 2,
             "A create batch was replayed",
         )
+        phase = "repeat_preview"
         state = context.queries.get(workspace_id)
         credential = get_target_credential(
             context.secret_store, state, TargetCredentialRole.DESTINATION_TRANSFER
         )
+        if selection is None or schema is None or credential is None:
+            raise SourceMatchingQualificationError(
+                "Repeat matching requires the frozen source and destination credential"
+            )
         target = transfer_destination_workspace(state)
         identity = context.read_identity_probe(
             target, destination.key, ("res.partner",)
         )
-        origins = context.odoo_provenance.read_current_origins(
-            workspace_id, actor=actor, dataset_id=dataset.dataset_id
+        origins, relationship_scope = run_local_operation_sync(
+            read_qualification_repeat_source_evidence,
+            context,
+            workspace_id,
+            selection,
+            actor=actor,
         )
         repeat = DestinationMatchingService(context.categorical_coverage).check(
             state,
@@ -639,11 +763,13 @@ def run_case(source, destination, case, storage):
             read_identity=identity,
             reader=context.destination_match_reader,
             recorded_by=actor.identity.display_name,
-            source_origins={dataset.dataset_id: origins[1]},
+            source_origins=origins,
+            relationship_scope=relationship_scope,
             row_inclusion_confirmation_hash=state.destination_match_plan.row_inclusion_confirmation_hash,
         )
         require(
-            repeat.model_matches[0].destination_existing_key_count == 2
+            repeat.ready
+            and repeat.model_matches[0].destination_existing_key_count == 2
             and repeat.model_matches[0].destination_create_key_count == 0,
             "Repeat matching would create duplicate Contacts",
         )
@@ -660,7 +786,9 @@ def run_case(source, destination, case, storage):
         )
     except (OSError, RuntimeError, ValueError, ConnectorError, WorkspaceError) as error:
         evidence.update(status="FAILED", phase=phase, error_type=type(error).__name__)
-        if type(error) is RuntimeError:
+        if type(error) is RuntimeError or isinstance(
+            error, (SourceConnectionQualificationError, SourceMatchingQualificationError)
+        ):
             evidence["error"] = str(error)
     finally:
         if client is not None:

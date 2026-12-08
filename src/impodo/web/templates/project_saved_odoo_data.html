@@ -53,10 +53,10 @@
           <tbody>
             {% for item in definitions %}
               <tr>
-                <th scope="row">{{ item.label }}{% if definition and item.saved_data_id == definition.saved_data_id %} <span class="status current">Selected</span>{% endif %}</th>
+                <th scope="row">{{ item.label }}{% if (definition and item.saved_data_id == definition.saved_data_id) or (company_definition and item.saved_data_id == company_definition.saved_data_id) %} <span class="status current">Selected</span>{% endif %}</th>
                 <td>Odoo {{ item.odoo_major }}</td>
                 <td>{% if item.latest_version %}Version {{ item.latest_version }}{% else %}No data captured yet{% endif %}</td>
-                <td><a class="button action" href="/projects/{{ project.project_id }}/saved-odoo-data?selected={{ item.saved_data_id }}#capture-configuration">Open saved set</a></td>
+                <td>{% if item.company_set_count is not none %}{{ item.company_set_count }} companies · <a class="button action" href="/projects/{{ project.project_id }}/saved-odoo-data?group={{ item.saved_data_id }}{% if company_source %}&amp;source_workspace_id={{ company_source.workspace_id }}{% endif %}#company-capture">Open saved set</a>{% else %}<a class="button action" href="/projects/{{ project.project_id }}/saved-odoo-data?selected={{ item.saved_data_id }}#capture-configuration">Open saved set</a>{% endif %}</td>
               </tr>
             {% endfor %}
           </tbody>
@@ -65,8 +65,99 @@
     </section>
   {% endif %}
 
-  {% include "saved_odoo_data/_configuration.html" %}
-  {% include "saved_odoo_data/_versions.html" %}
+  {% if company_page %}
+    <section class="form-card" id="company-capture" aria-labelledby="company-capture-title">
+      <h2 id="company-capture-title">Multi-company saved data</h2>
+      {% if company_source %}
+        {% if company_source.acceptance_request_hash and (not company_definition or company_source.workspace_id != company_latest.workspace_id) %}
+          <form method="post" action="/projects/{{ project.project_id }}/saved-odoo-data/retain-company-capture" data-single-submit>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="workspace_id" value="{{ company_source.workspace_id }}">
+            <input type="hidden" name="acceptance_request_hash" value="{{ company_source.acceptance_request_hash }}">
+            <input type="hidden" name="data_version_revision" value="{{ company_source.data_version_revision }}">
+            <input type="hidden" name="operation_id" value="{{ operation_id }}">
+            {% if company_definition %}
+              <input type="hidden" name="group" value="{{ company_definition.saved_data_id }}">
+              <input type="hidden" name="revision" value="{{ company_definition.revision }}">
+              <input type="hidden" name="latest_version_hash" value="{{ company_latest.content_hash }}">
+              <p>Append this newly accepted capture to {{ company_definition.label }}.</p>
+              <button class="button action" type="submit">Save next version</button>
+            {% else %}
+              <label>Saved set name<input name="label" maxlength="300" required></label>
+              <button class="button action" type="submit">Save multi-company capture</button>
+            {% endif %}
+          </form>
+          {% if not company_definition and definitions %}<p>To append a version, open an existing multi-company saved set above.</p>{% endif %}
+        {% elif company_source.acceptance_request_hash %}
+          <p>This capture is already retained as version {{ company_latest.version_number }}.</p>
+        {% else %}
+          <p>Complete the company source capture before saving it.</p>
+          <a class="button action" href="/workspaces/{{ company_source.workspace_id }}/sources">Review source</a>
+        {% endif %}
+      {% endif %}
+      {% if company_definition and company_version %}
+        <h3>{{ company_definition.label }}</h3>
+        <p>{{ company_definition.company_set_count }} companies · Odoo {{ company_definition.odoo_major }} · Version {{ company_version.version_number }} · {{ company_version.captured_at.strftime('%Y-%m-%d %H:%M') }}</p>
+        {% if not company_source and company_version.version_number == company_latest.version_number %}
+          <form method="post" action="/projects/{{ project.project_id }}/saved-odoo-data/{{ company_definition.saved_data_id }}/start-company-refresh" data-single-submit>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="revision" value="{{ company_definition.revision }}">
+            <input type="hidden" name="latest_version_hash" value="{{ company_latest.content_hash }}">
+            <button class="button action" type="submit">Capture a fresh version</button>
+          </form>
+        {% endif %}
+        {% if company_latest.version_number > 1 %}
+          <form method="get" action="/projects/{{ project.project_id }}/saved-odoo-data">
+            <input type="hidden" name="group" value="{{ company_definition.saved_data_id }}">
+            <label>Version<input type="number" name="version" min="1" max="{{ company_latest.version_number }}" value="{{ company_version.version_number }}" required></label>
+            <button class="button action" type="submit">Open version</button>
+          </form>
+        {% endif %}
+        <details>
+          {% set model_count = company_version.row_counts|length %}{% set record_count = company_version.row_counts|sum(attribute=1) %}
+          <summary>{{ model_count }} {{ 'model' if model_count == 1 else 'models' }} · {{ record_count }} {{ 'record' if record_count == 1 else 'records' }}</summary>
+          <ul>{% for model, count in company_version.row_counts %}<li><code>{{ model }}</code>: {{ count }}</li>{% endfor %}</ul>
+        </details>
+        {% if company_version.version_number > 1 %}
+          <a href="/projects/{{ project.project_id }}/saved-odoo-data?group={{ company_definition.saved_data_id }}&amp;version={{ company_version.version_number }}&amp;compare=yes#company-comparison">Compare with previous</a>
+        {% endif %}
+        <details>
+          <summary>Download protected package</summary>
+          <form method="post" action="/projects/{{ project.project_id }}/saved-odoo-data/{{ company_definition.saved_data_id }}/versions/{{ company_version.version_number }}/download">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="company_set" value="yes">
+            <label>Package password<input type="password" name="package_password" minlength="8" autocomplete="new-password" required></label>
+            <button class="button action" type="submit">Download version {{ company_version.version_number }}</button>
+          </form>
+        </details>
+        {% if read_recovery_available %}<a href="/projects/{{ project.project_id }}/saved-odoo-data/{{ company_definition.saved_data_id }}/versions/{{ company_version.version_number }}/protected-reads">Review protected saved-data reads</a>{% endif %}
+        <p class="muted">Protected source evidence only. Destination restore requires a group workflow.</p>
+      {% endif %}
+    </section>
+    {% if company_comparison %}
+      <section class="form-card" id="company-comparison">
+        <h2>Changes · Versions {{ company_comparison.previous }} to {{ company_comparison.current }}</h2>
+        {% if company_comparison.unavailable %}<p>{{ company_comparison.unavailable }}</p>{% else %}
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead><tr><th scope="col">Model</th><th scope="col">Added</th><th scope="col">Changed</th><th scope="col">Removed</th><th scope="col">Unchanged</th></tr></thead>
+              <tbody>
+                {% for model in company_comparison.models %}
+                  <tr><th scope="row"><code>{{ model.model }}</code></th><td>{{ model.logical.added }}</td><td>{{ model.logical.changed }}</td><td>{{ model.logical.removed }}</td><td>{{ model.logical.unchanged }}</td></tr>
+                  {% for context in model.contexts %}
+                    <tr><th scope="row">Company {{ context.ordinal }} (overlapping records)</th><td>{{ context.counts.added }}</td><td>{{ context.counts.changed }}</td><td>{{ context.counts.removed }}</td><td>{{ context.counts.unchanged }}</td></tr>
+                  {% endfor %}
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% endif %}
+      </section>
+    {% endif %}
+  {% else %}
+    {% include "saved_odoo_data/_configuration.html" %}
+    {% include "saved_odoo_data/_versions.html" %}
+  {% endif %}
 
   <details class="form-card" id="import-saved-data"{% if request.query_params.get("task") == "import" %} open{% endif %}>
     <summary>Import a saved Odoo file</summary>
@@ -77,6 +168,7 @@
         <label>Saved Odoo file<input type="file" name="package_file" accept=".impodo" required></label>
         <label>Package password<input type="password" name="package_password" autocomplete="off" minlength="8" required></label>
       </div>
+      <label class="checkbox"><input type="checkbox" name="company_set" value="yes"><span>Multi-company package</span></label>
       <div class="actions"><button class="button action" type="submit" data-submitting-label="Checking and importing package...">Import saved package</button></div>
     </form>
   </details>

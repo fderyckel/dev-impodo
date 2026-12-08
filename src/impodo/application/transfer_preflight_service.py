@@ -26,6 +26,34 @@ from impodo.domain.workspace.transfer_review import (
 from impodo.domain.workspace.workbench import WorkspaceState
 
 
+def transfer_preflight_scope_blockers(
+    approved_match: DestinationMatchPlan, fresh_match: DestinationMatchPlan
+) -> set[str]:
+    """Compare shared row-inclusion, permission and context evidence without approval."""
+    blockers: set[str] = set()
+    if any(
+        item.row_inclusion.mode.value == "matching_rows"
+        for plan in (approved_match, fresh_match)
+        for item in plan.model_matches
+    ) and (
+        fresh_match.row_inclusion_scope_hash != approved_match.row_inclusion_scope_hash
+        or not fresh_match.row_inclusion_confirmed
+    ):
+        blockers.add("ROW_INCLUSION_SCOPE_DRIFT")
+    if (
+        fresh_match.destination_read_permission_hash
+        != approved_match.destination_read_permission_hash
+    ):
+        blockers.add("DESTINATION_PERMISSION_DRIFT")
+    if (
+        fresh_match.destination_read_context_hash
+        != approved_match.destination_read_context_hash
+    ):
+        blockers.add("DESTINATION_CONTEXT_DRIFT")
+
+    return blockers
+
+
 class TransferPreflightService:
     """Build aggregate 8A evidence without exposing or changing Odoo data."""
 
@@ -74,25 +102,7 @@ class TransferPreflightService:
                 "The destination access changed; verify it and rebuild the transfer plan"
             )
 
-        global_blockers: set[str] = set()
-        if any(
-            item.row_inclusion.mode.value == "matching_rows"
-            for plan in (approved_match, fresh_match) for item in plan.model_matches
-        ) and (
-            fresh_match.row_inclusion_scope_hash != approved_match.row_inclusion_scope_hash
-            or not fresh_match.row_inclusion_confirmed
-        ):
-            global_blockers.add("ROW_INCLUSION_SCOPE_DRIFT")
-        if (
-            fresh_match.destination_read_permission_hash
-            != approved_match.destination_read_permission_hash
-        ):
-            global_blockers.add("DESTINATION_PERMISSION_DRIFT")
-        if (
-            fresh_match.destination_read_context_hash
-            != approved_match.destination_read_context_hash
-        ):
-            global_blockers.add("DESTINATION_CONTEXT_DRIFT")
+        global_blockers = transfer_preflight_scope_blockers(approved_match, fresh_match)
 
         approved_models = {item.dataset_id: item for item in package.datasets}
         prior_matches = {item.dataset_id: item for item in approved_match.model_matches}
@@ -143,6 +153,8 @@ class TransferPreflightService:
                     or fresh.source_distinct_key_count != prior.source_distinct_key_count
                     or fresh.hierarchy_update_only != prior.hierarchy_update_only
                     or item.hierarchy_update_only != fresh.hierarchy_update_only
+                    or fresh.hierarchy_update_or_create != prior.hierarchy_update_or_create
+                    or item.hierarchy_update_or_create != fresh.hierarchy_update_or_create
                 ):
                     blockers.add("DESTINATION_MATCH_KEY_DRIFT")
                 if (
@@ -163,7 +175,7 @@ class TransferPreflightService:
                 will_write = (
                     item.destination_create_record_count > 0
                     or (
-                        item.model_policy == "upsert"
+                        (item.model_policy == "upsert" or item.hierarchy_update_or_create)
                         and item.destination_existing_record_count > 0
                     )
                 )
@@ -355,7 +367,7 @@ def _restored_field_name(plan: OdooRestorePlan | None, name: str) -> str:
 def _effective_write_fields(item: DestinationModelMatch, plan: OdooRestorePlan | None = None) -> tuple[str, ...]:
     """Return the exact fields the approved model policy could write."""
 
-    if item.hierarchical_identity and not item.hierarchy_update_only and not item.destination_create_key_count:
+    if item.hierarchical_identity and not item.hierarchy_updates and not item.destination_create_key_count:
         return ()
     if item.destination_handling not in DESTINATION_CREATE_ONLY_HANDLINGS:
         return tuple(sorted(_restored_field_name(plan, name) for name in item.compatible_fields))

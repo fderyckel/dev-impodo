@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Protocol
 
+from impodo.application.data_version.company_acceptance_receipt import (
+    CompanyArchiveSourceAcceptanceReceipt,
+)
+from impodo.application.data_version.company_archive_coordinator import (
+    CompanyArchiveRestoreCoordinator,
+)
 from impodo.application.data_version.company_context_matching_source import (
     CompanyContextMatchingInputs,
 )
 from impodo.application.data_version.company_destination_admission import (
     CompanyDestinationMatchingAdmission,
     CompanyDestinationMatchingAdmissionService,
+)
+from impodo.application.data_version.company_group_direct_create import (
+    build_direct_create_preparation,
+    require_direct_create_read_evidence,
 )
 from impodo.application.data_version.company_group_draft_contracts import (
     CompanyGroupDraftArtifactReference,
@@ -41,16 +51,28 @@ from impodo.application.data_version.company_group_review_service import (
     CompanyGroupReviewChoice,
     build_company_group_review_candidate,
 )
+from impodo.application.data_version.company_mapping_selection_contracts import (
+    company_mapping_group_id,
+)
+from impodo.application.data_version.company_source_projection import (
+    AcceptedArchiveCompanyProjection,
+)
 from impodo.application.shared.local_operations import (
     LocalOperation,
     direct_local_operation,
 )
 from impodo.application.workspace.access import (
+    WorkspaceAccessContext,
     WorkspaceAccessService,
     bind_workspace_access_context,
 )
 from impodo.domain.odoo.company_projection_mapping import CompanyProjectionMapping
-from impodo.domain.project.foundation import MigrationConflictError, require_uuid
+from impodo.domain.project.foundation import (
+    MigrationConflictError,
+    MigrationNotFoundError,
+    require_hash,
+    require_uuid,
+)
 from impodo.domain.serialization import content_hash
 from impodo.domain.shared.access import Actor, Capability
 
@@ -81,9 +103,13 @@ class CompanyGroupDraftRepository(Protocol):
         revision: int | None = None,
     ) -> CompanyGroupDraftRevision: ...
 
+    def require_review_edit_allowed(self, checked: CompanyGroupDraftRevision) -> None: ...
+
     def manifest_is_referenced(
         self, request: CompanyGroupDraftRequest, artifact_id: str
     ) -> bool: ...
+
+    def require_archive_draft_owner(self, request: CompanyGroupDraftRequest) -> CompanyArchiveRestoreCoordinator: ...
 
 
 class CompanyGroupDraftEvidenceStore(Protocol):
@@ -156,6 +182,7 @@ class CompanyGroupDraftService:
         operation_id: str,
         expected_revision: int | None,
         keep_choices: Sequence[CompanyGroupReviewChoice] = (),
+        mapping_selection_receipt_hash: str | None = None,
     ) -> CompanyGroupDraftView:
         """Persist a server-side checked candidate, not caller-provided serialized evidence.
 
@@ -169,7 +196,7 @@ class CompanyGroupDraftService:
             group_id,
             receipt.project_id,
             receipt.data_version_id,
-            receipt.source_workspace_id,
+            inputs.source_workspace_id,
             mapping.destination_binding.workspace_id,
         )
         require_uuid(operation_id, "operation_id")
@@ -196,6 +223,7 @@ class CompanyGroupDraftService:
             review,
             checked.matches,
         )
+        require_direct_create_read_evidence(inputs, checked.matches)
         reservation = self._run_local(
             lambda: self._reserve(
                 inputs,
@@ -207,6 +235,7 @@ class CompanyGroupDraftService:
                 operation_id,
                 expected_revision,
                 actor,
+                mapping_selection_receipt_hash,
             )
         )
         if reservation.replay is not None:
@@ -215,6 +244,11 @@ class CompanyGroupDraftService:
         header = company_group_draft_header(
             request, mapping, checked, review, ownership
         )
+        preparations = build_direct_create_preparation(
+            inputs, mapping, checked.matches, checked.candidate, ownership, request,
+        )
+        if preparations:
+            header["direct_create_preparation"] = [asdict(item) for item in preparations]
         # No database owner survives reservation into protected encryption.
         staged = self._evidence.stage(
             request,
@@ -242,33 +276,34 @@ class CompanyGroupDraftService:
         operation_id: str,
         expected_revision: int | None,
         actor: Actor,
+        mapping_selection_receipt_hash: str | None,
     ) -> _DraftReservation:
         admitted = self._admission.admit(inputs, mapping, actor=actor)
         self._require_checked_authority(admitted, mapping, checked)
         self._authorize_project(actor, owner.project_id, edit=True)
-        workspace = admitted.workspace
+        receipt = inputs.projection.receipt.acceptance
+        archive = inputs.projection.admission if isinstance(inputs.projection, AcceptedArchiveCompanyProjection) else None
+        if isinstance(receipt, CompanyArchiveSourceAcceptanceReceipt) and archive is None:
+            raise MigrationConflictError("Archive group row draft requires its admitted coordinator")
         request = CompanyGroupDraftRequest(
             owner=owner,
             operation_id=operation_id,
             expected_revision=expected_revision,
-            acceptance=inputs.projection.receipt.acceptance,
+            acceptance=receipt,
             projection_hash=review.projection_hash,
             mapping_hash=review.mapping_hash,
+            mapping_selection_receipt_hash=mapping_selection_receipt_hash,
             review_hash=review.content_hash,
             order_hash=content_hash(asdict(review.order)),
             ownership_hash=ownership.content_hash,
             context_plan_hashes=review.context_plan_hashes,
-            authority=CompanyGroupDraftAuthority(
-                destination_binding_hash=admitted.binding.content_hash,
-                destination_scope_hash=admitted.binding.scope_hash,
-                destination_generation_hash=admitted.binding.generation_hash,
-                destination_target_hash=workspace.destination_verified_target_hash,
-                destination_read_principal_hash=workspace.destination_verified_read_principal_hash,
-                destination_credential_binding_hash=admitted.credential.binding_hash,
-                destination_workspace_revision=workspace.revision,
-                odoo_major=mapping.destination_choice.selected.odoo_major,
+            authority=CompanyGroupDraftAuthority.from_admission(
+                admitted, odoo_major=mapping.destination_choice.selected.odoo_major
             ),
             totals=review.totals,
+            archive_coordinator=archive.coordinator if archive is not None else None,
+            archive_destination_organization_id=admitted.binding.organization_id if archive is not None else None,
+            archive_historical_database_scope_hash=archive.scope.choice.database_scope_hash if archive is not None else None,
         )
         return _DraftReservation(
             admitted, request, self._repository.reserve(request, actor=actor)
@@ -370,10 +405,55 @@ class CompanyGroupDraftService:
         revision: int | None = None,
     ) -> CompanyGroupDraftView:
         """Reopen an exact historical DRAFT without source or destination Odoo I/O."""
-        checked = self._run_local(
+        checked = self.load_revision(project_id, group_id, actor=actor, revision=revision)
+        return self._view(checked)
+
+    def load_revision(
+        self,
+        project_id: str,
+        group_id: str,
+        *,
+        actor: Actor,
+        revision: int | None = None,
+    ) -> CompanyGroupDraftRevision:
+        """Read only authorized immutable control; protected contents require load()."""
+        return self._run_local(
             lambda: self._load_control(project_id, group_id, actor, revision)
         )
-        return self._view(checked)
+
+    def current_archive_revision(
+        self, project_id: str, data_version_id: str, *, actor: Actor,
+        expected_acceptance_request_hash: str,
+    ) -> CompanyGroupDraftRevision | None:
+        """Read only the exact archive origin's current row draft receipt."""
+        data_version_id = require_uuid(data_version_id, "data_version_id")
+        require_hash(expected_acceptance_request_hash, "archive_acceptance_request_hash")
+        group_id = company_mapping_group_id(CompanyArchiveRestoreCoordinator.identity(data_version_id, "workspace"))
+        def read() -> CompanyGroupDraftRevision | None:
+            self._authorize_project(actor, project_id, edit=False)
+            try:
+                checked = self._repository.get(project_id, group_id)
+            except MigrationNotFoundError:
+                return None
+            if (
+                not isinstance(checked.request.acceptance, CompanyArchiveSourceAcceptanceReceipt)
+                or checked.request.acceptance.data_version_id != data_version_id
+                or checked.request.acceptance.request_hash != expected_acceptance_request_hash
+            ):
+                raise MigrationConflictError("The saved archive row draft belongs to another accepted source")
+            return self._authorize_draft_owner(checked, actor)
+
+        return self._run_local(read)
+
+    def current_archive(
+        self, project_id: str, data_version_id: str, *, actor: Actor,
+        expected_acceptance_request_hash: str,
+    ) -> CompanyGroupDraftView | None:
+        checked = self.current_archive_revision(
+            project_id, data_version_id, actor=actor,
+            expected_acceptance_request_hash=expected_acceptance_request_hash,
+        )
+        return self._view(checked) if checked is not None else None
 
     def _load_control(
         self,
@@ -384,7 +464,26 @@ class CompanyGroupDraftService:
     ) -> CompanyGroupDraftRevision:
         self._authorize_project(actor, project_id, edit=False)
         checked = self._repository.get(project_id, group_id, revision=revision)
+        return self._authorize_draft_owner(checked, actor)
+
+    def _authorize_draft_owner(self, checked: CompanyGroupDraftRevision, actor: Actor) -> CompanyGroupDraftRevision:
         owner = checked.request.owner
+        if checked.request.archive_coordinator is not None:
+            coordinator = self._repository.require_archive_draft_owner(checked.request)
+            if (
+                coordinator != checked.request.archive_coordinator
+                or coordinator.workspace_id != owner.source_workspace_id
+                or coordinator.workspace_id != owner.destination_workspace_id
+            ):
+                raise MigrationConflictError("Company archive draft coordinator changed")
+            context = WorkspaceAccessContext(
+                owner.project_id, coordinator.workspace_id, owner.data_version_id,
+                coordinator.migration_run_id, run_purpose="AUTHORING",
+            )
+            with bind_workspace_access_context(context):
+                self._access.require(actor, Capability.PROJECT_VIEW, workspace_id=context.workspace_id)
+                self._access.require(actor, Capability.PROTECTED_EVIDENCE_READ, workspace_id=context.workspace_id)
+            return checked
         for workspace_id in dict.fromkeys(
             (owner.source_workspace_id, owner.destination_workspace_id)
         ):
@@ -416,6 +515,47 @@ class CompanyGroupDraftService:
         """Read one authenticated presentation-only page under actual Project authority."""
         view = self.load(project_id, group_id, actor=actor, revision=revision)
         return self._evidence.read_page(view.revision, view.manifest, page_number)
+
+    def require_review_edit_allowed(
+        self, project_id: str, group_id: str, *, actor: Actor,
+        expected_draft_revision: int, expected_draft_hash: str,
+    ) -> None:
+        """Fail early on stale or execution-owned live review; no Odoo read."""
+        require_hash(expected_draft_hash, "company_draft_hash")
+
+        def read() -> None:
+            self._authorize_project(actor, project_id, edit=True)
+            self._access.authorization.require(actor, Capability.MAPPING_EDIT, project_id=project_id)
+            checked = self._load_control(project_id, group_id, actor, None)
+            if (
+                checked.request.archive_coordinator is not None
+                or checked.revision != expected_draft_revision
+                or checked.content_hash != expected_draft_hash
+            ):
+                raise MigrationConflictError("The editable company review changed")
+            self._repository.require_review_edit_allowed(checked)
+
+        self._run_local(read)
+
+    def load_review_rows(
+        self,
+        project_id: str,
+        group_id: str,
+        *,
+        actor: Actor,
+        revision: int | None = None,
+    ) -> tuple[CompanyGroupDraftView, Iterator[dict[str, object]]]:
+        """Authorize once; stream authenticated protected pages without DB per page."""
+        view = self.load(project_id, group_id, actor=actor, revision=revision)
+        return view, self._iter_review_rows(view)
+
+    def _iter_review_rows(
+        self, view: CompanyGroupDraftView
+    ) -> Iterator[dict[str, object]]:
+        for page in view.manifest.pages:
+            yield from self._evidence.read_page(
+                view.revision, view.manifest, page.page_number
+            )
 
     def _view(self, revision: CompanyGroupDraftRevision) -> CompanyGroupDraftView:
         return CompanyGroupDraftView(revision, self._evidence.read_manifest(revision))

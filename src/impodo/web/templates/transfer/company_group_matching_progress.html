@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Checking company records · Impodo{% endblock %}
+{% block page_meta %}
+  {% if job.status in ['QUEUED', 'RUNNING'] %}<meta http-equiv="refresh" content="3">{% endif %}
+{% endblock %}
+{% block content %}
+  {% set review = job.phase if job.phase != 'matching' else none %}
+  <div class="page-heading"><div>
+    <p class="eyebrow">Stage 4 of 6 · Match destination records</p>
+    {% if review %}
+      <h1>{{ {'keep':'Saving company review choice', 'prepare':'Preparing group review', 'preflight':'Checking group review', 'approve':'Recording group approval', 'execute':'Loading company records', 'recover':'Verifying original load'}[review] }}</h1>
+    {% else %}
+      <h1>{{ 'Checking records in all companies' if job.status in ['QUEUED', 'RUNNING'] else 'Record matching stopped' }}</h1>
+    {% endif %}
+    <p>{{ project.display_name }}</p>
+  </div></div>
+  <section class="form-card">
+    {% if job.status in ['QUEUED', 'RUNNING'] %}
+      <div class="page-heading compact">
+        <span role="status">{{ 'Waiting to start' if job.status == 'QUEUED' else 'Loading and verifying checked updates' if review == 'execute' else 'Working on the group review' if review else 'Checking destination records and preparing a group review' }}</span>
+        <span class="activity-spinner" aria-hidden="true"></span>
+      </div>
+      {% if review == 'execute' %}
+        <p>This page refreshes as the checked updates and their verification are recorded. Do not start another load.</p>
+      {% else %}
+        <p>Odoo is not being changed. This page refreshes while the review continues.</p>
+      {% endif %}
+    {% else %}
+      {% if review == 'execute' or review == 'recover' %}
+        <p class="notice warning">The load or verification did not finish. Return to the group review to check the original saved execution status. Do not repeat an uncertain load.</p>
+      {% else %}
+        <p class="notice warning">The review did not finish. Return to the group review to check its saved status before continuing.</p>
+      {% endif %}
+    {% endif %}
+    <div class="actions"><a class="button navigation" href="{{ matching_href }}">Back to matching rules</a></div>
+  </section>
+{% endblock %}

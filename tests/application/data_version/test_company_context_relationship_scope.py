@@ -27,6 +27,7 @@ from impodo.application.data_version.company_source_projection import (
 from impodo.application.destination_matching_service import (
     destination_match_scope_candidates,
 )
+from impodo.domain.data_version.models import DataVersion, DataVersionPurpose, DataVersionState
 from impodo.domain.odoo.company_capture_schema import CompanyCaptureModelSchema
 from impodo.domain.odoo_relationship_scope import (
     OdooRelationshipCaptureAction,
@@ -164,6 +165,13 @@ def _projection(major):
         )
     return CompanySourceProjection(
         CompanySourceProjectionReceipt(acceptance, tuple(receipts)),
+        DataVersion(
+            source.data_version_id, source.project_id, 1, None,
+            DataVersionPurpose.AUTHORING, DataVersionState.FROZEN,
+            "Synthetic accepted group", "", acceptance.package_hash,
+            acceptance.expected_data_version_revision + 1, _TIMESTAMP, _TIMESTAMP,
+            _TIMESTAMP,
+        ),
         tuple(models),
         tuple(verified),
     )

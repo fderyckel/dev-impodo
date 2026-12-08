@@ -5,14 +5,14 @@ from __future__ import annotations
 import json
 import unittest
 from dataclasses import replace
-
-import polars as pl
 from datetime import date
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from uuid import uuid4
 from unittest.mock import patch
+from uuid import uuid4
+
+import polars as pl
 
 from impodo.adapters.artifacts.local_store import LocalArtifactStore
 from impodo.adapters.duckdb.migration_foundation_database import (
@@ -28,14 +28,18 @@ from impodo.adapters.duckdb.request_timing import collect_duckdb_request_timings
 from impodo.adapters.odoo.company_scoped_capture import Json2CompanyScopedCapture
 from impodo.adapters.odoo.connectors import Json2Config, Json2ReadConnector
 from impodo.adapters.protected_evidence.credential_vault import MemorySecretStore
-from impodo.adapters.protected_odoo_company_capture import ProtectedOdooCompanyCaptureStore
+from impodo.adapters.protected_odoo_company_capture import (
+    ProtectedOdooCompanyCaptureStore,
+)
 from impodo.adapters.protected_odoo_source_company_scope import (
     ProtectedOdooSourceCompanyScopeStore,
 )
 from impodo.adapters.protected_project_evidence_store import (
     ProtectedProjectEvidenceStore,
 )
-from impodo.application.data_version.company_capture_publication import CompanyCapturePublicationService
+from impodo.application.data_version.company_capture_publication import (
+    CompanyCapturePublicationService,
+)
 from impodo.application.data_version.company_scoped_capture import (
     CompanyScopedCaptureService,
 )
@@ -54,7 +58,10 @@ from impodo.application.project.service import MigrationProjectService
 from impodo.application.run.service import MigrationRunService
 from impodo.application.workspace.access import WorkspaceAccessService
 from impodo.application.workspace.service import MigrationWorkspaceService
-from impodo.domain.odoo.company_capture_manifest import COMPANY_CAPTURE_MANIFEST_KEY, OdooCompanyCaptureManifest
+from impodo.domain.odoo.company_capture_manifest import (
+    COMPANY_CAPTURE_MANIFEST_KEY,
+    OdooCompanyCaptureManifest,
+)
 from impodo.domain.odoo.company_scoped_capture import OdooCompanyCaptureSelection
 from impodo.domain.odoo.company_transfer import (
     OdooCompanyTransferScopeError,
@@ -70,7 +77,11 @@ from impodo.domain.odoo_source_capture import (
     OdooSourceCaptureConsistencyError,
     OdooSourceCaptureLimitError,
 )
-from impodo.domain.project.foundation import MigrationConflictError, MigrationFoundationError, utc_now
+from impodo.domain.project.foundation import (
+    MigrationConflictError,
+    MigrationFoundationError,
+    utc_now,
+)
 from impodo.domain.shared.access import LOCAL_ACTOR, CapabilityAuthorizationPolicy
 from impodo.web.composition.page_reads import run_local_operation_sync
 from tests.support.database_probe import count_duckdb_statements
@@ -195,9 +206,7 @@ class FictionalAccountsOdoo:
             return self.constraint_rows
         if url.endswith(f"/{self.model}/fields_get"):
             return self._metadata()
-        if url.endswith(f"/{self.model}/search_count") or url.endswith(
-            f"/{self.model}/search_read"
-        ):
+        if url.endswith((f"/{self.model}/search_count", f"/{self.model}/search_read")):
             return self._accounts(url, payload)
         raise AssertionError("Unexpected endpoint in Accounts capture")
 
@@ -613,10 +622,48 @@ class CompanyScopedCaptureTests(unittest.TestCase):
         gateway = GatewaySet()
         select_custom = OdooCompanyCaptureSelection(custom.model, ("contextual_value",))
         def plans(package):
-            return tuple(captures.prepare(binding, gateway, selection=selection, actor=LOCAL_ACTOR, expected_package_revision=package.revision) for selection in (ACCOUNT_SELECTION, select_custom))
+            return captures.prepare_many(
+                binding, gateway, selections=(ACCOUNT_SELECTION, select_custom),
+                actor=LOCAL_ACTOR, expected_package_revision=package.revision,
+            )
 
         publisher = CompanyCapturePublicationService(scopes, captures, self.test_artifacts, self.test_observations)
-        first_plans = plans(draft)
+        remote_before = len(fake.calls) + len(custom.calls)
+        with collect_duckdb_request_timings() as separate, count_duckdb_statements() as separate_sql:
+            individual = tuple(
+                captures.prepare(
+                    binding, gateway, selection=selection, actor=LOCAL_ACTOR,
+                    expected_package_revision=draft.revision,
+                )
+                for selection in (ACCOUNT_SELECTION, select_custom)
+            )
+        separate_remote = len(fake.calls) + len(custom.calls) - remote_before
+        remote_before = len(fake.calls) + len(custom.calls)
+        with collect_duckdb_request_timings() as batched, count_duckdb_statements() as batched_sql:
+            first_plans = plans(draft)
+        batched_remote = len(fake.calls) + len(custom.calls) - remote_before
+        self.assertEqual(first_plans, individual)
+        self.assertLess(batched.connection_count, separate.connection_count)
+        self.assertLess(batched.schema_check_count, separate.schema_check_count)
+        self.assertLess(len(batched_sql), len(separate_sql))
+        self.assertLess(batched_remote, separate_remote)
+        self.assertLessEqual(batched.connection_count, 6)
+        self.assertLessEqual(batched.schema_check_count, 6)
+        self.assertLessEqual(len(batched_sql), 54)
+        self.assertLessEqual(batched_remote, 152)
+        self.assertEqual(batched.lock_retry_count, 0)
+        # Invalid model-set requests fail before local or remote work.
+        remote_before = len(fake.calls) + len(custom.calls)
+        with collect_duckdb_request_timings() as invalid, count_duckdb_statements() as invalid_sql:
+            for invalid_selections in ((), (ACCOUNT_SELECTION, ACCOUNT_SELECTION)):
+                with self.assertRaisesRegex(OdooSourceCaptureConfigurationError, "bounded set of distinct"):
+                    captures.prepare_many(
+                        binding, gateway, selections=invalid_selections,
+                        actor=LOCAL_ACTOR, expected_package_revision=draft.revision,
+                    )
+        self.assertEqual(invalid.connection_count, 0)
+        self.assertEqual(len(invalid_sql), 0)
+        self.assertEqual(len(fake.calls) + len(custom.calls), remote_before)
         published = publisher.publish(binding, gateway, first_plans, actor=LOCAL_ACTOR)
         self.assertEqual(len(published.datasets), 2)
         manifests = tuple(OdooCompanyCaptureManifest.from_dict(dataset.manifest[COMPANY_CAPTURE_MANIFEST_KEY]) for dataset in published.datasets)
@@ -674,9 +721,11 @@ class CompanyScopedCaptureTests(unittest.TestCase):
             winner = publisher.publish(binding, gateway, (plan,), actor=LOCAL_ACTOR)
             raise MigrationConflictError("Competing candidate won CAS")
 
-        with patch.object(scopes, "publish_capture_set", side_effect=race):
-            with self.assertRaises(MigrationConflictError):
-                publisher.publish(binding, gateway, (plan,), actor=LOCAL_ACTOR)
+        with (
+            patch.object(scopes, "publish_capture_set", side_effect=race),
+            self.assertRaises(MigrationConflictError),
+        ):
+            publisher.publish(binding, gateway, (plan,), actor=LOCAL_ACTOR)
         self.assertEqual(repository.get_source_package(draft.data_version_id), winner)
         dataset, = winner.datasets
         manifest = OdooCompanyCaptureManifest.from_dict(dataset.manifest[COMPANY_CAPTURE_MANIFEST_KEY])
@@ -688,9 +737,11 @@ class CompanyScopedCaptureTests(unittest.TestCase):
         def lost_reply(*args, **kwargs):
             original_publish(*args, **kwargs)
             raise RuntimeError("Lost publication reply")
-        with patch.object(scopes, "publish_capture_set", side_effect=lost_reply):
-            with self.assertRaisesRegex(RuntimeError, "Lost publication reply"):
-                publisher.publish(binding, gateway, (new_plan,), actor=LOCAL_ACTOR)
+        with (
+            patch.object(scopes, "publish_capture_set", side_effect=lost_reply),
+            self.assertRaisesRegex(RuntimeError, "Lost publication reply"),
+        ):
+            publisher.publish(binding, gateway, (new_plan,), actor=LOCAL_ACTOR)
         reopened = repository.get_source_package(draft.data_version_id)
         self.assertEqual(reopened.revision, winner.revision + 1)
         dataset, = reopened.datasets

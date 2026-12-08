@@ -31,13 +31,14 @@ from .user_help import (
 )
 
 
-def _render(
+def render_page(
     request: Request,
     template_name: str,
     *,
     status_code: int = 200,
     **context,
 ):
+    """Render a page with the shared navigation, help and error presentation."""
     raw_error = context.get("error")
     if raw_error:
         plain_error, support_error = _plain_ui_error(str(raw_error))
@@ -357,5 +358,11 @@ def _workspace_error(
     )
 
 
-def _flash(request: Request, message: str) -> None:
+def flash_message(request: Request, message: str) -> None:
+    """Store the next page message in the current operator session."""
     request.session["flash"] = message
+
+
+# Existing routes and the public API share these implementations.
+_render = render_page
+_flash = flash_message

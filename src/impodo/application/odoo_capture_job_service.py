@@ -20,6 +20,7 @@ from impodo.application.workspace.odoo_capture_jobs import (
     OdooCaptureJobStatus,
     OdooCapturePhase,
     OdooCaptureProgress,
+    OdooCaptureWork,
     odoo_capture_progress_percent,
 )
 from impodo.domain.project.foundation import MigrationIdentifierConfusionError
@@ -58,7 +59,7 @@ class OdooCaptureJobManager:
         self._lock = RLock()
         self._condition = Condition(self._lock)
         self._jobs: dict[str, OdooCaptureJob] = {}
-        self._pending: deque[tuple[str, OdooSourceCapturePort, Actor]] = deque()
+        self._pending: deque[tuple[str, OdooCaptureWork]] = deque()
         self._cancellations: dict[str, Event] = {}
         self._stopping = False
         self._worker: Thread | None = None
@@ -73,8 +74,30 @@ class OdooCaptureJobManager:
         access_context: WorkspaceAccessContext,
         actor: Actor,
     ) -> OdooCaptureJob:
-        """Create one attempt or return the workspace's active attempt."""
+        """Create one ordinary attempt in the shared capture worker."""
+        def work(cancellation, progress) -> str:
+            publication = self._publication.publish(
+                workspace_id, gateway, actor=actor, cancellation=cancellation, progress=progress,
+            )
+            if self._accept_publication is not None:
+                self._accept_publication(workspace_id, publication, actor)
+            return publication.manifest.manifest_id
 
+        return self._enqueue_work(workspace_id, migration_project_name, maximum_rows, work,
+                                  access_context=access_context, group_capture=False)
+
+    def enqueue_group(
+        self, workspace_id: str, migration_project_name: str, work: OdooCaptureWork,
+        *, access_context: WorkspaceAccessContext,
+    ) -> OdooCaptureJob:
+        """Serialize an authored company capture with ordinary heavy capture work."""
+        return self._enqueue_work(workspace_id, migration_project_name, 0, work,
+                                  access_context=access_context, group_capture=True)
+
+    def _enqueue_work(
+        self, workspace_id: str, migration_project_name: str, maximum_rows: int,
+        work: OdooCaptureWork, *, access_context: WorkspaceAccessContext, group_capture: bool,
+    ) -> OdooCaptureJob:
         if access_context.workspace_id != workspace_id:
             raise MigrationIdentifierConfusionError(
                 "Capture access context does not belong to this workspace"
@@ -89,6 +112,8 @@ class OdooCaptureJobManager:
                     raise MigrationIdentifierConfusionError(
                         "Active capture belongs to another workspace context"
                     )
+                if active.group_capture != group_capture:
+                    raise OdooCaptureJobStateError("Another capture is already running for this source")
                 return active
             attempt = 1 + max(
                 (
@@ -122,10 +147,11 @@ class OdooCaptureJobManager:
                 finished_at=None,
                 manifest_id="",
                 failure_message="",
+                group_capture=group_capture,
             )
             self._jobs[job.job_id] = job
             self._cancellations[job.job_id] = Event()
-            self._pending.append((job.job_id, gateway, actor))
+            self._pending.append((job.job_id, work))
             if self._worker is None:
                 self._worker = Thread(
                     target=self._work,
@@ -189,25 +215,13 @@ class OdooCaptureJobManager:
                     self._condition.wait()
                 if self._stopping:
                     return
-                job_id, gateway, actor = self._pending.popleft()
+                job_id, work = self._pending.popleft()
                 cancellation = self._cancellations[job_id]
                 self._mark_running(job_id)
                 access_context = self._jobs[job_id].access_context
             try:
                 with bind_workspace_access_context(access_context):
-                    publication = self._publication.publish(
-                        access_context.workspace_id,
-                        gateway,
-                        actor=actor,
-                        cancellation=cancellation.is_set,
-                        progress=partial(self._update_progress, job_id),
-                    )
-                    if self._accept_publication is not None:
-                        self._accept_publication(
-                            access_context.workspace_id,
-                            publication,
-                            actor,
-                        )
+                    manifest_id = work(cancellation.is_set, partial(self._update_progress, job_id))
             except OdooSourceCaptureCancelled:
                 with self._lock:
                     self._finish_cancelled(job_id)
@@ -216,7 +230,7 @@ class OdooCaptureJobManager:
                     self._finish_failed(job_id, _safe_failure_message(error))
             else:
                 with self._lock:
-                    self._finish_succeeded(job_id, publication.manifest.manifest_id)
+                    self._finish_succeeded(job_id, manifest_id)
             finally:
                 with self._lock:
                     self._cancellations.pop(job_id, None)

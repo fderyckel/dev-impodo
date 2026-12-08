@@ -113,7 +113,9 @@ def saved_data_action(
         if item.captured_at
         else "No data captured yet"
     )
-    if not item.imported and actor.has(Capability.PROTECTED_EVIDENCE_READ):
+    if item.company_set_count is not None:
+        detail = f"{item.company_set_count} companies · {detail}"
+    elif not item.imported and actor.has(Capability.PROTECTED_EVIDENCE_READ):
         try:
             owner = context.workspace_access.resolve(
                 item.source_workspace_id,
@@ -140,8 +142,8 @@ def saved_data_action(
         status_label="Saved Odoo data" if item.captured_at else "Configuration saved",
         title=item.label,
         detail=detail,
-        action_label="Open saved set",
-        href=f"{base}?selected={item.saved_data_id}",
+        action_label="View saved sets" if item.company_set_count is not None else "Open saved set",
+        href=base if item.company_set_count is not None else f"{base}?selected={item.saved_data_id}",
         source_mode=overview_action.source_mode,
         featured_saved_set_id=item.saved_data_id,
     )

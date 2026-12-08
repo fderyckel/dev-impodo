@@ -11,9 +11,11 @@ import duckdb
 
 from impodo.domain.project.foundation import (
     FaultInjector,
+    MigrationConflictError,
     MigrationOperationIntent,
     MigrationOperationKind,
     MigrationOperationState,
+    require_revision,
 )
 from impodo.domain.run.setup import MigrationRunTargetSetup, OdooConnectionMode
 from impodo.domain.shared.access import Actor, ActorIdentity
@@ -39,10 +41,58 @@ from ...domain.workspace.models import (
     MigrationWorkspaceSetupState,
     MigrationWorkspaceState,
 )
+from .company_group_child_guard import require_ordinary_group_child_workspace
 from .foundation_repository_mixin import FoundationRepositoryMixin
 
 
 class FoundationRecordCodecs(FoundationRepositoryMixin):
+    @classmethod
+    def write_workspace_revision(
+        cls,
+        connection: duckdb.DuckDBPyConnection,
+        workspace: MigrationWorkspace,
+        *,
+        expected_revision: int,
+        event_type: str,
+        actor: Actor,
+    ) -> None:
+        """Write a workspace CAS and its ordinary lifecycle event together."""
+        expected_revision = require_revision(expected_revision)
+        if workspace.optimistic_revision != expected_revision:
+            raise MigrationConflictError("MigrationWorkspace revision is stale")
+        new_revision = expected_revision + 1
+        updated = connection.execute(
+            """UPDATE migration_workspace
+               SET display_name = ?, state = ?, setup_state = ?,
+                   optimistic_revision = ?, updated_at = ?,
+                   setup_completed_at = ?, closed_at = ?
+               WHERE workspace_id = ? AND optimistic_revision = ?
+                 AND NOT EXISTS(SELECT 1 FROM company_group_child_context c
+                                WHERE c.workspace_id = migration_workspace.workspace_id)
+                 AND NOT EXISTS (SELECT 1 FROM project_operation_intent i
+                                 WHERE i.kind = 'COMPANY_ARCHIVE_RESTORE_COORDINATOR'
+                                   AND i.owner_kind = 'MIGRATION_RUN' AND i.owner_id = migration_workspace.migration_run_id)
+               RETURNING workspace_id""",
+            [
+                workspace.display_name, workspace.state.value,
+                workspace.setup_state.value, new_revision,
+                workspace.updated_at.isoformat(),
+                cls._time(workspace.setup_completed_at),
+                cls._time(workspace.closed_at),
+                workspace.workspace_id, expected_revision,
+            ],
+        ).fetchone()
+        if updated is None:
+            require_ordinary_group_child_workspace(connection, workspace.workspace_id)
+            raise MigrationConflictError("MigrationWorkspace changed; reload and retry")
+        cls._insert_event(
+            connection, project_id=workspace.project_id,
+            aggregate_kind="MIGRATION_WORKSPACE",
+            aggregate_id=workspace.workspace_id, aggregate_revision=new_revision,
+            event_type=event_type, detail={}, actor=actor,
+            occurred_at=workspace.updated_at,
+        )
+
     @staticmethod
     def _insert_event(
         connection: duckdb.DuckDBPyConnection,

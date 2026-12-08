@@ -167,6 +167,33 @@ def is_writable_related_many2one(field: SchemaField) -> bool:
     )
 
 
+def capture_relationship_role_override(
+    field: SchemaField,
+    *,
+    linked_only: bool,
+    reference_only: bool,
+    leaf: bool,
+    minimum_create_leaf: bool,
+    identity_scope: bool,
+) -> bool | None:
+    """Apply reviewed leaf closure before ordinary relationship admission.
+
+    A non-root existing-only leaf retains its portable identity scopes, not
+    its unrelated outgoing graph. A minimum-create leaf also retains the
+    required fields. None leaves the ordinary reviewed-edge rule in charge.
+    """
+
+    if not linked_only:
+        return None
+    if leaf and identity_scope:
+        return True
+    if reference_only or (
+        minimum_create_leaf and not field.required and not identity_scope
+    ):
+        return False
+    return None
+
+
 def related_model_should_default_linked_only(
     handling: RelatedDataHandling,
 ) -> bool:

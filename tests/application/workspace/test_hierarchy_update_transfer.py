@@ -5,13 +5,17 @@ from itertools import product
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from impodo.application.transfer_execution_service import TransferExecutionService
+from impodo.application.transfer_preflight_service import TransferPreflightService
 from impodo.application.workspace.execution.reconciliation import ReconciliationService
 from impodo.application.workspace.execution.service import ExecutionService
 from impodo.domain.execution.models import ExecutionRowStatus, ExecutionRunStatus
 from impodo.domain.execution.odoo_scope import execution_api_scope
 from impodo.domain.execution_snapshot import FieldIntent
+from impodo.domain.mapping.contracts import ValueMapping
+from impodo.domain.odoo_provenance import OdooOriginBatch
 from impodo.domain.preparation.source import SourceRow
 from impodo.domain.reconciliation import ReconciliationRunStatus
 from impodo.domain.shared.access import LOCAL_ACTOR, CapabilityAuthorizationPolicy
@@ -28,6 +32,9 @@ from tests.application.workspace.test_category_transfer_execution import (
     _approved_fixture,
     _compile,
     _CustomHierarchyFixture,
+)
+from tests.application.workspace.test_category_transfer_identity import (
+    SharedCategoryTransferFixture,
 )
 from tests.application.workspace.test_destination_matching import BINDING_HASH
 from tests.application.workspace.test_hierarchy_create_transfer import (
@@ -137,6 +144,69 @@ class _UpdateWriter(_Writer):
             raise RuntimeError("interrupted existing update")
 
 
+class _PopulatedHierarchy(_HierarchyUpdates):
+    """Two regions have identical roots and child keys but different ancestry."""
+
+    def __init__(self, major):
+        super().__init__(major, optional_scope=True)
+        region = self.company.dataset_id
+        self.company = replace(self.company, row_count=2)
+        self.selection = replace(
+            self.selection, datasets=(self.product, self.category, self.company),
+        )
+        self.rows[region] = (
+            SourceRow(1, {"x_title": "North"}), SourceRow(2, {"x_title": "South"}),
+        )
+        self.source_values.rows[region, ("region-title",)] = (("North",), ("South",))
+        self.source_values.values[region, "region-title"] = (
+            {"value": "North", "count": 1}, {"value": "South", "count": 1},
+        )
+        self.origins[region] = (
+            OdooOriginBatch(
+                first_row_ordinal=1, odoo_ids=(8, 9), write_dates=(self.now,) * 2,
+            ),
+        )
+        node = self.category.dataset_id
+        batch = self.origins[node][0]
+        self.origins[node] = (
+            replace(batch, relationships=tuple(
+                replace(column, values=((8,), (8,), (9,), (9,), (8,)))
+                if column.field_name == "x_boundary" else column
+                for column in batch.relationships
+            )),
+        )
+        self.rows[node] = tuple(
+            replace(row, values={**row.values, "x_label": "All"})
+            if row.number == 3 else row for row in self.rows[node]
+        )
+        self.source_values.rows[node, ("node-label", "node-number")] = tuple(
+            (row.values["x_label"], row.values["x_number"]) for row in self.rows[node]
+        )
+        self.records = replace(
+            self.records, records={
+                **self.records.records,
+                "x.region": (
+                    TargetRecord("x.region", 801, {"x_title": "North"}),
+                    TargetRecord("x.region", 802, {"x_title": "South"}),
+                ),
+                "x.node": tuple(
+                    replace(row, values={
+                        **row.values, "x_boundary": boundary,
+                        **({"x_label": "All"} if row.odoo_id == 52 else {}),
+                    })
+                    for row, boundary in zip(
+                        self.records.records["x.node"], (801, 801, 802, 802, 801), strict=True,
+                    )
+                ),
+            },
+            requested_fields={**self.records.requested_fields, "x.region": ("x_title",)},
+        )
+
+    def check(self, **kwargs):
+        kwargs.setdefault("allow_populated_hierarchy_scope", True)
+        return super().check(**kwargs)
+
+
 class HierarchyUpdateTransferTests(TestCase):
     def test_all_unique_existing_hierarchy_values_are_updated_without_identity_writes(
         self,
@@ -152,9 +222,246 @@ class HierarchyUpdateTransferTests(TestCase):
             ):
                 self._round_trip(major, mode, optional_scope, interruption)
 
-    def _round_trip(self, major, mode, optional_scope, interruption):
+    def test_populated_external_scopes_keep_identical_paths_separate_and_update_values(self):
+        for major, mode, interruption in product(
+            (19, 20), ("LOCAL", "REMOTE"), (None, "before", "after"),
+        ):
+            with self.subTest(major=major, mode=mode, interruption=interruption):
+                fixture = _PopulatedHierarchy(major)
+                self._round_trip(major, mode, True, interruption, fixture=fixture)
+
+    def test_populated_external_scope_reference_rows_remain_unchanged(self):
+        for major, mode in product((19, 20), ("LOCAL", "REMOTE")):
+            with self.subTest(major=major, mode=mode):
+                fixture = _PopulatedHierarchy(major)
+                fixture.choices = tuple(
+                    replace(choice, destination_handling="reuse_only")
+                    if choice.dataset_id == fixture.category.dataset_id else choice
+                    for choice in fixture.choices
+                )
+                with patch.object(
+                    fixture.source_values, "source_key_tuples",
+                    wraps=fixture.source_values.source_key_tuples,
+                ) as reads:
+                    fixture, match, package, report, records = _approved_fixture(mode, fixture)
+                self.assertEqual(sum(
+                    call.args[1] == fixture.company.dataset_id for call in reads.call_args_list
+                ), 1)
+                self.assertEqual(len(fixture.requests), 1)
+                _, requests = fixture.requests[0]
+                hierarchy_requests = [request for request in requests if request.model == "x.node"]
+                self.assertEqual(len(hierarchy_requests), 1)
+                domain = hierarchy_requests[0].domain
+                self.assertIn(("x_boundary.x_title", "=", "North"), domain)
+                self.assertIn(("x_boundary.x_title", "=", "South"), domain)
+                self.assertIn(("x_parent.x_boundary.x_title", "=", "North"), domain)
+                self.assertIn(("x_parent.x_boundary.x_title", "=", "South"), domain)
+                snapshot = _compile(fixture, match, package, report, records)
+                nodes = tuple(row for row in snapshot.rows if row.target_model == "x.node")
+                self.assertEqual(len({row.source_identity for row in nodes}), len(nodes))
+                self.assertTrue(all(row.disposition == "UNCHANGED" and not row.fields for row in nodes))
+                self.assertFalse(execution_api_scope(snapshot).write_fields("x.node"))
+                self.assertFalse(execution_api_scope(snapshot).write_fields("x.region"))
+                self.assertEqual(nodes[0].business_scope[1].key, ("North",))
+                self.assertEqual(nodes[2].business_scope[1].key, ("South",))
+
+    def test_populated_external_scope_rejects_unqualified_policies_before_odoo(self):
+        for major in (19, 20):
+            for problem in ("opt-in", "create", "mixed", "alias"):
+                with self.subTest(major=major, problem=problem):
+                    fixture = _PopulatedHierarchy(major)
+                    kwargs = {"reader": Mock(side_effect=AssertionError("Unexpected Odoo read"))}
+                    if problem == "opt-in":
+                        kwargs["allow_populated_hierarchy_scope"] = False
+                        expected = "required to be blank"
+                    elif problem == "create":
+                        fixture.choices = tuple(
+                            replace(choice, destination_handling="reuse_or_create")
+                            if choice.dataset_id == fixture.category.dataset_id else choice
+                            for choice in fixture.choices
+                        )
+                        expected = "already exist"
+                    elif problem == "mixed":
+                        batch = fixture.origins[fixture.category.dataset_id][0]
+                        fixture.origins[fixture.category.dataset_id] = (
+                            replace(batch, relationships=tuple(
+                                replace(column, values=((), *column.values[1:]))
+                                if column.field_name == "x_boundary" else column
+                                for column in batch.relationships
+                            )),
+                        )
+                        expected = "scope is blank"
+                    else:
+                        fixture.choices = tuple(
+                            replace(choice, identity_aliases=(ValueMapping("North", "Other"),))
+                            if choice.dataset_id == fixture.company.dataset_id else choice
+                            for choice in fixture.choices
+                        )
+                        expected = "without identity aliases"
+                    with self.assertRaisesRegex(WorkspaceError, expected):
+                        fixture.check(**kwargs)
+
+    def test_saved_populated_reference_scope_reuses_provider_projection_and_grouped_reads(self):
+        for major in (19, 20):
+            with self.subTest(major=major):
+                fixture = _PopulatedHierarchy(major)
+                fixture.workspace = replace(fixture.workspace, saved_restore_generation_id=str(uuid4()))
+                fixture.source_values.rows[fixture.product.dataset_id, ("document-code",)] = (("P001",),)
+                choices = tuple(replace(choice, destination_handling="reference_only") for choice in fixture.choices)
+                with patch.object(
+                    fixture.source_values, "source_key_tuples",
+                    wraps=fixture.source_values.source_key_tuples,
+                ) as reads:
+                    match = fixture.check(choices=choices, restore_plans={})
+                self.assertTrue(match.ready)
+                self.assertEqual(sum(
+                    call.args[1] == fixture.company.dataset_id for call in reads.call_args_list
+                ), 1)
+                self.assertEqual(len(fixture.requests), 1)
+                nodes = next(item for item in match.model_matches if item.dataset_id == fixture.category.dataset_id)
+                self.assertEqual(nodes.destination_existing_key_count, fixture.category.row_count)
+                self.assertEqual(nodes.destination_create_key_count, 0)
+
+    def test_saved_populated_external_scope_requires_reference_only_authority(self):
+        for major, problem in product((19, 20), ("opt-in", "owner-policy", "provider-policy", "alias", "mixed")):
+            with self.subTest(major=major, problem=problem):
+                fixture = _PopulatedHierarchy(major)
+                fixture.workspace = replace(fixture.workspace, saved_restore_generation_id=str(uuid4()))
+                fixture.source_values.rows[fixture.product.dataset_id, ("document-code",)] = (("P001",),)
+                fixture.choices = tuple(
+                    replace(choice, destination_handling="reference_only")
+                    for choice in fixture.choices
+                )
+                kwargs = {
+                    "reader": Mock(side_effect=AssertionError("Unexpected Odoo read")),
+                    "restore_plans": {},
+                }
+                expected = "required to be blank"
+                if problem == "opt-in":
+                    kwargs["allow_populated_hierarchy_scope"] = False
+                elif problem in {"owner-policy", "provider-policy"}:
+                    dataset_id = fixture.category.dataset_id if problem == "owner-policy" else fixture.company.dataset_id
+                    fixture.choices = tuple(
+                        replace(choice, destination_handling="reuse_only")
+                        if choice.dataset_id == dataset_id else choice
+                        for choice in fixture.choices
+                    )
+                elif problem == "alias":
+                    fixture.choices = tuple(
+                        replace(choice, identity_aliases=(ValueMapping("North", "Other"),))
+                        if choice.dataset_id == fixture.company.dataset_id else choice
+                        for choice in fixture.choices
+                    )
+                    expected = "without identity aliases"
+                else:
+                    batch = fixture.origins[fixture.category.dataset_id][0]
+                    fixture.origins[fixture.category.dataset_id] = (
+                        replace(batch, relationships=tuple(
+                            replace(column, values=((), *column.values[1:]))
+                            if column.field_name == "x_boundary" else column
+                            for column in batch.relationships
+                        )),
+                    )
+                    expected = "scope is blank"
+                with self.assertRaisesRegex(WorkspaceError, expected):
+                    fixture.check(**kwargs)
+
+    def test_saved_governed_blank_scope_cannot_be_widened(self):
+        fixture = SharedCategoryTransferFixture()
+        fixture.workspace = replace(fixture.workspace, saved_restore_generation_id=str(uuid4()))
+        fixture.source_values.rows[fixture.product.dataset_id, ("product-code",)] = (("P001",),)
+        fixture.choices = tuple(
+            replace(choice, destination_handling="reference_only")
+            for choice in fixture.choices
+        )
+        batch = fixture.origins[fixture.category.dataset_id][0]
+        fixture.origins[fixture.category.dataset_id] = (
+            replace(batch, relationships=tuple(
+                replace(column, values=((8,),) * 5)
+                if column.field_name == "company_id" else column
+                for column in batch.relationships
+            )),
+        )
+        with self.assertRaisesRegex(WorkspaceError, "required to be blank"):
+            fixture.check(
+                restore_plans={}, allow_populated_hierarchy_scope=True,
+                reader=Mock(side_effect=AssertionError("Native blank scope must fail before Odoo")),
+            )
+
+    def test_populated_external_scope_requires_unique_provider_and_exact_destination_scope(self):
+        for major in (19, 20):
+            for problem in ("missing", "ambiguous", "wrong-scope", "scope-capability"):
+                with self.subTest(major=major, problem=problem):
+                    fixture = _PopulatedHierarchy(major)
+                    regions = fixture.records.records["x.region"]
+                    nodes = fixture.records.records["x.node"]
+                    expected = "exactly one existing"
+                    if problem == "missing":
+                        regions = regions[1:]
+                    elif problem == "ambiguous":
+                        regions = (*regions, replace(regions[0], odoo_id=899))
+                    elif problem == "wrong-scope":
+                        nodes = (replace(nodes[0], values={**nodes[0].values, "x_boundary": 802}), *nodes[1:])
+                        expected = "outside the reviewed hierarchy"
+                    else:
+                        model = fixture.metadata.models["x.region"]
+                        fixture.metadata = replace(fixture.metadata, models={
+                            **fixture.metadata.models, "x.region": replace(model, fields={
+                                "x_title": replace(model.fields["x_title"], searchable=False),
+                            }),
+                        })
+                        expected = "scope key capability changed"
+                    fixture.records = replace(fixture.records, records={
+                        **fixture.records.records, "x.region": regions, "x.node": nodes,
+                    })
+                    with self.assertRaisesRegex(WorkspaceError, expected):
+                        fixture.check()
+
+    def test_native_governed_blank_scope_cannot_be_widened_by_ordinary_authority(self):
+        fixture = SharedCategoryTransferFixture()
+        batch = fixture.origins[fixture.category.dataset_id][0]
+        fixture.origins[fixture.category.dataset_id] = (
+            replace(batch, relationships=tuple(
+                replace(column, values=((8,),) * 5)
+                if column.field_name == "company_id" else column
+                for column in batch.relationships
+            )),
+        )
+        with self.assertRaisesRegex(WorkspaceError, "required to be blank"):
+            fixture.check(allow_populated_hierarchy_scope=True, reader=Mock(
+                side_effect=AssertionError("Native blank scope must fail before Odoo"),
+            ))
+
+    def test_replaced_external_provider_target_binding_blocks_fresh_preflight(self):
+        for major in (19, 20):
+            with self.subTest(major=major):
+                fixture, approved, package, _report, records = _approved_fixture(
+                    fixture=_PopulatedHierarchy(major),
+                )
+                fixture.records = replace(records, records={
+                    **records.records,
+                    "x.region": tuple(
+                        replace(row, odoo_id=899) if row.odoo_id == 801 else row
+                        for row in records.records["x.region"]
+                    ),
+                    "x.node": tuple(
+                        replace(row, values={**row.values, "x_boundary": 899})
+                        if row.values["x_boundary"] == 801 else row
+                        for row in records.records["x.node"]
+                    ),
+                })
+                fresh = fixture.check()
+                self.assertTrue(fresh.ready)
+                report = TransferPreflightService().build(
+                    fixture.workspace, package, fixture.workspace.transfer_review_approval,
+                    approved, fresh, recorded_by=LOCAL_ACTOR.identity,
+                )
+                self.assertFalse(report.ready)
+
+    def _round_trip(self, major, mode, optional_scope, interruption, *, fixture=None):
+        fixture = fixture if fixture is not None else _HierarchyUpdates(major, optional_scope)
         fixture, match, package, report, records = _approved_fixture(
-            mode, _HierarchyUpdates(major, optional_scope)
+            mode, fixture
         )
         reviewed = next(item for item in package.datasets if item.model == "x.node")
         self.assertTrue(reviewed.hierarchy_update_only)
@@ -273,6 +580,10 @@ class HierarchyUpdateTransferTests(TestCase):
                 },
             )
         self.assertEqual(verify(completed).status, ReconciliationRunStatus.VERIFIED)
+        if isinstance(fixture, _PopulatedHierarchy):
+            target.records[("x.node", 51)]["x_boundary"] = 802
+            self.assertNotEqual(verify(completed).status, ReconciliationRunStatus.VERIFIED)
+            target.records[("x.node", 51)]["x_boundary"] = 801
         if interruption is None:
             fixture.records = replace(
                 records,

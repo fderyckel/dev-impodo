@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
@@ -31,6 +32,7 @@ from impodo.domain.odoo.company_capture_manifest import (
     COMPANY_CAPTURE_MANIFEST_KEY,
     OdooCompanyCaptureManifest,
 )
+from impodo.domain.odoo.company_source_authoring import CompanySourceAuthoringReview
 from impodo.domain.odoo.company_transfer import OdooVerifiedCompanyChoice
 from impodo.domain.odoo.source_company_scope import (
     OdooSourceCompanyScope,
@@ -108,17 +110,33 @@ class DataVersionOdooCompanyScopeService:
         *,
         expected_package_revision: int,
         actor: Actor,
+        authoring: CompanySourceAuthoringReview | None = None,
+        validate_source_authority: Callable[[], None] | None = None,
     ) -> DataVersionSourcePackage:
         """Publish the explicit selection only if the reviewed draft is current."""
         expected_package_revision = require_revision(
             expected_package_revision, "expected_package_revision",
         )
-        scope, _ = self._run_local(
-            lambda: self._admit(binding, choice, expected_package_revision, actor)
+        if authoring is not None:
+            authoring.require_binding(binding.workspace_id, binding.content_hash)
+            if validate_source_authority is None:
+                raise MigrationConflictError("Review the source checking key before saving its company choice.")
+        scope, current = self._run_local(
+            lambda: self._admit(binding, choice, expected_package_revision, actor, authoring)
         )
+        # Once a reviewed group scope exists its ordinary authoring evidence
+        # cannot be discarded by the explicit internal capture entry point.
+        if current.odoo_company_scope is not None:
+            previous = self.protected.read(current.project_id, current.data_version_id, current.odoo_company_scope)
+            if previous.authoring is not None and (
+                authoring is None
+                or authoring != replace(previous.authoring, authority_hash=authoring.authority_hash)
+            ):
+                raise MigrationConflictError("The saved company source requires its exact reviewed model choices.")
         reference = self.protected.put(scope)
         return self._run_local(
-            lambda: self._publish(binding, choice, reference, expected_package_revision, actor)
+            lambda: self._publish(binding, choice, reference, expected_package_revision, actor,
+                                  authoring, validate_source_authority)
         )
 
     def _admit(
@@ -127,6 +145,7 @@ class DataVersionOdooCompanyScopeService:
         choice: OdooVerifiedCompanyChoice,
         expected_package_revision: int,
         actor: Actor,
+        authoring: CompanySourceAuthoringReview | None,
     ) -> tuple[OdooSourceCompanyScope, DataVersionSourcePackage]:
         owner = self.access.require(
             actor, Capability.SOURCE_CAPTURE, workspace_id=binding.workspace_id,
@@ -150,10 +169,12 @@ class DataVersionOdooCompanyScopeService:
                 or current.state is not SourcePackageState.DRAFT
             ):
                 raise MigrationFoundationError("Choose companies in a draft Odoo DataVersion.")
+            if current.odoo_company_scope is not None and current.odoo_company_scope.archive_origin is not None:
+                raise MigrationFoundationError("An archived company source cannot be used for live capture.")
             if current.revision != expected_package_revision:
                 raise MigrationConflictError("Source package changed; reload and retry")
         return OdooSourceCompanyScope(
-            owner.project_id, owner.data_version_id, binding.generation_hash, choice,
+            owner.project_id, owner.data_version_id, binding.generation_hash, choice, authoring,
         ), current
 
     def _publish(
@@ -163,12 +184,16 @@ class DataVersionOdooCompanyScopeService:
         reference: OdooSourceCompanyScopeReference,
         expected_package_revision: int,
         actor: Actor,
+        authoring: CompanySourceAuthoringReview | None,
+        validate_source_authority: Callable[[], None] | None,
     ) -> DataVersionSourcePackage:
         # Recheck authorization, database authority, lineage and the draft
         # revision after artifact I/O, with no retained database owner across it.
-        scope, current = self._admit(binding, choice, expected_package_revision, actor)
+        scope, current = self._admit(binding, choice, expected_package_revision, actor, authoring)
         if scope.content_hash != reference.logical_hash:
             raise MigrationConflictError("Source company choice changed; reload and retry")
+        if validate_source_authority is not None:
+            validate_source_authority()
         if current.odoo_company_scope == reference:
             return current
         return self.packages.replace_draft(
@@ -199,6 +224,8 @@ class DataVersionOdooCompanyScopeService:
         reference = package.odoo_company_scope
         if reference is None:
             raise MigrationFoundationError("Choose the source companies before capturing records.")
+        if reference.archive_origin is not None:
+            raise MigrationFoundationError("An archived company source cannot be used for live capture.")
         scope = self.protected.read(package.project_id, package.data_version_id, reference)
         if (
             scope.project_id != package.project_id
@@ -208,6 +235,8 @@ class DataVersionOdooCompanyScopeService:
             or scope.choice.database_scope_hash != binding.scope_hash
         ):
             raise MigrationConflictError("The source company authority changed. Review the source again.")
+        if scope.authoring is not None:
+            scope.authoring.require_binding(binding.workspace_id, binding.content_hash)
         admission = OdooCompanyCaptureAdmission(scope, reference, package.revision)
         self.assert_capture_current(binding, admission, actor=actor, publish=publish)
         return admission
@@ -241,6 +270,8 @@ class DataVersionOdooCompanyScopeService:
             or binding.scope_hash != admission.scope.choice.database_scope_hash
         ):
             raise MigrationConflictError("The source company choice changed. Review the capture plan again.")
+        if admission.scope.authoring is not None:
+            admission.scope.authoring.require_binding(binding.workspace_id, binding.content_hash)
 
     def _capture_package(
         self,
@@ -278,6 +309,8 @@ class DataVersionOdooCompanyScopeService:
         datasets: tuple[SourcePackageDataset, ...],
         *,
         actor: Actor,
+        validate_source_authority: Callable[[], None] | None = None,
+        source_authority_hash: str | None = None,
     ) -> DataVersionSourcePackage:
         """Promote a complete authenticated candidate set in one local draft CAS."""
         if not datasets:
@@ -288,6 +321,15 @@ class DataVersionOdooCompanyScopeService:
                 binding, admission.package_revision, actor, publish=True,
             )
             self._require_capture_package(binding, admission, current)
+            if admission.scope.authoring is not None:
+                admission.scope.authoring.require_authority(source_authority_hash)
+                admission.scope.authoring.require_model_set([
+                    OdooCompanyCaptureManifest.from_dict(item.manifest.get(COMPANY_CAPTURE_MANIFEST_KEY)).model
+                    for item in datasets
+                ])
+                if validate_source_authority is None:
+                    raise MigrationConflictError("Review the source checking key before publishing company capture.")
+                validate_source_authority()
             return self.packages.replace_draft(
                 replace(current, revision=current.revision + 1, datasets=datasets, updated_at=utc_now()),
                 actor=actor,
@@ -333,6 +375,8 @@ class DataVersionOdooCompanyScopeService:
         if reference is None:
             raise MigrationFoundationError("Choose and capture the source companies before acceptance.")
         scope = self.protected.read(package.project_id, package.data_version_id, reference)
+        if scope.authoring is not None:
+            scope.authoring.require_binding(binding.workspace_id, binding.content_hash)
         self._require_capture_package(
             binding,
             OdooCompanyCaptureAdmission(scope, reference, expected_package_revision),

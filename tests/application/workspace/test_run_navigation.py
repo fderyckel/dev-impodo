@@ -1,9 +1,9 @@
 """Keep Recipe setup navigation aligned with accepted data and activation."""
 
+import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
-import unittest
 from uuid import uuid4
 
 from impodo.application.workspace.access import WorkspaceAccessContext
@@ -17,9 +17,9 @@ from impodo.domain.run.models import MigrationRunPurpose
 from impodo.web.presenters.navigation import (
     WorkflowStage,
     WorkspaceNavigation,
+    _recipe_run_setup_navigation,
     build_odoo_capture_workspace_navigation,
     build_recipe_run_navigation,
-    _recipe_run_setup_navigation,
 )
 
 
@@ -221,6 +221,16 @@ class OdooCaptureNavigationTests(unittest.TestCase):
                 "Connect and match destination",
             ],
         )
+
+    def test_group_capture_opens_only_group_source_and_destination_routes(self) -> None:
+        job = replace(self.job, group_capture=True, status=OdooCaptureJobStatus.SUCCEEDED)
+        navigation = build_odoo_capture_workspace_navigation(job)
+        base = f"/projects/{self.project_id}/company-transfer/{self.workspace_id}"
+        self.assertIsNone(navigation.stages[0].href)
+        self.assertIsNone(navigation.stages[1].href)
+        self.assertEqual(navigation.stages[2].href, f"{base}/source/capture/{job.job_id}")
+        self.assertEqual(navigation.stages[3].href, f"{base}/destination")
+        self.assertEqual(navigation.overview_href, f"/projects/{self.project_id}")
 
     def test_completed_capture_opens_the_destination_stage(self) -> None:
         navigation = build_odoo_capture_workspace_navigation(

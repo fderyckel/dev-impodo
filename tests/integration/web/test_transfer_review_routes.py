@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import unittest
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
-import unittest
 from urllib.parse import urlencode
 from uuid import uuid4
 
@@ -12,14 +12,17 @@ from starlette.requests import Request
 
 from impodo.domain.shared.access import (
     CapabilityAuthorizationPolicy,
-    LOCAL_ACTOR,
 )
 from impodo.domain.workspace.workbench import WorkspaceStateService
 from impodo.web.routers.transfer_review import build_transfer_review_router
+from tests.application.workspace.test_category_transfer_execution import (
+    _approved_fixture,
+)
 from tests.application.workspace.test_destination_matching import (
     _selection,
     _source_schema,
 )
+from tests.application.workspace.test_hierarchy_upsert_transfer import _MixedHierarchy
 from tests.application.workspace.test_transfer_order import (
     _build,
     _match_plan,
@@ -187,6 +190,35 @@ class TransferReviewRouteTests(unittest.TestCase):
         self.assertEqual(reviewed.datasets[0].model_policy, "reuse_only")
         self.assertEqual(reviewed.datasets[0].source_row_count, 1)
         self.assertEqual(reviewed.datasets[0].excluded_source_record_count, 2)
+
+    def test_mixed_hierarchy_policy_is_fixed_server_side(self) -> None:
+        fixture, _match, _package, _report, _records = _approved_fixture(
+            "LOCAL", _MixedHierarchy(20, optional_scope=True),
+        )
+        workspace = replace(fixture.workspace, transfer_review_package=None, transfer_review_approval=None, transfer_preflight_report=None)
+        repository = _WorkspaceRepository(workspace)
+        access = _Access()
+        access.value.data_version_id = fixture.selection.data_version_id
+        context = SimpleNamespace(
+            identity_resolver=MutableLocalRequestIdentityResolver(),
+            queries=_Queries(repository, fixture.selection, fixture.schema),
+            workspace_states=WorkspaceStateService(repository, CapabilityAuthorizationPolicy()),
+            workspace_access=access,
+        )
+        router = build_transfer_review_router(context)
+        built = asyncio.run(_endpoint(router, "build_transfer_review")(
+            _request("/transfer-review/build", {
+                "csrf_token": "csrf", "revision": str(workspace.revision),
+                f"policy_{fixture.category.dataset_id}": "upsert",
+            }), workspace.workspace_id,
+        ))
+        self.assertEqual(built.status_code, 303)
+        reviewed = repository.workspace.transfer_review_package
+        assert reviewed is not None
+        hierarchy = next(item for item in reviewed.datasets if item.model == "x.node")
+        self.assertEqual(hierarchy.model_policy, "upsert_hierarchy")
+        self.assertEqual(hierarchy.hierarchy_update_scalar_fields, ("x_notes",))
+        self.assertEqual(hierarchy.relationship_write_fields, ("x_boundary", "x_parent"))
 
 
 class _Queries:

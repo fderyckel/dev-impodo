@@ -14,7 +14,10 @@ from impodo.domain.execution.models import (
 )
 from impodo.domain.execution.odoo_scope import execution_api_scope
 from impodo.domain.execution.recovery import classify_recovery
-from impodo.domain.execution.transfer_recovery import TransferRecoveryReview
+from impodo.domain.execution.transfer_recovery import (
+    TransferRecoveryConfirmation,
+    TransferRecoveryReview,
+)
 from impodo.domain.execution_snapshot import ExecutionSnapshot
 from impodo.domain.mapping.create_field_policy import (
     CreateFieldCoverage,
@@ -283,6 +286,96 @@ def _require_pending_create_fields(
                     )
 
 
+def transfer_recovery_authority_hash(
+    workspace: WorkspaceState,
+    snapshot: ExecutionSnapshot,
+    run: ExecutionRun,
+    *,
+    actor: Actor,
+    proposed_credential_binding_hash: str,
+) -> str:
+    """Identify the current local authority for a session recovery check."""
+    require_interrupted_transfer(workspace, snapshot, run)
+    report = workspace.transfer_preflight_report
+    approval = workspace.transfer_review_approval
+    binding = workspace.destination_database_binding
+    if report is None or approval is None or binding is None:
+        raise WorkspaceError("The recovery review has no approved database authority")
+    return content_hash(
+        (
+            workspace.workspace_id,
+            workspace.revision,
+            run.run_id,
+            snapshot.semantic_hash,
+            snapshot.root_hash,
+            report.content_hash,
+            approval.content_hash,
+            content_hash(asdict(run)),
+            binding.content_hash,
+            binding.generation_hash,
+            snapshot.read_credential_binding_hash,
+            proposed_credential_binding_hash,
+            content_hash((actor.identity.issuer, actor.identity.subject_id)),
+        )
+    )
+
+
+def _metadata_hashes(metadata: MetadataSnapshot) -> tuple[str, str]:
+    """Hash complete metadata once, with and without observation time."""
+    payload = metadata_snapshot_payload(metadata)
+    observed_hash = content_hash(payload)
+    fingerprint = metadata.fingerprint.portable_dict()
+    fingerprint.pop("snapshot_timestamp")
+    payload["fingerprint"] = fingerprint
+    return observed_hash, content_hash(payload)
+
+
+def _readback_contract_hash(recovery: ReconciliationRun) -> str:
+    """Retain exact observed outcome evidence independent of check identity/time."""
+    payload = recovery.portable_dict(include_hash=False)
+    for name in ("reconciliation_id", "verified_at", "verified_by"):
+        payload.pop(name)
+    payload["rows"] = [
+        row.portable_dict()
+        for row in sorted(recovery.rows, key=lambda item: item.row_id)
+    ]
+    return content_hash(payload)
+
+
+def require_confirmed_replacement_recovery(
+    confirmation: TransferRecoveryConfirmation,
+    workspace: WorkspaceState,
+    snapshot: ExecutionSnapshot,
+    run: ExecutionRun,
+    recovery: ReconciliationRun,
+    *,
+    actor: Actor,
+    credential_binding_hash: str,
+    read_identity: OdooReadIdentity,
+    write_identity: OdooWriteIdentity,
+) -> None:
+    """Admit only the explicitly confirmed fresh proof for this exact old journal."""
+    review = confirmation.review
+    require_recovery_identity(snapshot, run, read_identity, write_identity)
+    if (
+        review.authority_hash != transfer_recovery_authority_hash(
+            workspace, snapshot, run, actor=actor,
+            proposed_credential_binding_hash=credential_binding_hash,
+        )
+        or review.proposed_credential_binding_hash != credential_binding_hash
+        or review.target_hash != snapshot.target_hash
+        or review.api_scope_hash != execution_api_scope(snapshot).semantic_hash
+        or review.read_principal_hash != read_identity.principal_hash
+        or review.read_permission_hash != read_identity.permission_hash
+        or review.write_permission_hash != write_identity.permission_hash
+        or review.context_hash != read_identity.context_hash
+        or review.recovery_hash != recovery.semantic_hash
+        or review.readback_contract_hash != _readback_contract_hash(recovery)
+        or recovery.verification_credential_binding_hash != credential_binding_hash
+    ):
+        raise WorkspaceError("The confirmed replacement recovery authority changed; check again")
+
+
 def build_transfer_recovery_review(
     workspace: WorkspaceState,
     source_schema: OdooSchemaCatalog,
@@ -321,8 +414,10 @@ def build_transfer_recovery_review(
     approval = workspace.transfer_review_approval
     if binding is None or report is None or approval is None:
         raise WorkspaceError("The recovery review has no approved database authority")
+    observed_metadata_hash, metadata_contract_hash = _metadata_hashes(metadata)
     return TransferRecoveryReview(
         workspace_id=workspace.workspace_id,
+        workspace_revision=workspace.revision,
         execution_run_id=run.run_id,
         snapshot_hash=snapshot.semantic_hash,
         snapshot_root_hash=snapshot.root_hash,
@@ -340,8 +435,10 @@ def build_transfer_recovery_review(
         context_hash=read_identity.context_hash,
         api_scope_hash=execution_api_scope(snapshot).semantic_hash,
         actor_hash=content_hash((actor.identity.issuer, actor.identity.subject_id)),
-        observed_metadata_hash=content_hash(metadata_snapshot_payload(metadata)),
+        observed_metadata_hash=observed_metadata_hash,
+        metadata_contract_hash=metadata_contract_hash,
         recovery_hash=recovery.semantic_hash,
+        readback_contract_hash=_readback_contract_hash(recovery),
         recovery_decision_hash=content_hash(
             tuple(
                 (

@@ -51,7 +51,9 @@ from impodo.adapters.jobs.inline import InlineJobDispatcher
 from impodo.adapters.odoo.connectors import Json2Config
 from impodo.adapters.odoo.local_reader import LocalOdooMetadataReader
 from impodo.adapters.odoo.local_stack import LocalStackService
+from impodo.adapters.saved_odoo_archive_locks import LocalSavedOdooReadLocks
 from impodo.application.odoo_database_binding_service import OdooDatabaseBindingService
+from impodo.application.odoo_saved_archive_use import SavedOdooReadUseRecoveryService
 from impodo.application.odoo_saved_data_archive import OdooSavedDataArchiveService
 from impodo.application.odoo_saved_data_comparison import (
     SavedOdooVersionComparisonService,
@@ -194,6 +196,7 @@ from ..capability_builders import (
     build_foundation_capability,
     build_protected_run_capability,
 )
+from ..company_group_review_jobs import CompanyGroupReviewJobManager
 from ..context import (
     BrowserReadinessReader,
     ConnectionTester,
@@ -235,6 +238,9 @@ from .application_graph import (
     build_web_context,
     build_workflow_support_service_graph,
 )
+from .company_group_matching import build_company_transfer_group_runtime
+from .company_saved_data import build_company_saved_archive_runtime
+from .company_source_capture import CompanySourceCaptureRuntime
 from .correction_target import CredentialBackedCorrectionTargetReviewStage
 from .http_app import install_http_application
 from .local_identity import (
@@ -426,6 +432,7 @@ def create_local_app(
         foundation_repository,
         workspace_state_repository,
         resolved_authorization,
+        company_source_state_reader=workspace_state_repository.get_company_source_restart_state,
     )
     workspace_access = foundation_services.workspace_access
 
@@ -870,6 +877,40 @@ def create_local_app(
         return check
 
     install_odoo_database_fences(context, database_guard)
+    company_project_evidence = ProtectedProjectEvidenceStore(project_root, resolved_secret_store)
+    context.company_source_capture = CompanySourceCaptureRuntime(
+        packages=foundation_services.source_packages,
+        access=context.workspace_access,
+        bindings=database_bindings,
+        workspaces=workspace_state_repository,
+        ordinary_capture=context.odoo_source_capture,
+        secrets=context.secret_store,
+        artifacts=artifacts,
+        project_evidence=company_project_evidence,
+    )
+    context.company_transfer_group = build_company_transfer_group_runtime(
+        access=context.workspace_access,
+        bindings=database_bindings,
+        destination_workspaces=workspace_state_repository,
+        secret_store=context.secret_store,
+        foundation=foundation_repository,
+        artifacts=artifacts,
+        project_evidence=company_project_evidence,
+    )
+    archive_holders = LocalSavedOdooReadLocks(foundation_repository.database.root)
+    context.saved_odoo_read_use_recovery = SavedOdooReadUseRecoveryService(
+        saved_odoo_repository, context.workspace_access, archive_holders,
+        local_operation=run_local_operation_sync,
+    )
+    context.saved_odoo_company_archive = build_company_saved_archive_runtime(
+        foundation=foundation_repository,
+        repository=saved_odoo_repository,
+        access=context.workspace_access,
+        projection=context.company_transfer_group.projection,
+        artifacts=artifacts,
+        project_evidence=company_project_evidence,
+        read_holder_authority=archive_holders,
+    )
     context.saved_odoo_data = SavedOdooDataService(
         repository=saved_odoo_repository,
         database_bindings=database_bindings,
@@ -892,10 +933,13 @@ def create_local_app(
         projections=context.data_version_source_projection,
         source_companies=OdooSavedSourceCompanyRepository(database),
         local_operation=run_local_operation_sync,
+        read_holder_authority=archive_holders,
     )
     context.saved_odoo_jobs = SavedOdooDataJobManager()
+    context.company_group_review_jobs = CompanyGroupReviewJobManager()
     context.saved_odoo_archive = OdooSavedDataArchiveService(
         saved_data=context.saved_odoo_data,
+        read_holder_authority=archive_holders,
         backend=OdooSavedDataArchiveBackend(
             saved_data=context.saved_odoo_data,
             workspace_factory=cast(OdooSavedDataWorkspaceService, context.saved_odoo_data.workspaces),

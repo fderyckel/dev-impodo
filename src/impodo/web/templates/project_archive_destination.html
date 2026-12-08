@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Prepare archive destination · {{ project.display_name }} · Impodo{% endblock %}
+{% block content %}
+  <div class="page-heading"><div>
+    <p class="eyebrow">Saved Odoo data</p>
+    <h1>Prepare archive destination</h1>
+    <p>{{ project.display_name }}</p>
+  </div></div>
+  {% if error %}<p class="notice warning" role="alert">{{ error }}</p>{% endif %}
+  <section class="form-card">
+    <h2>Accepted multi-company archive</h2>
+    <p>Prepare a local review of the saved company data. The historical source does not need an Odoo key. No records will be loaded.</p>
+    <form method="post" action="{{ archive_destination_href }}/prepare" data-single-submit>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="revision" value="{{ project.optimistic_revision }}">
+      <input type="hidden" name="acceptance_request_hash" value="{{ acceptance_request_hash }}">
+      <div class="actions">
+        <a class="button navigation" href="/projects/{{ project.project_id }}">Back to project</a>
+        <button class="button action" data-next-step="100" type="submit">Prepare destination</button>
+      </div>
+    </form>
+  </section>
+{% endblock %}

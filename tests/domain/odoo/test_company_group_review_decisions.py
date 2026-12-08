@@ -34,7 +34,7 @@ from impodo.domain.odoo.company_source_projection import CompanyLogicalRecord
 from impodo.domain.project.foundation import MigrationFoundationError
 from impodo.domain.serialization import content_hash
 from impodo.domain.workspace.destination_matching import (
-    DESTINATION_HIERARCHY_UPDATE_HANDLING,
+    DESTINATION_HIERARCHY_UPDATE_HANDLINGS,
 )
 from tests.domain.odoo import (
     test_company_destination_impact_review as impact_fixtures,
@@ -369,10 +369,9 @@ class CompanyGroupReviewDecisionTests(unittest.TestCase):
                         )
                 with self.assertRaises(MigrationFoundationError):
                     CompanyReviewKeepChoices(initial.comparison_hash, (key, key))
-                with self.assertRaisesRegex(MigrationFoundationError, "handling"):
-                    review_company_logical_decision(
-                        first, DESTINATION_HIERARCHY_UPDATE_HANDLING
-                    )
+                for hierarchy_policy in DESTINATION_HIERARCHY_UPDATE_HANDLINGS:
+                    with self.assertRaisesRegex(MigrationFoundationError, "handling"):
+                        review_company_logical_decision(first, hierarchy_policy)
                 with self.assertRaisesRegex(
                     MigrationFoundationError, "evidence binding"
                 ):

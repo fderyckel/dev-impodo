@@ -33,7 +33,7 @@ from impodo.domain.serialization import content_hash
 from impodo.domain.workspace.destination_matching import (
     DESTINATION_CREATE_ONLY_HANDLINGS,
     DESTINATION_HANDLINGS,
-    DESTINATION_HIERARCHY_UPDATE_HANDLING,
+    DESTINATION_HIERARCHY_UPDATE_HANDLINGS,
     DESTINATION_NO_WRITE_HANDLINGS,
 )
 
@@ -173,7 +173,7 @@ def review_company_logical_decision(
     """Review effects without discarding unobserved membership or global risks."""
     if (
         destination_handling not in DESTINATION_HANDLINGS
-        or destination_handling == DESTINATION_HIERARCHY_UPDATE_HANDLING
+        or destination_handling in DESTINATION_HIERARCHY_UPDATE_HANDLINGS
     ):
         raise MigrationFoundationError("Company review destination handling is invalid")
     comparison_hash = company_review_comparison_hash(review, destination_handling)

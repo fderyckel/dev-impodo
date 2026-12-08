@@ -46,7 +46,13 @@ from impodo.domain.mapping.validation.evidence import (
 )
 from impodo.domain.preparation.source import SourceLoadError
 from impodo.domain.serialization import content_hash
-from impodo.domain.source_snapshot import SOURCE_ROW_COLUMN, SourceSnapshot
+from impodo.domain.source_binding import OdooSourceBinding
+from impodo.domain.source_snapshot import (
+    SOURCE_ROW_COLUMN,
+    EncodedSourceCell,
+    SourceSnapshot,
+    SourceSnapshotContractError,
+)
 from impodo.domain.workspace.contracts import (
     OdooSchemaCatalog,
     SourceDataset,
@@ -461,6 +467,13 @@ class CategoricalCoverageService:
             or not set(keys).issubset(item.stable_key for item in dataset.columns)
         ):
             raise WorkspaceError("Choose current rows-to-use columns")
+        if isinstance(dataset.source, OdooSourceBinding):
+            frame = self._scan_dataset(
+                workspace_id, selection, dataset_id, keys,
+                include_source_numbers=include_source_numbers,
+                include_cell_kinds=True,
+            )
+            return _decoded_source_condition_rows(frame, include_source_numbers=include_source_numbers)
         frame = self._scan_dataset(
             workspace_id, selection, dataset_id, keys,
             include_source_numbers=include_source_numbers,
@@ -490,10 +503,18 @@ class CategoricalCoverageService:
         if dataset is None or not keys or not set(keys).issubset(item.stable_key for item in dataset.columns):
             raise WorkspaceError("Choose current source comparison columns")
         ordered = tuple(sorted(set(selected)))
-        frame = self._scan_dataset(workspace_id, selection, dataset_id, keys, source_positions=ordered)
+        if isinstance(dataset.source, OdooSourceBinding):
+            frame = self._scan_dataset(
+                workspace_id, selection, dataset_id, keys,
+                source_positions=ordered, include_cell_kinds=True,
+            )
+            values = _decoded_source_condition_rows(frame)
+        else:
+            frame = self._scan_dataset(workspace_id, selection, dataset_id, keys, source_positions=ordered)
+            values = tuple(frame.select(keys).iter_rows())
         if frame.height != len(ordered):
             raise WorkspaceError("Source positions no longer agree with this check")
-        rows = dict(zip(ordered, frame.select(keys).iter_rows(), strict=True))
+        rows = dict(zip(ordered, values, strict=True))
         return tuple(rows[position] for position in selected)
 
     def source_identity_issue_rows(
@@ -919,6 +940,7 @@ class CategoricalCoverageService:
         source_column_keys: Sequence[str],
         *, source_positions: Sequence[int] | None = None,
         include_source_numbers: bool = False,
+        include_cell_kinds: bool = False,
         source_reads: _FrozenSourceReads | None = None,
     ) -> pl.DataFrame:
         reads = source_reads or _FrozenSourceReads(self.sources, workspace_id)
@@ -934,6 +956,8 @@ class CategoricalCoverageService:
                 for key in source_column_keys
             ))
         ):
+            if include_cell_kinds:
+                raise WorkspaceError("Exact typed Odoo values require a physical frozen source snapshot")
             if include_source_numbers and physical_dataset is None:
                 raise WorkspaceError("Choose rows from a table with a frozen source file")
             requested = (*source_column_keys, SOURCE_ROW_COLUMN) if include_source_numbers else source_column_keys
@@ -952,11 +976,10 @@ class CategoricalCoverageService:
             raise WorkspaceError("Frozen source snapshot is incomplete")
         try:
             validate_snapshot_for_dataset(selection, dataset, snapshot)
-            value_columns = {
-                item.stable_key: item.value_column
-                for item in snapshot.schema.columns
+            snapshot_columns = {
+                item.stable_key: item for item in snapshot.schema.columns
             }
-            if any(key not in value_columns for key in source_column_keys):
+            if any(key not in snapshot_columns for key in source_column_keys):
                 raise SourceLoadError("Source snapshot projection is incomplete")
             with self.artifacts.materialize_source_snapshot(
                 selection.data_version_id,
@@ -964,7 +987,16 @@ class CategoricalCoverageService:
                 expected_sha256=snapshot.parquet_sha256,
             ) as path:
                 snapshot_path = validate_source_snapshot_path(path, snapshot)
-                columns = [pl.col(value_columns[key]).alias(key) for key in source_column_keys]
+                if include_cell_kinds:
+                    # Tagged physical pairs preserve the native type without
+                    # guessing from the column's candidate type or text.
+                    columns = [
+                        pl.col(name)
+                        for key in source_column_keys
+                        for name in (snapshot_columns[key].value_column, snapshot_columns[key].kind_column)
+                    ]
+                else:
+                    columns = [pl.col(snapshot_columns[key].value_column).alias(key) for key in source_column_keys]
                 if include_source_numbers:
                     columns.insert(0, pl.col(SOURCE_ROW_COLUMN))
                 query = (
@@ -978,6 +1010,25 @@ class CategoricalCoverageService:
             raise WorkspaceError(
                 "The frozen source snapshot could not be verified"
             ) from error
+
+
+def _decoded_source_condition_rows(
+    frame: pl.DataFrame, *, include_source_numbers: bool = False,
+) -> tuple[tuple[object, ...], ...]:
+    """Decode the existing tagged scalar contract, not a text-to-type guess."""
+    offset = int(include_source_numbers)
+    try:
+        return tuple(
+            (
+                *physical[:offset],
+                *(EncodedSourceCell.from_portable_dict({
+                    "text": text, "kind": kind,
+                }).to_python() for text, kind in zip(physical[offset::2], physical[offset + 1::2], strict=True)),
+            )
+            for physical in frame.iter_rows()
+        )
+    except (TypeError, ValueError, SourceSnapshotContractError) as error:
+        raise WorkspaceError("The frozen source snapshot contains an invalid typed value") from error
 
 
 def _select_source_positions[T: (pl.DataFrame, pl.LazyFrame)](frame: T, positions: Sequence[int]) -> T:

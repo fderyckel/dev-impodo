@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -31,6 +31,11 @@ from impodo.application.data_version.service import DataVersionService
 from impodo.application.project.service import MigrationProjectService
 from impodo.application.run.service import MigrationRunService
 from impodo.application.workspace.service import MigrationWorkspaceService
+from impodo.domain.odoo_saved_cleanup import (
+    SavedOdooCleanupArtifact,
+    SavedOdooCleanupArtifactKind,
+    SavedOdooCleanupPreview,
+)
 from impodo.domain.odoo_saved_data import (
     SavedOdooCaptureOperation,
     SavedOdooDataDefinition,
@@ -38,7 +43,12 @@ from impodo.domain.odoo_saved_data import (
     SavedOdooRestoreBinding,
     SavedOdooRestoreProfile,
 )
-from impodo.domain.odoo_saved_data_retention import SavedOdooVersionRetiredError
+from impodo.domain.odoo_saved_data_retention import (
+    SavedOdooRetirementBlocker,
+    SavedOdooVersionRetiredError,
+    SavedOdooVersionUse,
+    SavedOdooVersionUseKind,
+)
 from impodo.domain.project.foundation import (
     MigrationConflictError,
     MigrationFoundationError,
@@ -51,6 +61,11 @@ from impodo.domain.shared.access import LOCAL_ACTOR, CapabilityAuthorizationPoli
 from tests.support.database_probe import count_duckdb_statements
 
 SAVED_TABLES = (
+    "saved_odoo_read_holder",
+    "saved_odoo_cleanup_plan",
+    "saved_odoo_version_use",
+    "company_group_child_context",
+    "company_group_child_provision",
     "company_transfer_group_revision",
     "company_transfer_group",
     "company_transfer_group_identity",
@@ -450,12 +465,14 @@ class SavedOdooDataRegistryTests(unittest.TestCase):
         source_directory = self.database.workspace_directory(self.project.project_id, self.source.workspace_id)
         self.assertTrue(source_directory.is_dir())
 
-        with patch.object(self.foundation, "_stage_project_directories", side_effect=AssertionError("Retained source must not be staged")):
-            with self.assertRaisesRegex(MigrationConflictError, "saved Odoo data for future restores"):
-                self.projects.delete(
-                    self.project.project_id, actor=LOCAL_ACTOR,
-                    expected_revision=self._project_revision(),
-                )
+        with (
+            patch.object(self.foundation, "_stage_project_directories", side_effect=AssertionError("Retained source must not be staged")),
+            self.assertRaisesRegex(MigrationConflictError, "saved Odoo data for future restores"),
+        ):
+            self.projects.delete(
+                self.project.project_id, actor=LOCAL_ACTOR,
+                expected_revision=self._project_revision(),
+            )
 
         self.assertTrue(source_directory.is_dir())
         self.assertEqual(self.repository.get_version(version.project_id, version.saved_data_id, 1), version)
@@ -752,6 +769,109 @@ class SavedOdooDataRegistryTests(unittest.TestCase):
             )
         self.assertEqual(self.repository.get_definition(definition.project_id, definition.saved_data_id), definition)
 
+    def test_materializing_read_claims_fence_retirement_across_reopen(self):
+        for major in (19, 20):
+            with self.subTest(major=major):
+                definition = self.repository.create_definition(
+                    replace(self.definition, saved_data_id=str(uuid4()), odoo_major=major),
+                    source_binding_hash=None,
+                )
+                definition, older = self._isolated_retirement_capture(definition, 1)
+                definition, latest = self._isolated_retirement_capture(definition, 2)
+                identity = (definition.project_id, definition.saved_data_id)
+                request = {
+                    "expected_revision": definition.revision,
+                    "expected_version_hash": older.content_hash,
+                    "operation_id": str(uuid4()), "actor": LOCAL_ACTOR.identity,
+                }
+                with collect_duckdb_request_timings() as timings, count_duckdb_statements() as statements:
+                    comparison = self.repository.acquire_version_uses(
+                        (older, latest), kind=SavedOdooVersionUseKind.COMPARISON, actor=LOCAL_ACTOR.identity,
+                    )
+                self.assertEqual((timings.connection_count, timings.schema_check_count), (1, 1))
+                self.assertLessEqual(len(statements), 15)
+                self.assertEqual(timings.lock_retry_count, 0)
+                archive = self.repository.acquire_version_uses(
+                    (older,), kind=SavedOdooVersionUseKind.ARCHIVE, actor=LOCAL_ACTOR.identity,
+                )
+                self.assertNotEqual(comparison[0].use_id, archive[0].use_id)
+                reopened = DuckDbSavedOdooDataRepository(MigrationFoundationDatabase(self.database.root))
+                with (
+                    patch("impodo.adapters.duckdb.odoo_saved_data_repository.utc_now",
+                          return_value=datetime(2050, 1, 1, tzinfo=UTC)),
+                    self.assertRaisesRegex(MigrationConflictError, "protected saved-data read"),
+                ):
+                    reopened.retire_version(*identity, 1, **request)
+                self.assertIn(
+                    SavedOdooRetirementBlocker.PROTECTED_USE,
+                    reopened.retention_impact_references(older).retirement_blockers,
+                )
+                other_actor = replace(LOCAL_ACTOR.identity, subject_id="other-user")
+                with self.assertRaises(MigrationConflictError):
+                    reopened.release_version_uses(comparison, actor=other_actor)
+                altered = replace(comparison[1], version_hash=content_hash("wrong version"))
+                with self.assertRaises(MigrationConflictError):
+                    reopened.release_version_uses((comparison[0], altered), actor=LOCAL_ACTOR.identity)
+                self.assertIn(
+                    SavedOdooRetirementBlocker.PROTECTED_USE,
+                    reopened.retention_impact_references(latest).retirement_blockers,
+                )
+                with collect_duckdb_request_timings() as timings, count_duckdb_statements() as statements:
+                    reopened.release_version_uses(comparison, actor=LOCAL_ACTOR.identity)
+                self.assertEqual((timings.connection_count, timings.schema_check_count), (1, 1))
+                self.assertLessEqual(len(statements), 8)
+                reopened.release_version_uses(comparison, actor=LOCAL_ACTOR.identity)
+                with self.assertRaisesRegex(MigrationConflictError, "protected saved-data read"):
+                    reopened.retire_version(*identity, 1, **request)
+                reopened.release_version_uses(archive, actor=LOCAL_ACTOR.identity)
+                reopened.retire_version(*identity, 1, **request)
+                with self.assertRaises(SavedOdooVersionRetiredError):
+                    reopened.acquire_version_uses(
+                        (latest, older), kind=SavedOdooVersionUseKind.COMPARISON, actor=LOCAL_ACTOR.identity,
+                    )
+                self.assertNotIn(
+                    SavedOdooRetirementBlocker.PROTECTED_USE,
+                    reopened.retention_impact_references(latest).retirement_blockers,
+                )
+                self.assertTrue(reopened.retained_data_version(older.data_version_id))
+
+    def test_claim_admission_and_retirement_share_exact_write_conflict(self):
+        definition = self.repository.create_definition(self.definition, source_binding_hash=None)
+        definition, older = self._isolated_retirement_capture(definition, 1)
+        definition, _ = self._isolated_retirement_capture(definition, 2)
+        identity = (definition.project_id, definition.saved_data_id)
+        request = {
+            "expected_revision": definition.revision, "expected_version_hash": older.content_hash,
+            "operation_id": str(uuid4()), "actor": LOCAL_ACTOR.identity,
+        }
+        competing = DuckDbSavedOdooDataRepository(self.database)
+        original = self.repository._workspace
+        def acquire_then_retire(*args, **kwargs):
+            original(*args, **kwargs)
+            if kwargs.get("admit"):
+                with self.assertRaises(MigrationConflictError):
+                    competing.retire_version(*identity, 1, **request)
+        with patch.object(self.repository, "_workspace", side_effect=acquire_then_retire):
+            claims = self.repository.acquire_version_uses(
+                (older,), kind=SavedOdooVersionUseKind.ARCHIVE, actor=LOCAL_ACTOR.identity,
+            )
+        self.assertEqual(self.repository.get_version(*identity, 1), older)
+        self.repository.release_version_uses(claims, actor=LOCAL_ACTOR.identity)
+        original_competing = competing._workspace
+        def retire_then_acquire(*args, **kwargs):
+            original_competing(*args, **kwargs)
+            if kwargs.get("admit"):
+                with self.assertRaises(MigrationConflictError):
+                    self.repository.acquire_version_uses(
+                        (older,), kind=SavedOdooVersionUseKind.ARCHIVE, actor=LOCAL_ACTOR.identity,
+                    )
+        with patch.object(competing, "_workspace", side_effect=retire_then_acquire):
+            competing.retire_version(*identity, 1, **request)
+        with self.assertRaises(SavedOdooVersionRetiredError):
+            self.repository.acquire_version_uses(
+                (older,), kind=SavedOdooVersionUseKind.ARCHIVE, actor=LOCAL_ACTOR.identity,
+            )
+
 
     def test_interrupted_run_admission_cannot_create_after_retirement(self):
         definition = self.repository.create_definition(self.definition, source_binding_hash=None)
@@ -787,6 +907,11 @@ class SavedOdooDataRegistryTests(unittest.TestCase):
         definition = self.repository.create_definition(self.definition, source_binding_hash=None)
         definition, version = self._isolated_retirement_capture(definition, 1)
         with self.database.connect(self.database.registry_path) as connection:
+            connection.execute("DROP TABLE saved_odoo_read_holder")
+            connection.execute("DROP TABLE saved_odoo_cleanup_plan")
+            connection.execute("DROP TABLE saved_odoo_version_use")
+            connection.execute("DROP TABLE company_group_child_context")
+            connection.execute("DROP TABLE company_group_child_provision")
             connection.execute("DROP TABLE company_transfer_group_revision")
             connection.execute("DROP TABLE company_transfer_group")
             connection.execute("DROP TABLE company_transfer_group_identity")
@@ -798,6 +923,144 @@ class SavedOdooDataRegistryTests(unittest.TestCase):
         self.assertEqual(reopened.get_version(*identity, 1), version)
         self.assertTrue(reopened.retained_data_version(version.data_version_id))
 
+    def test_v8_retained_versions_survive_upgrade_to_durable_usage_schema(self):
+        definition = self.repository.create_definition(self.definition, source_binding_hash=None)
+        definition, version = self._isolated_retirement_capture(definition, 1)
+        with self.database.connect(self.database.registry_path) as connection:
+            connection.execute("DROP TABLE saved_odoo_read_holder")
+            connection.execute("DROP TABLE saved_odoo_cleanup_plan")
+            connection.execute("DROP TABLE saved_odoo_version_use")
+            connection.execute("UPDATE schema_version SET version = 8")
+        reopened = DuckDbSavedOdooDataRepository(MigrationFoundationDatabase(self.database.root))
+        identity = (definition.project_id, definition.saved_data_id)
+        self.assertEqual(reopened.get_definition(*identity), definition)
+        self.assertEqual(reopened.get_version(*identity, 1), version)
+        claims = reopened.acquire_version_uses(
+            (version,), kind=SavedOdooVersionUseKind.ARCHIVE, actor=LOCAL_ACTOR.identity,
+        )
+        reopened.release_version_uses(claims, actor=LOCAL_ACTOR.identity)
+        self.assertNotIn(
+            SavedOdooRetirementBlocker.PROTECTED_USE,
+            reopened.retention_impact_references(version).retirement_blockers,
+        )
+        with reopened.database.connect(reopened.database.registry_path) as connection:
+            self.assertEqual(
+                connection.execute("SELECT * FROM schema_migration").fetchall(),
+                [(8, 9, "saved-odoo-version-use-v9"), (9, 10, "saved-odoo-cleanup-plan-v10"), (10, 11, "saved-odoo-archive-holder-v11"), (11, 12, "saved-odoo-read-holder-batch-v12")],
+            )
+
+    def test_retired_cleanup_review_is_exact_durable_and_never_unpins(self):
+        for major in (19, 20):
+            with self.subTest(major=major):
+                definition = self.repository.create_definition(
+                    replace(self.definition, saved_data_id=str(uuid4()), odoo_major=major),
+                    source_binding_hash=None,
+                )
+                definition, older = self._isolated_retirement_capture(definition, 1)
+                definition, latest = self._isolated_retirement_capture(definition, 2)
+                identity = (definition.project_id, definition.saved_data_id)
+                with self.assertRaisesRegex(MigrationConflictError, "previously retired"):
+                    self.repository.retired_cleanup_context(*identity, 1)
+                receipt = self.repository.retire_version(
+                    *identity, 1, expected_revision=definition.revision,
+                    expected_version_hash=older.content_hash, operation_id=str(uuid4()),
+                    actor=LOCAL_ACTOR.identity,
+                )
+                # A legacy/interrupted reader that survived earlier retirement
+                # tooling must block even a metadata-only cleanup assessment.
+                interrupted = SavedOdooVersionUse.for_version(
+                    older, use_id=str(uuid4()), actor=LOCAL_ACTOR.identity,
+                    kind=SavedOdooVersionUseKind.ARCHIVE, acquired_at=datetime.now(UTC),
+                )
+                with self.database.connect(self.database.registry_path) as connection:
+                    connection.execute(
+                        "INSERT INTO saved_odoo_version_use VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                        [interrupted.use_id, interrupted.project_id, interrupted.saved_data_id,
+                         interrupted.version_number, interrupted.data_version_id,
+                         canonical_json(asdict(interrupted)), interrupted.content_hash],
+                    )
+                with self.assertRaisesRegex(MigrationConflictError, "protected saved-data read"):
+                    self.repository.retired_cleanup_context(*identity, 1)
+                self.repository.release_version_uses((interrupted,), actor=LOCAL_ACTOR.identity)
+                self.assertEqual(self.repository.list_retired_versions(*identity), (1,))
+                cleanup_context = self.repository.retired_cleanup_context(*identity, 1)
+                self.assertEqual(cleanup_context.retirement_hash, receipt.content_hash)
+                self.assertEqual(cleanup_context.version_hash, older.content_hash)
+                self.assertEqual(cleanup_context.reference_counts[8], 0)
+                artifacts = tuple(
+                    SavedOdooCleanupArtifact(
+                        digest, kind, f"fixture-{kind.value.lower()}", content_hash(kind.value), 100,
+                    )
+                    for _, digest in older.manifest_hashes
+                    for kind in (SavedOdooCleanupArtifactKind.ORIGINS, SavedOdooCleanupArtifactKind.VALUES)
+                )
+                preview = SavedOdooCleanupPreview(cleanup_context, artifacts)
+                operation = str(uuid4())
+                with collect_duckdb_request_timings() as timings, count_duckdb_statements() as statements:
+                    plan = self.repository.record_retired_cleanup_plan(
+                        preview, operation_id=operation, actor=LOCAL_ACTOR.identity,
+                    )
+                self.assertEqual((timings.connection_count, timings.schema_check_count), (1, 1))
+                self.assertLessEqual(len(statements), 18)
+                reopened = DuckDbSavedOdooDataRepository(MigrationFoundationDatabase(self.database.root))
+                self.assertEqual(reopened.get_retired_cleanup_plan(*identity, 1, operation), plan)
+                self.assertEqual(
+                    reopened.record_retired_cleanup_plan(preview, operation_id=operation, actor=LOCAL_ACTOR.identity),
+                    plan,
+                )
+                with self.assertRaises(MigrationOperationReplayError):
+                    reopened.record_retired_cleanup_plan(
+                        preview, operation_id=operation,
+                        actor=replace(LOCAL_ACTOR.identity, subject_id="different"),
+                    )
+                with self.assertRaises(MigrationOperationReplayError):
+                    reopened.record_retired_cleanup_plan(
+                        replace(preview, artifacts=(replace(artifacts[0], recorded_bytes=101), artifacts[1])),
+                        operation_id=operation, actor=LOCAL_ACTOR.identity,
+                    )
+                self.assertTrue(reopened.retained_data_version(older.data_version_id))
+                self.assertTrue(self.database.data_version_store_path(
+                    definition.project_id, older.data_version_id,
+                ).is_file())
+                with self.assertRaises(SavedOdooVersionRetiredError):
+                    reopened.get_version(*identity, 1)
+                definition = reopened.get_definition(*identity)
+                self._isolated_retirement_capture(definition, 3)
+                self.assertNotEqual(reopened.retired_cleanup_context(*identity, 1), cleanup_context)
+                with self.assertRaisesRegex(MigrationConflictError, "review changed"):
+                    reopened.record_retired_cleanup_plan(
+                        preview, operation_id=str(uuid4()), actor=LOCAL_ACTOR.identity,
+                    )
+                # The old record remains available as historical evidence,
+                # not a current or reusable removal authorization.
+                self.assertEqual(reopened.get_retired_cleanup_plan(*identity, 1, operation), plan)
+                self.assertEqual(reopened.get_version(*identity, 2), latest)
+
+    def test_v9_upgrade_preserves_outstanding_claim(self):
+        definition = self.repository.create_definition(self.definition, source_binding_hash=None)
+        definition, version = self._isolated_retirement_capture(definition, 1)
+        claim = self.repository.acquire_version_uses(
+            (version,), kind=SavedOdooVersionUseKind.ARCHIVE, actor=LOCAL_ACTOR.identity,
+        )
+        with self.database.connect(self.database.registry_path) as connection:
+            connection.execute("DROP TABLE saved_odoo_read_holder")
+            connection.execute("DROP TABLE saved_odoo_cleanup_plan")
+            connection.execute("UPDATE schema_version SET version = 9")
+        reopened = DuckDbSavedOdooDataRepository(MigrationFoundationDatabase(self.database.root))
+        self.assertEqual(reopened.retention_impact_references(version).protected_use_count, 1)
+        evidence, = reopened.list_read_uses(definition.project_id, definition.saved_data_id, 1)
+        self.assertEqual(evidence.claim, claim[0])
+        self.assertIsNone(evidence.holder)
+        with self.assertRaises(MigrationConflictError):
+            reopened.recover_read_use(evidence, actor=LOCAL_ACTOR.identity)
+        self.assertEqual(reopened.retention_impact_references(version).protected_use_count, 1)
+        reopened.release_version_uses(claim, actor=LOCAL_ACTOR.identity)
+        self.assertEqual(reopened.retention_impact_references(version).protected_use_count, 0)
+        with reopened.database.connect(reopened.database.registry_path) as connection:
+            self.assertEqual(
+                connection.execute("SELECT * FROM schema_migration").fetchall(),
+                [(9, 10, "saved-odoo-cleanup-plan-v10"), (10, 11, "saved-odoo-archive-holder-v11"), (11, 12, "saved-odoo-read-holder-batch-v12")],
+            )
 
 
 class SavedOdooRegistryUpgradeTests(unittest.TestCase):
@@ -825,6 +1088,11 @@ class SavedOdooRegistryUpgradeTests(unittest.TestCase):
                     (4, 5, "odoo-database-generation-authority-v5"),
                     (5, 6, "saved-odoo-version-retirement-v6"),
                     (6, 7, "company-transfer-group-draft-v7"),
+                    (7, 8, "company-group-child-draft-v8"),
+                    (8, 9, "saved-odoo-version-use-v9"),
+                    (9, 10, "saved-odoo-cleanup-plan-v10"),
+                    (10, 11, "saved-odoo-archive-holder-v11"),
+                    (11, 12, "saved-odoo-read-holder-batch-v12"),
                 ],
             )
             self.assertEqual(

@@ -410,6 +410,44 @@ class SavedOdooArchiveLifecycleTests(ProjectSetupBrowserTestCase):
             profile,
         )
 
+    def test_missing_streamed_origin_packet_does_not_publish_archive(self):
+        definition, version, _ = self._captured_version(20, connection_mode="LOCAL")
+        context = self.app.state.context
+        actor = resolve_local_actor(context)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            failed = root / "incomplete.impodo"
+            with (
+                patch.object(
+                    context.odoo_provenance,
+                    "iter_current_origin_packets_by_dataset",
+                    return_value=iter(()),
+                ),
+                self.assertRaisesRegex(WorkspaceError, "relationship evidence is missing or changed"),
+            ):
+                _archive(context).export_version(
+                    definition.project_id,
+                    definition.saved_data_id,
+                    version.version_number,
+                    destination=failed,
+                    password="portable-password",
+                    actor=actor,
+                    include_profiles=False,
+                )
+            self.assertFalse(failed.exists())
+            # A failed stream does not replace retained evidence or strand the
+            # normal export path; the original exact version remains usable.
+            path = _archive(context).export_version(
+                definition.project_id,
+                definition.saved_data_id,
+                version.version_number,
+                destination=root / "complete.impodo",
+                password="portable-password",
+                actor=actor,
+                include_profiles=False,
+            )
+            self.assertTrue(path.is_file())
+
     def test_wrong_password_and_tampering_create_no_data_versions(self):
         definition, version, _publication = self._captured_version(19)
         context = self.app.state.context

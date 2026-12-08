@@ -8,8 +8,8 @@ from typing import Any
 from impodo.domain.execution.identity import identity_domain, portable_key
 from impodo.domain.execution.odoo_write import (
     MAX_IDENTITY_LOOKUP_KEYS,
+    OdooIdentityLookup,
     OdooIdentityLookupUnavailable,
-    OdooWriteExecutor,
     OdooWriteRejected,
 )
 from impodo.domain.execution_snapshot import ExecutionDataset, ExecutionRow
@@ -81,7 +81,7 @@ def _reviewed_create_ancestors(
 def assert_create_rows_still_absent(
     write_rows: Sequence[ExecutionRow],
     metadata: Mapping[str, ExecutionDataset],
-    executor: OdooWriteExecutor,
+    executor: OdooIdentityLookup,
 ) -> None:
     """Fail before journaling when a reviewed create key now exists."""
 
@@ -131,9 +131,11 @@ def resolve_identity_crosswalk(
     write_rows: Sequence[ExecutionRow],
     metadata: Mapping[str, ExecutionDataset],
     by_source: Mapping[tuple[str, str], ExecutionRow],
-    executor: OdooWriteExecutor,
+    executor: OdooIdentityLookup,
+    *,
+    required_identity_rows: Sequence[ExecutionRow] = (),
 ) -> dict[str, int]:
-    """Bulk-verify every existing target before journaling any write."""
+    """Bulk-verify targets and any explicitly retained existing identity dependencies."""
 
     nested = NestedIdentityLookup(
         by_source.values(),
@@ -190,6 +192,16 @@ def resolve_identity_crosswalk(
             row.target_binding_hash,
             identity_cache_key(row),
         )
+
+    for row in required_identity_rows:
+        if (
+            row.disposition not in {"UPDATE", "UNCHANGED"}
+            or row.target_match_count != 1
+            or not row.target_binding_hash
+            or by_source.get((row.dataset, portable_key(row.source_identity))) != row
+        ):
+            raise WorkspaceError("The reviewed supporting identity is unavailable")
+        add_row(row)
 
     for row in write_rows:
         if row.disposition == "UPDATE":
@@ -252,9 +264,14 @@ def resolve_identity_crosswalk(
                 MAX_IDENTITY_LOOKUP_KEYS,
             ):
                 page = model_requirements[start : start + MAX_IDENTITY_LOOKUP_KEYS]
-                matches = executor.find_ids_many(
-                    model,
-                    nested.translate(model, tuple(item["domain"] for item in page)),
+                domains = tuple(item["domain"] for item in page)
+                # A retained supporting binding and an identity-scope ancestor
+                # may be the same key. Share its exact bounded lookup rather
+                # than reading it twice inside this crosswalk operation.
+                matches = (
+                    nested.find_existing_matches(model, domains)
+                    if required_identity_rows
+                    else executor.find_ids_many(model, nested.translate(model, domains))
                 )
                 if len(matches) != len(page):
                     raise WorkspaceError(

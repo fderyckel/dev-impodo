@@ -356,16 +356,23 @@ class ProjectOverviewActionTests(TestCase):
         )
         self.workspace = replace(self.workspace, source_mode=SourceMode.ODOO)
         jobs.odoo_capture_jobs.active.return_value.job_id = "capture"
+        jobs.odoo_capture_jobs.active.return_value.group_capture = False
         self.assertEqual(
             self.render(active_jobs=jobs).href,
             f"/workspaces/{self.owner.workspace_id}/sources/odoo-capture/capture",
+        )
+        jobs.odoo_capture_jobs.active.return_value.group_capture = True
+        jobs.odoo_capture_jobs.active.return_value.access_context.project_id = self.owner.project_id
+        self.assertEqual(
+            self.render(active_jobs=jobs).href,
+            f"/projects/{self.owner.project_id}/company-transfer/{self.owner.workspace_id}/source/capture/capture",
         )
         self.facts = replace(self.facts, active_load_job_id="transfer")
         self.assertEqual(
             self.render(active_jobs=jobs).href,
             f"/workspaces/{self.owner.workspace_id}/transfer-load/progress/transfer",
         )
-        self.assertEqual(jobs.odoo_capture_jobs.active.call_count, 1)
+        self.assertEqual(jobs.odoo_capture_jobs.active.call_count, 2)
 
     def test_partial_summary_uses_recorded_destination_and_actual_journal_counts(self):
         outcome = ProjectLoadOutcome(

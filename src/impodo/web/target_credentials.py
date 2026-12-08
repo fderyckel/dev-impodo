@@ -262,6 +262,14 @@ def get_target_credential(
     encoded = store.get(_target_credential_id(workspace_state, role))
     if encoded is None:
         return None
+    return _decode_target_credential(encoded, workspace_state, role)
+
+
+def _decode_target_credential(
+    encoded: str,
+    workspace_state: WorkspaceState,
+    role: TargetCredentialRole,
+) -> TargetCredential:
     try:
         payload = json.loads(encoded)
         if set(payload) != {
@@ -297,6 +305,50 @@ def get_target_credential(
         binding_hash=_binding_hash(role, target_hash, binding_id),
         persistent=storage_class == "OPERATING_SYSTEM_VAULT",
     )
+
+
+def prepare_transfer_recovery_credential(
+    store: SecretStore,
+    workspace_state: WorkspaceState,
+    *,
+    expected_original_binding_hash: str,
+    submitted_key: str,
+    persistent: bool,
+) -> PreparedTargetCredential:
+    """Preserve a usable original key and reuse an already checked replacement."""
+
+    role = TargetCredentialRole.DESTINATION_TRANSFER
+    credential_id = _target_credential_id(workspace_state, role)
+    encoded = store.get(credential_id)
+    if encoded is None:
+        prepared = prepare_target_credential(
+            store, workspace_state, role, submitted_key, persistent=persistent
+        )
+        if prepared.expected_current is not None:
+            raise SecretStoreError("The destination key changed before recovery was checked")
+        return prepared
+    credential = _decode_target_credential(encoded, workspace_state, role)
+    if credential.binding_hash == expected_original_binding_hash:
+        raise SecretStoreError(
+            "The original transfer key is available; assess and resume with that key"
+        )
+    if submitted_key.strip() or persistent:
+        raise SecretStoreError(
+            "A replacement transfer key is available; check that stored key instead"
+        )
+    return PreparedTargetCredential(credential_id, encoded, encoded, credential)
+
+
+def rollback_new_transfer_recovery_credential(
+    store: SecretStore,
+    prepared: PreparedTargetCredential,
+) -> None:
+    """Undo a failed recovery credential audit without removing a concurrent key."""
+    if (
+        prepared.expected_current is None
+        and store.get(prepared.credential_id) == prepared.encoded
+    ):
+        store.delete(prepared.credential_id)
 
 
 def get_target_credential_status(
@@ -358,6 +410,28 @@ def audit_reauthorized_target_credential(
     workspace_states.record_recovery_credential_event(
         workspace_state.workspace_id,
         actor=actor,
+        original_binding_hash=original_binding_hash,
+        recovery_binding_hash=credential.binding_hash,
+        persistent=credential.persistent,
+    )
+
+
+def audit_transfer_recovery_credential(
+    workspace_states: WorkspaceStateService,
+    workspace_state: WorkspaceState,
+    credential: TargetCredential,
+    *,
+    execution_run_id: str,
+    receipt_hash: str,
+    original_binding_hash: str,
+    actor: Actor,
+) -> None:
+    """Audit a checked replacement, explicitly without resumed-write authority."""
+    workspace_states.record_transfer_recovery_credential_event(
+        workspace_state.workspace_id,
+        actor=actor,
+        execution_run_id=execution_run_id,
+        receipt_hash=receipt_hash,
         original_binding_hash=original_binding_hash,
         recovery_binding_hash=credential.binding_hash,
         persistent=credential.persistent,

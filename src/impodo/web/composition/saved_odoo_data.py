@@ -22,7 +22,7 @@ from impodo.web.target_credentials import (
 
 from .database_bindings import frozen_database_guard, review_database_binding
 from .page_reads import run_local_operation_sync
-from .target_readers import _company_choice_connector
+from .target_readers import company_choice_connector
 
 
 def saved_source_companies(
@@ -51,7 +51,7 @@ def saved_source_companies(
 
     state, credential = run_local_operation_sync(prepare)
     return (
-        _company_choice_connector(state, credential.secret).get_company_access().choices
+        company_choice_connector(state, credential.secret).get_company_access().choices
     )
 
 

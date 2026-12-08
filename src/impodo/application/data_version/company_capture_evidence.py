@@ -8,8 +8,10 @@ needed: the published capture and its protected scope are the authority.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from itertools import groupby, zip_longest
+from pathlib import Path
 from typing import Protocol
 
 import polars as pl
@@ -27,7 +29,6 @@ from impodo.application.data_version.source_snapshots import (
 )
 from impodo.application.shared.artifacts import (
     ArtifactStoreError,
-    DataVersionSourceArtifactStore,
 )
 from impodo.domain.odoo.company_capture_manifest import (
     COMPANY_CAPTURE_INTERNAL_ANCHOR,
@@ -83,6 +84,20 @@ class CompanyCaptureObservationReader(Protocol):
     ) -> CompanyCaptureModelSchema: ...
 
 
+class CompanyCaptureSnapshotReader(Protocol):
+    """The small immutable-reader subset, also usable by verified archives."""
+
+    def materialize_source_snapshot(
+        self,
+        data_version_id: str,
+        storage_key: str,
+        *,
+        expected_sha256: str,
+    ) -> AbstractContextManager[Path]: ...
+
+    def source_snapshot_size(self, data_version_id: str, storage_key: str) -> int: ...
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class CompanyVerifiedCaptureModel:
     """Authenticated reviewed metadata and binding for one complete model."""
@@ -110,7 +125,7 @@ class CompanyCaptureEvidenceVerifier:
 
     def __init__(
         self,
-        artifacts: DataVersionSourceArtifactStore,
+        artifacts: CompanyCaptureSnapshotReader,
         observations: CompanyCaptureObservationReader,
     ) -> None:
         self._artifacts = artifacts
@@ -150,6 +165,8 @@ class CompanyCaptureEvidenceVerifier:
                 "Company projection requires an accepted source"
             )
         package.require_company_acceptance(receipt)
+        if scope.authoring is not None:
+            scope.authoring.require_binding(receipt.source_workspace_id, receipt.source_binding_hash)
         if (
             receipt.generation_hash != scope.generation_hash
             or receipt.database_scope_hash != scope.choice.database_scope_hash
@@ -157,6 +174,15 @@ class CompanyCaptureEvidenceVerifier:
             raise MigrationFoundationError(
                 "Company projection scope does not match acceptance"
             )
+        return self._scan(package, scope, consume, cancellation)
+
+    def scan_archive_accepted_rows(
+        self, package: DataVersionSourcePackage, scope: OdooSourceCompanyScope,
+        consume: CompanyCaptureRowConsumer, *, cancellation: CancellationProbe | None = None,
+    ) -> tuple[CompanyVerifiedCaptureModel, ...]:
+        """Authenticate re-owned archive rows after independent local admission."""
+        require_not_cancelled(cancellation)
+        _require_archive_accepted_scope(package, scope)
         return self._scan(package, scope, consume, cancellation)
 
     def _scan(
@@ -179,30 +205,117 @@ class CompanyCaptureEvidenceVerifier:
         verified = []
         for dataset, manifest, plan in plans:
             require_not_cancelled(cancellation)
-            try:
-                reviewed = self._verify_model(
-                    package, scope, dataset, manifest, plan, consume, cancellation
-                )
-                if consume is not None:
-                    verified.append(reviewed)
-            except _RowConsumptionError as error:
-                raise error.error from None
-            except (
-                ArtifactStoreError,
-                OSError,
-                ValueError,
-                KeyError,
-                TypeError,
-                SourceLoadError,
-                OdooSourceCaptureConfigurationError,
-                OdooSourceCaptureConsistencyError,
-                pl.exceptions.PolarsError,
-            ) as error:
-                raise MigrationFoundationError(
-                    "Company capture evidence is unavailable or changed. Capture the selected companies again."
-                ) from error
+            reviewed = self._read_verified_model(
+                package, scope, dataset, manifest, plan, consume, cancellation
+            )
+            if consume is not None:
+                verified.append(reviewed)
         require_not_cancelled(cancellation)
         return tuple(verified)
+
+    def read_reviewed_schemas(
+        self, package: DataVersionSourcePackage, scope: OdooSourceCompanyScope,
+        *, cancellation: CancellationProbe | None = None,
+    ) -> tuple[CompanyVerifiedCaptureModel, ...]:
+        """Authenticate reviewed metadata only; this confers no row or write evidence."""
+        if package.company_archive_acceptance is not None:
+            # The receiving acceptance authenticates the historical source
+            # authoring review. Never pretend that its original workspace or
+            # database binding belongs to the receiving installation.
+            _require_archive_accepted_scope(package, scope)
+        else:
+            receipt = package.company_acceptance
+            if package.state is not SourcePackageState.FROZEN or receipt is None:
+                raise MigrationFoundationError("Company source metadata requires an accepted source")
+            package.require_company_acceptance(receipt)
+            if scope.authoring is not None:
+                scope.authoring.require_binding(receipt.source_workspace_id, receipt.source_binding_hash)
+            if (receipt.generation_hash != scope.generation_hash
+                    or receipt.database_scope_hash != scope.choice.database_scope_hash):
+                raise MigrationFoundationError("Company source metadata scope changed")
+        models = []
+        for dataset, manifest, plan in _reviewed_models(package, scope):
+            require_not_cancelled(cancellation)
+            models.append(self._qualify_model_schema(scope, dataset, manifest, plan))
+        require_not_cancelled(cancellation)
+        return tuple(models)
+
+    def _qualify_model_schema(
+        self, scope: OdooSourceCompanyScope, dataset: SourcePackageDataset,
+        manifest: OdooCompanyCaptureManifest, plan: OdooCompanyScopedCapturePlan,
+    ) -> CompanyVerifiedCaptureModel:
+        source = dataset.source
+        if not isinstance(source, OdooSourceBinding):
+            raise MigrationFoundationError("Company capture source binding is unavailable")
+        schema = self._observations.read_schema(manifest)
+        if qualify_company_schema(scope, plan.selection, schema) != plan.spec:
+            raise MigrationFoundationError(
+                "Company captured model metadata changed. Capture the selected companies again."
+            )
+        return CompanyVerifiedCaptureModel(manifest, schema, source)
+
+    def iter_verified_archive_models(
+        self,
+        package: DataVersionSourcePackage,
+        scope: OdooSourceCompanyScope,
+        *,
+        cancellation: CancellationProbe | None = None,
+    ) -> Iterator[tuple[CompanyVerifiedCaptureModel, tuple[OdooCapturedCompanyRecord, ...]]]:
+        """Reauthenticate one historical model before handing its bounded rows to a publisher.
+
+        The caller must first verify the full transported archive and independently
+        admit the receiving owner. The original acceptance proves historical
+        evidence only; this method does not grant current source authority.
+        """
+        receipt = package.company_acceptance
+        if package.state is not SourcePackageState.FROZEN or receipt is None:
+            raise MigrationFoundationError("Company archive source evidence is not accepted")
+        package.require_company_acceptance(receipt)
+        if scope.authoring is not None:
+            scope.authoring.require_binding(receipt.source_workspace_id, receipt.source_binding_hash)
+        if (receipt.generation_hash != scope.generation_hash
+                or receipt.database_scope_hash != scope.choice.database_scope_hash):
+            raise MigrationFoundationError("Company archive source scope changed")
+        for dataset, manifest, plan in _reviewed_models(package, scope):
+            records: list[OdooCapturedCompanyRecord] = []
+
+            def collect(_manifest: OdooCompanyCaptureManifest, _ordinal: int, record: OdooCapturedCompanyRecord, rows=records) -> None:
+                rows.append(record)
+
+            require_not_cancelled(cancellation)
+            verified = self._read_verified_model(
+                package, scope, dataset, manifest, plan, collect, cancellation,
+            )
+            yield verified, tuple(records)
+
+    def _read_verified_model(
+        self,
+        package: DataVersionSourcePackage,
+        scope: OdooSourceCompanyScope,
+        dataset: SourcePackageDataset,
+        manifest: OdooCompanyCaptureManifest,
+        plan: OdooCompanyScopedCapturePlan,
+        consume: CompanyCaptureRowConsumer | None,
+        cancellation: CancellationProbe | None,
+    ) -> CompanyVerifiedCaptureModel:
+        try:
+            return self._verify_model(package, scope, dataset, manifest, plan, consume, cancellation)
+        except _RowConsumptionError as error:
+            raise error.error from None
+        except (
+            ArtifactStoreError,
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            SourceLoadError,
+            OdooSourceCaptureConfigurationError,
+            OdooSourceCaptureConsistencyError,
+            pl.exceptions.PolarsError,
+        ) as error:
+            raise MigrationFoundationError(
+                "Company capture evidence is unavailable or changed. Capture the selected companies again."
+            ) from error
 
     def _verify_model(
         self,
@@ -226,16 +339,7 @@ class CompanyCaptureEvidenceVerifier:
             raise MigrationFoundationError(
                 "Company capture evidence exceeds the reviewed model limit"
             )
-        source = dataset.source
-        if not isinstance(source, OdooSourceBinding):
-            raise MigrationFoundationError(
-                "Company capture source binding is unavailable"
-            )
-        schema = self._observations.read_schema(manifest)
-        if qualify_company_schema(scope, plan.selection, schema) != plan.spec:
-            raise MigrationFoundationError(
-                "Company captured model metadata changed. Capture the selected companies again."
-            )
+        reviewed = self._qualify_model_schema(scope, dataset, manifest, plan)
         require_not_cancelled(cancellation)
         hasher = SourceSnapshotDataHasher()
         verifier = _RecordVerifier(scope, plan.spec, manifest)
@@ -280,7 +384,19 @@ class CompanyCaptureEvidenceVerifier:
         if hasher.hexdigest() != snapshot.data_logical_hash:
             raise MigrationFoundationError("Company shared snapshot content differs")
         verifier.finish()
-        return CompanyVerifiedCaptureModel(manifest, schema, source)
+        return reviewed
+
+
+def _require_archive_accepted_scope(
+    package: DataVersionSourcePackage, scope: OdooSourceCompanyScope,
+) -> None:
+    """The same exact re-owned archive scope is required for rows and metadata."""
+    receipt = package.company_archive_acceptance
+    if package.state is not SourcePackageState.FROZEN or receipt is None:
+        raise MigrationFoundationError("Company archive projection requires a receiving acceptance")
+    package.require_archive_company_acceptance(receipt)
+    if scope.archive_origin != receipt.archive_origin:
+        raise MigrationFoundationError("Company archive projection scope differs from its historical origin")
 
 
 def _reviewed_models(
@@ -296,6 +412,7 @@ def _reviewed_models(
     if (
         package.origin is not SourcePackageOrigin.ODOO
         or reference is None
+        or reference.archive_origin != scope.archive_origin
         or (package.project_id, package.data_version_id, reference.logical_hash)
         != (scope.project_id, scope.data_version_id, scope.content_hash)
         or not 1 <= len(package.datasets) <= MAX_ODOO_CAPTURE_ROOT_DATASETS
@@ -342,6 +459,8 @@ def _reviewed_models(
                 "Company capture reviewed model bindings changed. Capture again."
             )
         models.append((dataset, manifest, plan))
+    if scope.authoring is not None:
+        scope.authoring.require_model_set([manifest.model for _, manifest, _ in models])
     hashes = tuple(sorted(manifest.plan_hash for _, manifest, _ in models))
     if (
         len({manifest.model for _, manifest, _ in models}) != len(models)

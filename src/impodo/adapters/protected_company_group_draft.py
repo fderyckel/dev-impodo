@@ -7,6 +7,9 @@ from collections.abc import Iterable, Mapping
 from hashlib import sha256
 from uuid import UUID, uuid4, uuid5
 
+from impodo.application.data_version.company_group_direct_create import (
+    prepared_direct_create_count,
+)
 from impodo.application.data_version.company_group_draft_contracts import (
     CompanyGroupDraftArtifactReference,
     CompanyGroupDraftManifest,
@@ -15,6 +18,8 @@ from impodo.application.data_version.company_group_draft_contracts import (
     CompanyGroupDraftRevision,
     CompanyGroupDraftStagedEvidence,
 )
+from impodo.application.shared.secrets import SecretStoreError
+from impodo.domain.cutover.models import MigrationCutoverError
 from impodo.domain.odoo_source_policy import odoo_source_policy
 from impodo.domain.project.foundation import MigrationFoundationError
 from impodo.domain.serialization import (
@@ -60,6 +65,7 @@ def _header_counts(
             != canonical_json(request.context_plan_hashes)
         ):
             raise ValueError("binding")
+        prepared_direct_create_count(header, logical_creates=request.totals.logical_creates)
         values = _sequence(header["model_row_counts"])
         counts = tuple(_count(value) for value in values)
         if (
@@ -90,6 +96,23 @@ def _count(value: object) -> tuple[str, int]:
     ):
         raise ValueError("count")
     return dataset_id, count
+
+
+def _page_keys(
+    counts: tuple[tuple[str, int], ...], offset: int, length: int
+) -> Iterable[tuple[str, int]]:
+    """Skip entire model ranges rather than iterating preceding protected rows."""
+    for dataset_id, count in counts:
+        if offset >= count:
+            offset -= count
+            continue
+        take = min(count - offset, length)
+        for ordinal in range(offset + 1, offset + take + 1):
+            yield dataset_id, ordinal
+        length -= take
+        if not length:
+            return
+        offset = 0
 
 
 class ProtectedCompanyGroupDraftStore:
@@ -146,8 +169,18 @@ class ProtectedCompanyGroupDraftStore:
                 )
             reference = self._put(request, publication, raw, references, budget)
             return CompanyGroupDraftStagedEvidence(reference, manifest)
-        except BaseException:
-            self._discard(request.owner.project_id, references)
+        except BaseException as error:
+            try:
+                self._discard(request.owner.project_id, references)
+            except (
+                OSError,
+                MigrationCutoverError,
+                MigrationFoundationError,
+                SecretStoreError,
+            ) as cleanup_error:
+                error.add_note(
+                    f"Unpublished group draft cleanup failed: {type(cleanup_error).__name__}"
+                )
             raise
 
     def _write_pages(
@@ -170,11 +203,7 @@ class ProtectedCompanyGroupDraftStore:
         pages = []
         batch: list[dict[str, object]] = []
         size = 0
-        expected = (
-            (dataset_id, ordinal)
-            for dataset_id, count in counts
-            for ordinal in range(1, count + 1)
-        )
+        expected = _page_keys(counts, 0, request.row_count)
         for (dataset_id, ordinal), row in zip(expected, rows, strict=True):
             if (
                 set(row) != _ROW_KEYS
@@ -351,16 +380,10 @@ class ProtectedCompanyGroupDraftStore:
             ):
                 raise ValueError("page")
             first = sum(item.row_count for item in manifest.pages[: page_number - 1])
-            expected = (
-                (dataset_id, ordinal)
-                for dataset_id, count in _header_counts(request, manifest.header)
-                for ordinal in range(1, count + 1)
+            expected = _page_keys(
+                _header_counts(request, manifest.header), first, reference.row_count
             )
-            from itertools import islice
-
-            for (dataset_id, ordinal), row in zip(
-                islice(expected, first, first + reference.row_count), rows, strict=True
-            ):
+            for (dataset_id, ordinal), row in zip(expected, rows, strict=True):
                 if (
                     not isinstance(row, dict)
                     or set(row) != _ROW_KEYS

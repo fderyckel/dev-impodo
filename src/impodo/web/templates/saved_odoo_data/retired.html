@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Retired saved evidence · {{ project.display_name }} · Impodo{% endblock %}
+{% block content %}
+  <div class="page-heading"><div>
+    <p class="eyebrow">{{ project.display_name }}</p>
+    <h1>Retired saved evidence</h1>
+    <p>These older versions are unavailable for restore or export. All evidence remains protected.</p>
+  </div></div>
+  <section class="form-card" aria-label="Retired version reviews">
+    <h2>Metadata-only cleanup reviews</h2>
+    <p>A review records the exact published capture references for an isolated retired version. It is not deletion permission and does not reclaim disk space.</p>
+    {% if retired_versions %}
+      <ul>{% for number in retired_versions %}<li><a href="/projects/{{ project.project_id }}/saved-odoo-data/{{ saved_data_id }}/versions/{{ number }}/cleanup-review">Review retired version {{ number }}</a></li>{% endfor %}</ul>
+    {% else %}<p>No retired versions on this page.</p>{% endif %}
+    <div class="actions">
+      {% if previous_offset is not none %}<a class="button navigation" href="?offset={{ previous_offset }}">Previous page</a>{% endif %}
+      {% if next_offset is not none %}<a class="button navigation" href="?offset={{ next_offset }}">Next page</a>{% endif %}
+    </div>
+  </section>
+  <div class="actions"><a class="button navigation" href="/projects/{{ project.project_id }}/saved-odoo-data?selected={{ saved_data_id }}#saved-data-versions">Back to saved versions</a></div>
+{% endblock %}

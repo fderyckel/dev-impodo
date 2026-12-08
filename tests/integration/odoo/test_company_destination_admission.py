@@ -83,9 +83,94 @@ from tests.integration.odoo import test_company_scoped_capture as capture_fixtur
 from tests.support.database_probe import count_duckdb_statements
 
 
+def _direct_scoped_source(version, mode):
+    from tests.integration.odoo.test_company_context_relationship_matching import (
+        CHILD,
+        PARENT,
+    )
+
+    def row(identifier, parent, company):
+        return capture_fixtures._row(
+            identifier, default_code="SAME", parent_id=[parent, "Parent"],
+            company_id=[company, "Company"], x_setting=f"Setting {identifier}",
+        )
+
+    north = (row(101, 11, 3), row(102, 12, 3))
+    south = (row(103, 11, 7),)
+    branch = (row(104, 12, 9),)
+    return capture_fixtures.FictionalOtherModelOdoo(
+        version, mode, model=CHILD,
+        fields={
+            "default_code": capture_fixtures._field("char"),
+            "parent_id": capture_fixtures._field("many2one", relation=PARENT),
+            "company_id": capture_fixtures._field("many2one", relation="res.company"),
+            "x_setting": capture_fixtures._field("char", store=False),
+            "write_date": capture_fixtures._field("datetime", readonly=True),
+        },
+        rows={(3, 7, 9): [*north, *south, *branch], (3,): list(north), (7,): list(south), (9,): list(branch)},
+    )
+
+
+def _direct_scoped_destination(source_fake):
+    from tests.integration.odoo.test_company_context_relationship_matching import (
+        CHILD,
+        PARENT,
+    )
+
+    field = destination_fixtures._field
+    metadata = {
+        PARENT: {"name": field("Name")},
+        CHILD: {
+            "default_code": field("Code"),
+            "company_id": {**field("Company"), "type": "many2one", "relation": "res.company"},
+            "parent_id": {**field("Parent"), "type": "many2one", "relation": PARENT},
+            "x_setting": {**field("Setting"), "store": False},
+        },
+    }
+    company_mapping = {3: 4, 7: 8, 9: 10}
+    rows = {
+        target: {
+            PARENT: ({"id": 901, "name": "Parent A"}, {"id": 902, "name": "Parent B"}),
+            CHILD: tuple({
+                "id": 1000 + row["id"],
+                "default_code": row["default_code"],
+                "company_id": [target, "Mapped company"],
+                "parent_id": [890 + row["parent_id"][0], "Mapped parent"],
+                "x_setting": "Previous setting",
+            } for row in source_fake.rows[(source,)]),
+        }
+        for source, target in company_mapping.items()
+    }
+    return metadata, rows
+
+
+def _direct_create_source(version, mode, *, shared=False):
+    def row(identifier, company):
+        return capture_fixtures._row(
+            identifier, code="SAME", description=f"Fictional {identifier}",
+            company_id=[company, "Company"],
+        )
+    north, south, branch = row(101, 3), row(102, 7), row(103, 9)
+    return capture_fixtures.FictionalOtherModelOdoo(
+        version, mode, model="x.group_owned",
+        fields={
+            "code": capture_fixtures._field("char", required=True),
+            "description": capture_fixtures._field("char"),
+            "company_id": capture_fixtures._field("many2one", relation="res.company"),
+            "write_date": capture_fixtures._field("datetime", readonly=True),
+        },
+        rows={
+            (3, 7, 9): [north] if shared else [north, south, branch],
+            (3,): [north], (7,): [north] if shared else [south],
+            (9,): [north] if shared else [branch],
+        },
+    )
+
+
 def company_destination_fixture(
     test_case, version, mode, *, compare_extra=False, compare_membership=False,
-    compare_company=False, missing_target=False,
+    compare_company=False, missing_target=False, scoped_parent=False,
+    direct_create=False, direct_create_shared=False,
 ):
     """Seed a real draft engine, verify its configured destination, then freeze capture."""
     fixture = capture_fixtures.CompanyScopedCaptureTests()
@@ -93,9 +178,15 @@ def company_destination_fixture(
     source_fake, scopes, captures, source_binding, foundation, draft = fixture.fixture(
         version=version,
         mode=mode,
-        fake_factory=capture_fixtures._global_fixture,
+        fake_factory=(
+            (lambda v, m: _direct_create_source(v, m, shared=direct_create_shared))
+            if direct_create else _direct_scoped_source if scoped_parent else capture_fixtures._global_fixture
+        ),
     )
-    source_fake.rows[(7,)][0]["contextual_value"] = "Central"
+    if scoped_parent or direct_create:
+        assert not (compare_extra or compare_membership or compare_company or missing_target)
+    else:
+        source_fake.rows[(7,)][0]["contextual_value"] = "Central"
     if compare_company:
         source_fake.fields["x_setting"] = capture_fixtures._field("char", store=False)
         for source_context, value in (((3, 7, 9), "North setting"), ((3,), "North setting"), ((7,), "Central setting"), ((9,), "Branch setting")):
@@ -151,11 +242,27 @@ def company_destination_fixture(
     }
     if missing_target:
         destination_rows = {company: {source_fake.model: ()} for company in (4, 8, 10)}
+    destination_metadata = {source_fake.model: destination_fields}
+    if scoped_parent:
+        destination_metadata, destination_rows = _direct_scoped_destination(source_fake)
+    if direct_create:
+        field = destination_fixtures._field
+        destination_metadata = {
+            source_fake.model: {
+                "code": {**field("Code"), "required": True},
+                "description": field("Description"),
+                "company_id": {**field("Company"), "type": "many2one", "relation": "res.company"},
+            }
+        }
+        destination_rows = {company: {source_fake.model: ()} for company in (4, 8, 10)}
     transport = destination_fixtures.CompanyDestinationTransport(
-        version,
-        fields={source_fake.model: destination_fields},
-        rows=destination_rows,
+        version, fields=destination_metadata, rows=destination_rows,
     )
+    if direct_create:
+        transport.constraint_rows = [{
+            "id": 10, "model": [1, "Fictional model"],
+            "name": "owned_code_unique", "definition": "UNIQUE(code, company_id)",
+        }]
     if compare_membership:
         transport.companies = (*transport.companies, destination_fixtures._company_row(12, "Outside branch", 4, 4))
     reader = Json2ReadConnector(config, transport=transport)
@@ -217,24 +324,42 @@ def company_destination_fixture(
         odoo_version=version,
     )
     test_case.assertTrue(workspace.destination_verified)
-    source_gateway = source_fake.gateway()
-    plan = captures.prepare(
-        source_binding,
-        source_gateway,
-        selection=OdooCompanyCaptureSelection(
+    if scoped_parent:
+        from tests.integration.odoo.test_company_context_relationship_matching import (
+            CHILD,
+            PARENT,
+            _GatewaySet,
+            _parent_fake,
+            _reviewed_scope,
+        )
+        parent = _parent_fake(version, mode)
+        source_fakes = (source_fake, parent)
+        source_gateway = _GatewaySet(source_fakes)
+        selections = (
+            OdooCompanyCaptureSelection(CHILD, ("default_code", "x_setting"), ("parent_id",), membership_field="company_id"),
+            OdooCompanyCaptureSelection(PARENT, ("name",)),
+        )
+    elif direct_create:
+        source_fakes = (source_fake,)
+        source_gateway = source_fake.gateway()
+        selections = (OdooCompanyCaptureSelection(source_fake.model, ("code", "description"), membership_field="company_id"),)
+    else:
+        source_fakes = (source_fake,)
+        source_gateway = source_fake.gateway()
+        selections = (OdooCompanyCaptureSelection(
             source_fake.model,
             ("contextual_value",) + (("factor",) if compare_extra else ()) + (("x_setting",) if compare_company else ()),
             membership_field="x_members" if compare_membership else None,
-        ),
-        actor=LOCAL_ACTOR,
-        expected_package_revision=draft.revision,
+        ),)
+    plans = tuple(
+        captures.prepare(
+            source_binding, source_gateway, selection=selection, actor=LOCAL_ACTOR,
+            expected_package_revision=draft.revision,
+        ) for selection in selections
     )
     published = CompanyCapturePublicationService(
-        scopes,
-        captures,
-        fixture.test_artifacts,
-        fixture.test_observations,
-    ).publish(source_binding, source_gateway, (plan,), actor=LOCAL_ACTOR)
+        scopes, captures, fixture.test_artifacts, fixture.test_observations,
+    ).publish(source_binding, source_gateway, plans, actor=LOCAL_ACTOR)
     verifier = CompanyCaptureEvidenceVerifier(
         fixture.test_artifacts, fixture.test_observations
     )
@@ -257,12 +382,34 @@ def company_destination_fixture(
         ),
         verifier,
     )
-    key = odoo_column_stable_key(source_fake.model, "contextual_value")
-    inputs = CompanyContextMatchingSourceService(projection).prepare(
-        owner.workspace_id,
-        actor=LOCAL_ACTOR,
-        matching_workspace_id=owner.workspace_id,
-        required_columns={frozen.datasets[0].dataset_id: (key,)},
+    key_by_dataset = {
+        dataset.dataset_id: (odoo_column_stable_key(
+            dataset.source.model, "code" if direct_create else ("default_code" if dataset.source.model == source_fake.model else "name") if scoped_parent else "contextual_value"
+        ),)
+        for dataset in frozen.datasets
+    }
+    if scoped_parent:
+        inputs = CompanyContextMatchingSourceService(projection).prepare(
+            owner.workspace_id, actor=LOCAL_ACTOR, matching_workspace_id=owner.workspace_id,
+            required_columns=key_by_dataset,
+            required_relationships={
+                dataset.dataset_id: ("parent_id",)
+                for dataset in frozen.datasets if dataset.source.model == source_fake.model
+            },
+            reviewed_relationship_scope=_reviewed_scope(frozen, fixture.test_observations),
+        )
+    else:
+        inputs = CompanyContextMatchingSourceService(projection).prepare(
+            owner.workspace_id, actor=LOCAL_ACTOR, matching_workspace_id=owner.workspace_id,
+            required_columns=key_by_dataset,
+        )
+    choices = tuple(
+        DestinationMatchKeyChoice(
+            dataset.dataset_id, key_by_dataset[dataset.dataset_id][0],
+            destination_handling="reuse_only" if scoped_parent and dataset.source.model != source_fake.model else "transfer",
+            scope_fields=("parent_id",) if scoped_parent and dataset.source.model == source_fake.model else (),
+        )
+        for dataset in frozen.datasets
     )
     accepted = inputs.projection
     scope = accepted.models[0].scope
@@ -302,6 +449,7 @@ def company_destination_fixture(
     )
     return SimpleNamespace(
         source_fake=source_fake,
+        source_fakes=source_fakes,
         source_binding=source_binding,
         destination_binding=destination_binding,
         foundation=foundation,
@@ -315,7 +463,7 @@ def company_destination_fixture(
         projection=projection,
         inputs=inputs,
         mapping=mapping,
-        choices=(DestinationMatchKeyChoice(frozen.datasets[0].dataset_id, key),),
+        choices=choices,
         transport=transport,
         admission_service=service,
         read_credential=read_credential,

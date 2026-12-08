@@ -1699,7 +1699,15 @@ def build_odoo_capture_workspace_navigation(
     """Keep the Odoo-transfer sidebar visible without opening a busy store."""
 
     workspace_id = job.workspace_id
-    progress_url = f"/workspaces/{workspace_id}/sources/odoo-capture/{job.job_id}"
+    group_prefix = f"/projects/{job.access_context.project_id}/company-transfer/{workspace_id}"
+    progress_url = (
+        f"{group_prefix}/source/capture/{job.job_id}" if job.group_capture
+        else f"/workspaces/{workspace_id}/sources/odoo-capture/{job.job_id}"
+    )
+    source_href = f"{group_prefix}/source" if job.group_capture else f"/workspaces/{workspace_id}/sources"
+    connection_href = None if job.group_capture else f"/workspaces/{workspace_id}/target"
+    selection_href = None if job.group_capture else f"/workspaces/{workspace_id}/schema"
+    overview_href = f"/projects/{job.access_context.project_id}" if job.group_capture else f"/workspaces/{workspace_id}/overview"
     if job.status is OdooCaptureJobStatus.SUCCEEDED:
         download_status, download_label = "complete", "Download complete"
     elif job.status is OdooCaptureJobStatus.FAILED:
@@ -1714,14 +1722,14 @@ def build_odoo_capture_workspace_navigation(
             stage_id="connection",
             number=1,
             label="Connect source Odoo",
-            href=f"/workspaces/{workspace_id}/target",
+            href=connection_href,
             status="complete",
             status_label="Connected",
             pages=(
                 WorkflowPage(
                     page_id="source-connection",
                     label="Source connection",
-                    href=f"/workspaces/{workspace_id}/target",
+                    href=connection_href,
                     status="complete",
                     status_label="Complete",
                 ),
@@ -1731,21 +1739,21 @@ def build_odoo_capture_workspace_navigation(
             stage_id="select",
             number=2,
             label="Select data to download",
-            href=f"/workspaces/{workspace_id}/schema",
+            href=selection_href,
             status="complete",
             status_label="Selection complete",
             pages=(
                 WorkflowPage(
                     page_id="odoo-fields",
                     label="Choose record types and fields",
-                    href=f"/workspaces/{workspace_id}/schema",
+                    href=selection_href,
                     status="complete",
                     status_label="Complete",
                 ),
                 WorkflowPage(
                     page_id="odoo-capture-selection",
                     label="Define capture plans",
-                    href=f"/workspaces/{workspace_id}/sources",
+                    href=None if job.group_capture else source_href,
                     status="complete",
                     status_label="Complete",
                 ),
@@ -1762,7 +1770,7 @@ def build_odoo_capture_workspace_navigation(
                 WorkflowPage(
                     page_id="odoo-capture",
                     label="Freeze source datasets",
-                    href=f"/workspaces/{workspace_id}/sources#current-capture",
+                    href=source_href if job.group_capture else source_href + "#current-capture",
                     status=(
                         "complete"
                         if job.status is OdooCaptureJobStatus.SUCCEEDED
@@ -1790,7 +1798,7 @@ def build_odoo_capture_workspace_navigation(
             number=4,
             label="Connect and match destination",
             href=(
-                f"/workspaces/{workspace_id}/transfer-destination"
+                (f"{group_prefix}/destination" if job.group_capture else f"/workspaces/{workspace_id}/transfer-destination")
                 if job.status is OdooCaptureJobStatus.SUCCEEDED
                 else None
             ),
@@ -1828,8 +1836,8 @@ def build_odoo_capture_workspace_navigation(
         migration_project_name=job.migration_project_name,
         registered=True,
         setup_active=False,
-        setup_href=f"/workspaces/{workspace_id}/overview",
-        overview_href=f"/workspaces/{workspace_id}/overview",
+        setup_href=overview_href,
+        overview_href=overview_href,
         overview_active=False,
         current_stage_id=current_stage.stage_id,
         current_stage_label=current_stage.label,

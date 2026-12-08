@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from hashlib import sha256
-from typing import Any
+from typing import Any, Protocol
 
 from impodo.domain.mapping.source_record_identity import SOURCE_EXTERNAL_IDS_FIELD
 from impodo.domain.preparation.create_relationships import blank_create_reference
@@ -249,6 +249,60 @@ class RelationshipPlan:
         if include_hash:
             payload["root_hash"] = self.root_hash
         return payload
+
+
+class ScheduledNativeExecutionPlan(Protocol):
+    """The shared writer's exact schedule, not a particular approval lifecycle.
+
+    Ordinary snapshots and separately admitted group plans retain their own
+    immutable source/preflight authority. Transport can consume either only
+    after its owning application service and journal have admitted the plan.
+    """
+
+    @property
+    def datasets(self) -> tuple[ExecutionDataset, ...]: ...
+
+    @property
+    def rows(self) -> tuple[ExecutionRow, ...]: ...
+
+    @property
+    def relationship_plan(self) -> RelationshipPlan: ...
+
+    @property
+    def semantic_hash(self) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class RestoredExecutionSchedule:
+    """The validated portable row and dependency material shared by native plans."""
+
+    datasets: tuple[ExecutionDataset, ...]
+    rows: tuple[ExecutionRow, ...]
+    relationship_plan: RelationshipPlan
+    root_hash: str
+
+
+def restore_execution_schedule(
+    datasets: tuple[ExecutionDataset, ...],
+    rows: tuple[Mapping[str, Any], ...],
+    relationship_plan: Mapping[str, Any],
+) -> RestoredExecutionSchedule:
+    """Restore exact row/graph bytes without inventing ordinary snapshot lineage."""
+    restored = tuple(_restore_row(item) for item in rows)
+    graph = _restore_relationship_plan(relationship_plan)
+    counts = {
+        item.value: sum(row.disposition == item.value for row in restored)
+        for item in Classification
+    }
+    if (
+        canonical_json_bytes([row.portable_dict() for row in restored])
+        != canonical_json_bytes(list(rows))
+        or canonical_json_bytes(graph.portable_dict())
+        != canonical_json_bytes(relationship_plan)
+    ):
+        raise ValueError("Stored execution schedule representation is invalid")
+    _validate_rows(restored, counts, graph, datasets)
+    return RestoredExecutionSchedule(datasets, restored, graph, _root_hash(restored))
 
 
 @dataclass(frozen=True, slots=True)

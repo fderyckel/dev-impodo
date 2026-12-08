@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% block title %}Connect and match destination · {{ project.display_name }} · Impodo{% endblock %}
+{% block content %}
+  {% set state = group_status.workspace %}
+  <div class="page-heading">
+    <div>
+      <p class="eyebrow">Stage 4 of 6 · Connect and match destination</p>
+      <h1>Connect and match destination</h1>
+      <p>{{ project.display_name }} · {{ source_company_count }} source {{ 'company' if source_company_count == 1 else 'companies' }}</p>
+    </div>
+    <span class="status {{ 'ready' if group_status.ready_to_check_companies else 'review' }}">{{ 'Connected' if group_status.ready_to_check_companies else 'Connection required' }}</span>
+  </div>
+
+  {% if archive_preparation %}<p class="notice">Archive destination preparation. Record loading is not yet available from this archive group.</p>{% endif %}
+  <section class="form-card" aria-labelledby="group-connection-title">
+    <h2 id="group-connection-title">Destination Odoo</h2>
+    <dl class="definition-list capture-summary">
+      <div><dt>Frozen source</dt><dd>{{ source_company_count }} selected companies · Odoo {{ group_status.source_scope.choice.selected.odoo_major }}</dd></div>
+      <div><dt>Destination</dt><dd>{{ state.destination_odoo_database if state.destination_configured else 'Not configured' }}{% if state.destination_configured %} · {{ state.destination_odoo_base_url }}{% endif %}</dd></div>
+    </dl>
+    {% if group_save_available %}
+      <div class="actions"><a class="button navigation" href="/projects/{{ project.project_id }}/saved-odoo-data?source_workspace_id={{ source_workspace_id }}">Save captured data</a></div>
+    {% endif %}
+    {% if not state.destination_configured %}
+      <form method="post" action="{{ group_destination_href }}/connection">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="revision" value="{{ state.revision }}">
+        <input type="hidden" name="acceptance_request_hash" value="{{ group_status.acceptance_request_hash }}">
+        <fieldset>
+          <legend>Where is the destination Odoo running?</legend>
+          <div class="mode-grid compact">
+            <label class="mode-card"><input type="radio" name="odoo_connection_mode" value="LOCAL" {% if connection_values.get('odoo_connection_mode') == 'LOCAL' %}checked{% endif %}><span>On this computer</span></label>
+            <label class="mode-card"><input type="radio" name="odoo_connection_mode" value="REMOTE" {% if connection_values.get('odoo_connection_mode', 'REMOTE') != 'LOCAL' %}checked{% endif %}><span>Managed elsewhere</span></label>
+          </div>
+        </fieldset>
+        <div class="form-grid">
+          <label>Destination Odoo web address<input type="url" name="odoo_base_url" required value="{{ connection_values.get('odoo_base_url', '') }}" placeholder="https://destination.example.com"></label>
+          <label>Destination database name<input name="odoo_database" maxlength="200" required value="{{ connection_values.get('odoo_database', '') }}"></label>
+          <label>Destination transfer API key<input type="password" name="read_api_key" autocomplete="off"><small>Uses only the destination key. Leave blank only if this destination already has a saved key.</small></label>
+        </div>
+        <fieldset class="credential-storage-choice compact">
+          <legend>Keep a new key</legend>
+          <div class="mode-grid compact">
+            <label class="mode-card"><input type="radio" name="read_api_key_storage" value="vault" {% if connection_values.get('read_api_key_storage', 'vault') != 'session' %}checked{% endif %}><span>On this computer</span></label>
+            <label class="mode-card"><input type="radio" name="read_api_key_storage" value="session" {% if connection_values.get('read_api_key_storage') == 'session' %}checked{% endif %}><span>Until Impodo closes</span></label>
+          </div>
+        </fieldset>
+        <div class="actions">
+          <a class="button navigation" href="/projects/{{ project.project_id }}">Back to project</a>
+          <button class="button action" data-next-step="100" type="submit">Check and save destination</button>
+        </div>
+      </form>
+    {% else %}
+      <p>Odoo {{ state.destination_verified_odoo_version }} · {{ group_status.credential_status.label }}</p>
+      {% if not group_status.ready_to_check_companies %}
+        <p class="notice warning">The reviewed destination key or database authority is unavailable. A new group connection review is required; this stage does not replace a previously checked group destination.</p>
+      {% endif %}
+    {% endif %}
+    <details class="technical-details"><summary>Checks and safety</summary><p>This stage checks read access only. Neither Odoo database is changed. The frozen source, destination identity and credential remain separate.</p></details>
+  </section>
+
+  {% if group_status.ready_to_check_companies %}
+    <section class="form-card" aria-labelledby="group-company-title">
+      <div class="page-heading compact">
+        <h2 id="group-company-title">Match companies</h2>
+        {% if group_review and group_review.checked %}<span class="status ready">All {{ source_company_count }} saved</span>{% endif %}
+      </div>
+      {% if not group_review %}
+        <form method="post" action="{{ group_destination_href }}/companies">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="revision" value="{{ state.revision }}">
+          <input type="hidden" name="acceptance_request_hash" value="{{ group_status.acceptance_request_hash }}">
+          <div class="actions"><button class="button action" data-next-step="100" type="submit">Check destination companies</button></div>
+        </form>
+      {% elif group_review.checked %}
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th scope="col">Source company</th><th scope="col">Destination company</th></tr></thead>
+            <tbody>{% for row in group_review.rows %}<tr><th scope="row">{{ row.source }}</th><td>{{ row.selected_name }}</td></tr>{% endfor %}</tbody>
+          </table>
+        </div>
+        <p class="notice">Company matches saved. No transfer approved.</p>
+        {% if group_matching_available %}
+          <div class="actions"><a class="button action" data-next-step="100" href="{{ group_destination_href }}/matching">Match records in all companies</a></div>
+        {% endif %}
+        <form method="post" action="{{ group_destination_href }}/companies">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="revision" value="{{ state.revision }}">
+          <input type="hidden" name="acceptance_request_hash" value="{{ group_status.acceptance_request_hash }}">
+          <div class="actions"><button class="button navigation" type="submit">Review company matches again</button></div>
+        </form>
+      {% else %}
+        {% include "transfer/_company_destination_matches.html" %}
+      {% endif %}
+    </section>
+    <p><a href="/projects/{{ project.project_id }}">Back to project</a></p>
+  {% endif %}
+{% endblock %}

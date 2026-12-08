@@ -33,6 +33,11 @@
               <input type="hidden" name="policy_{{ model.dataset_id }}" value="upsert">
               <p class="hint" role="status"><strong>Update existing hierarchy values only</strong></p>
               <p class="hint">Only non-identity scalar fields are included. Parent links, identities and other relationships remain unchanged.</p>
+            {% elif model.hierarchy_update_or_create %}
+              <p><strong>{{ model.model_label }}</strong></p>
+              <input type="hidden" name="policy_{{ model.dataset_id }}" value="upsert_hierarchy">
+              <p class="hint" role="status"><strong>Update hierarchy values and create missing records</strong></p>
+              <p class="hint">Existing records keep their identity and relationships. Missing records receive the reviewed fields and required links.</p>
             {% else %}
               <label for="policy_{{ model.dataset_id }}">{{ model.model_label }}</label>
               <select id="policy_{{ model.dataset_id }}" name="policy_{{ model.dataset_id }}">

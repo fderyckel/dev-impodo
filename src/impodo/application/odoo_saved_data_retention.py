@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from impodo.application.odoo_saved_data_service import SavedOdooDataService
+from impodo.application.workspace.service import MigrationWorkspaceService
 from impodo.domain.odoo_provenance import OdooProvenanceError
 from impodo.domain.odoo_saved_data import SavedOdooDataVersion
 from impodo.domain.odoo_saved_data_retention import (
@@ -13,6 +15,7 @@ from impodo.domain.odoo_saved_data_retention import (
 )
 from impodo.domain.shared.access import Actor, Capability
 from impodo.domain.workspace.errors import WorkspaceError
+from impodo.domain.workspace.workbench import WorkspaceStateService
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +26,7 @@ class SavedOdooRetentionImpact:
     references: SavedOdooRetentionReferences
     captured_payload_bytes: int | None
     version_hash: str
+    workspace_id: str
 
 
 def saved_version_retention_impact(
@@ -51,6 +55,7 @@ def saved_version_retention_impact(
         references,
         _captured_size(service, version, actor),
         version.content_hash,
+        version.workspace_id,
     )
 
 
@@ -100,6 +105,61 @@ def require_saved_version_retirement_authority(
         service.authorization.require(actor, capability, project_id=project_id)
 
 
+def require_internal_capture_close_authority(
+    service: SavedOdooDataService, project_id: str, *, actor: Actor,
+) -> None:
+    """Require both retention-management and ordinary workspace-edit rights."""
+    require_saved_version_retirement_authority(service, project_id, actor=actor)
+    service.authorization.require(actor, Capability.MIGRATION_WORKSPACE_EDIT, project_id=project_id)
+
+
+def internal_capture_workbench_revision(
+    service: SavedOdooDataService, workspace_states: WorkspaceStateService,
+    project_id: str, workspace_id: str, *, actor: Actor,
+) -> int:
+    """Only close unused capture workbenches, not previously authored transfers."""
+    owner = service.access.require(
+        actor, Capability.MIGRATION_WORKSPACE_EDIT, workspace_id=workspace_id,
+    )
+    if owner.project_id != project_id:
+        raise WorkspaceError("Capture workspace ownership changed")
+    return workspace_states.repository.unused_capture_revision(workspace_id)
+
+
+def close_saved_internal_capture(
+    service: SavedOdooDataService, workspaces: MigrationWorkspaceService,
+    workspace_states: WorkspaceStateService,
+    project_id: str, saved_data_id: str, version_number: int, *,
+    expected_revision: int, expected_version_hash: str,
+    expected_workspace_revision: int, expected_workbench_revision: int,
+    require_idle: Callable[[str], None],
+    actor: Actor,
+) -> None:
+    """Perform explicit ordinary closure; never retire or reclaim evidence here."""
+
+    def command() -> None:
+        require_internal_capture_close_authority(service, project_id, actor=actor)
+        version = service.repository.get_version(project_id, saved_data_id, version_number)
+        if version.content_hash != expected_version_hash:
+            raise WorkspaceError("Saved version changed; reload before closing the capture")
+        workspace = workspaces.get(version.workspace_id, actor=actor)
+        if workspace.optimistic_revision != expected_workspace_revision:
+            raise WorkspaceError("Capture workspace changed; reload before closing")
+        require_idle(workspace.workspace_id)
+        if internal_capture_workbench_revision(
+            service, workspace_states, project_id, version.workspace_id, actor=actor,
+        ) != expected_workbench_revision:
+            raise WorkspaceError("Capture workbench changed; reload before closing")
+        require_idle(workspace.workspace_id)
+        service.repository.close_internal_capture(
+            project_id, saved_data_id, version_number, expected_revision=expected_revision,
+            expected_version_hash=expected_version_hash, workspace=workspace,
+            expected_workspace_revision=expected_workspace_revision, actor=actor,
+        )
+
+    service.local_operation(command)
+
+
 def retire_saved_version(
     service: SavedOdooDataService,
     project_id: str,
@@ -110,6 +170,8 @@ def retire_saved_version(
     expected_version_hash: str,
     operation_id: str,
     actor: Actor,
+    expected_workspace_id: str | None = None,
+    capture_job_active: bool = False,
 ) -> SavedOdooVersionRetirement:
     """Fence an explicitly selected older version without removing its payload.
 
@@ -127,6 +189,8 @@ def retire_saved_version(
             expected_version_hash=expected_version_hash,
             operation_id=operation_id,
             actor=actor.identity,
+            expected_workspace_id=expected_workspace_id,
+            capture_job_active=capture_job_active,
         )
 
     return service.local_operation(command)

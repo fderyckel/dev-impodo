@@ -25,6 +25,7 @@ from impodo.application.data_version.company_group_identity_service import (
     CompanyGroupIdentityCandidate,
 )
 from impodo.application.data_version.company_group_operation_evidence import (
+    CompanyOperationGroupEvidence,
     CompanyOperationLogicalRow,
     require_company_operation_evidence,
 )
@@ -116,6 +117,44 @@ def build_company_group_operation_ownership(
         matches,
         cancellation=cancellation,
     )
+    return _ownership_from_evidence(mapping, identity, review, evidence, cancellation)
+
+
+def require_checked_company_group_ownership(
+    inputs: CompanyContextMatchingInputs,
+    mapping: CompanyProjectionMapping,
+    identity: CompanyGroupIdentityCandidate,
+    review: CompanyGroupReviewCandidate,
+    matches: Sequence[CompanyContextMatchEvidence],
+    ownership: CompanyGroupOperationOwnershipCandidate,
+    *,
+    cancellation: CancellationProbe | None = None,
+) -> CompanyOperationGroupEvidence:
+    """Authenticate exact ownership once and retain the checked context indexes."""
+    evidence = require_company_operation_evidence(
+        inputs,
+        mapping,
+        identity,
+        review,
+        matches,
+        cancellation=cancellation,
+    )
+    if (
+        _ownership_from_evidence(mapping, identity, review, evidence, cancellation)
+        != ownership
+    ):
+        raise MigrationFoundationError("Company group operation ownership changed")
+    return evidence
+
+
+def _ownership_from_evidence(
+    mapping: CompanyProjectionMapping,
+    identity: CompanyGroupIdentityCandidate,
+    review: CompanyGroupReviewCandidate,
+    evidence: CompanyOperationGroupEvidence,
+    cancellation: CancellationProbe | None,
+) -> CompanyGroupOperationOwnershipCandidate:
+    """Build the candidate only from the operation evidence verified above."""
     models = []
     blockers = []
     existing_targets: set[tuple[str, int]] = set()

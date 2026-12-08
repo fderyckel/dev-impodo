@@ -20,7 +20,7 @@
       </div>
       <ul>
         {% for version in data_versions %}
-          <li>Data version {{ version.version_number }} · {{ version.label }} · {{ version.purpose.value|title }} · {{ 'Accepted' if version.state.value == 'FROZEN' else 'Draft' }}</li>
+          <li>Data version {{ version.version_number }} · {{ version.label }} · {{ version.purpose.value|title }} · {{ 'Accepted' if version.state.value == 'FROZEN' else 'Draft' }}{% if archive_preparation_hrefs and version.data_version_id in archive_preparation_hrefs %} · <a href="{{ archive_preparation_hrefs[version.data_version_id] }}">Continue archive preparation</a>{% endif %}</li>
         {% endfor %}
       </ul>
     {% endif %}

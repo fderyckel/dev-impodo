@@ -172,7 +172,7 @@ def _target_json2_config(
     )
 
 
-def _company_choice_connector(workspace_state: WorkspaceState, api_key: str) -> Json2ReadConnector:
+def company_choice_connector(workspace_state: WorkspaceState, api_key: str) -> Json2ReadConnector:
     """Construct a read-only company-discovery adapter at the established boundary."""
     return Json2ReadConnector(_target_json2_config(replace(workspace_state, odoo_company=None), api_key))
 

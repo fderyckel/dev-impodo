@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
 
+from impodo.domain.odoo.source_company_scope import CompanyArchiveSourceOrigin
 from impodo.domain.project.foundation import (
     MigrationFoundationError,
     MigrationOperationIntent,
@@ -91,43 +92,7 @@ class CompanySourceAcceptanceReceipt:
         evidence readers instead authorize the current reader and require a
         committed intent with this exact freeze time and package.
         """
-        if (
-            intent.owner_kind != "DATA_VERSION"
-            or intent.owner_id != self.data_version_id
-            or intent.project_id != self.project_id
-            or intent.kind is not MigrationOperationKind.DATA_VERSION_FREEZE
-            or intent.operation_id != self.operation_id
-            or intent.request_hash != self.request_hash
-            or intent.expected_revision != self.expected_data_version_revision
-            or intent.detail.get("company_acceptance") != self.to_dict()
-            or intent.detail.get("data_version_id") != self.data_version_id
-            or intent.detail.get("package_hash") != self.package_hash
-            or intent.detail.get("package_revision") != self.package_revision
-            or set(intent.detail)
-            != {
-                "data_version_id",
-                "frozen_at",
-                "package_hash",
-                "package_revision",
-                "company_acceptance",
-            }
-            or intent.state is MigrationOperationState.FAILED
-            or (
-                intent.state is MigrationOperationState.COMMITTED
-                and intent.result != {"data_version_id": self.data_version_id}
-            )
-        ):
-            raise MigrationOperationReplayError(
-                "Company acceptance intent is stale or belongs to another request"
-            )
-        try:
-            frozen_at = datetime.fromisoformat(str(intent.detail["frozen_at"]))
-            require_aware(frozen_at, "frozen_at")
-        except ValueError as error:
-            raise MigrationOperationReplayError(
-                "Company acceptance intent has invalid freeze evidence"
-            ) from error
-        return frozen_at
+        return _require_company_freeze_intent(self, intent)
 
     @classmethod
     def from_dict(cls, value: object) -> CompanySourceAcceptanceReceipt:
@@ -152,3 +117,106 @@ class CompanySourceAcceptanceReceipt:
                 "Stored company acceptance receipt is invalid"
             )
         return cls(**payload)
+
+
+@dataclass(frozen=True, slots=True)
+class CompanyArchiveSourceAcceptanceReceipt:
+    """Receive re-owned archive rows without a live source binding or generation."""
+
+    project_id: str
+    data_version_id: str
+    package_revision: int
+    package_hash: str
+    scope_hash: str
+    archive_origin: CompanyArchiveSourceOrigin
+    expected_data_version_revision: int
+    operation_id: str
+
+    def __post_init__(self) -> None:
+        for name in ("project_id", "data_version_id", "operation_id"):
+            require_uuid(getattr(self, name), name)
+        for name in ("package_hash", "scope_hash"):
+            require_hash(getattr(self, name), name)
+        require_revision(self.package_revision, "package_revision")
+        require_revision(self.expected_data_version_revision, "expected_data_version_revision")
+
+    def to_dict(self) -> dict[str, object]:
+        return {"contract_version": 2, "origin": "ENCRYPTED_ARCHIVE", **asdict(self)}
+
+    @property
+    def request_hash(self) -> str:
+        return content_hash({"kind": "COMPANY_ARCHIVE_SOURCE_ACCEPTANCE", "receipt": self.to_dict()})
+
+    def require_intent(self, intent: MigrationOperationIntent) -> datetime:
+        return _require_company_freeze_intent(self, intent)
+
+    @classmethod
+    def from_dict(cls, value: object) -> CompanyArchiveSourceAcceptanceReceipt:
+        if not isinstance(value, Mapping):
+            raise MigrationFoundationError("Stored company archive acceptance is invalid")
+        payload = dict(value)
+        if (
+            set(payload) != {*cls.__dataclass_fields__, "contract_version", "origin"}
+            or type(payload.get("contract_version")) is not int
+            or payload.pop("contract_version") != 2
+            or payload.pop("origin") != "ENCRYPTED_ARCHIVE"
+        ):
+            raise MigrationFoundationError("Stored company archive acceptance is invalid")
+        origin = CompanyArchiveSourceOrigin.from_payload(payload.pop("archive_origin"))
+        if any(
+            type(payload[key]) is not int if key in {"package_revision", "expected_data_version_revision"}
+            else not isinstance(payload[key], str) for key in payload
+        ):
+            raise MigrationFoundationError("Stored company archive acceptance is invalid")
+        return cls(**payload, archive_origin=origin)
+
+
+CompanyCaptureAcceptanceReceipt = CompanySourceAcceptanceReceipt | CompanyArchiveSourceAcceptanceReceipt
+
+
+def decode_company_capture_acceptance(value: object) -> CompanyCaptureAcceptanceReceipt:
+    """Discriminate historical live acceptance from archive-origin local acceptance."""
+    if isinstance(value, Mapping) and value.get("origin") == "ENCRYPTED_ARCHIVE":
+        return CompanyArchiveSourceAcceptanceReceipt.from_dict(value)
+    return CompanySourceAcceptanceReceipt.from_dict(value)
+
+
+def _require_company_freeze_intent(receipt: CompanyCaptureAcceptanceReceipt, intent: MigrationOperationIntent) -> datetime:
+    """Use one exact existing freeze journal for both qualified source authorities."""
+    if (
+        intent.owner_kind != "DATA_VERSION"
+        or intent.owner_id != receipt.data_version_id
+        or intent.project_id != receipt.project_id
+        or intent.kind is not MigrationOperationKind.DATA_VERSION_FREEZE
+        or intent.operation_id != receipt.operation_id
+        or intent.request_hash != receipt.request_hash
+        or intent.expected_revision != receipt.expected_data_version_revision
+        or intent.detail.get("company_acceptance") != receipt.to_dict()
+        or intent.detail.get("data_version_id") != receipt.data_version_id
+        or intent.detail.get("package_hash") != receipt.package_hash
+        or intent.detail.get("package_revision") != receipt.package_revision
+        or set(intent.detail)
+        != {
+            "data_version_id",
+            "frozen_at",
+            "package_hash",
+            "package_revision",
+            "company_acceptance",
+        }
+        or intent.state is MigrationOperationState.FAILED
+        or (
+            intent.state is MigrationOperationState.COMMITTED
+            and intent.result != {"data_version_id": receipt.data_version_id}
+        )
+    ):
+        raise MigrationOperationReplayError(
+            "Company acceptance intent is stale or belongs to another request"
+        )
+    try:
+        frozen_at = datetime.fromisoformat(str(intent.detail["frozen_at"]))
+        require_aware(frozen_at, "frozen_at")
+    except ValueError as error:
+        raise MigrationOperationReplayError(
+            "Company acceptance intent has invalid freeze evidence"
+        ) from error
+    return frozen_at

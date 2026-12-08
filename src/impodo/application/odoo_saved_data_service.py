@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Protocol
@@ -19,6 +20,10 @@ from impodo.application.odoo_capture_publication_service import (
 )
 from impodo.application.odoo_database_binding_service import OdooDatabaseBindingService
 from impodo.application.odoo_provenance_service import OdooProvenanceService
+from impodo.application.odoo_saved_archive_use import (
+    ReadHolderAuthority,
+    hold_saved_read,
+)
 from impodo.application.odoo_saved_data_ports import SavedOdooDataRepository
 from impodo.application.odoo_source_capture_service import OdooSourceCapturePort
 from impodo.application.schema_workspace_service import SchemaWorkspaceService
@@ -27,7 +32,10 @@ from impodo.application.shared.local_operations import (
     direct_local_operation,
 )
 from impodo.application.source_workspace_service import SourceWorkspaceService
-from impodo.application.workspace.access import WorkspaceAccessService
+from impodo.application.workspace.access import (
+    WorkspaceAccessContext,
+    WorkspaceAccessService,
+)
 from impodo.application.workspace_data_version_source_service import (
     WorkspaceDataVersionSourceService,
 )
@@ -47,6 +55,7 @@ from impodo.domain.odoo_saved_data import (
     SavedOdooDataVersion,
     SavedOdooRestoreBinding,
 )
+from impodo.domain.odoo_saved_data_retention import SavedOdooVersionUseKind
 from impodo.domain.odoo_source_capture import is_odoo_capture_value_field
 from impodo.domain.project.foundation import (
     MigrationConflictError,
@@ -155,6 +164,7 @@ class SavedOdooDataService:
         source_companies: SavedOdooSourceCompanyWriter,
         database_bindings: OdooDatabaseBindingService,
         local_operation: LocalOperation = direct_local_operation,
+        read_holder_authority: ReadHolderAuthority | None = None,
     ) -> None:
         self.repository = repository
         self.access = access
@@ -170,6 +180,7 @@ class SavedOdooDataService:
         self.source_companies = source_companies
         self.database_bindings = database_bindings
         self.local_operation = local_operation
+        self.read_holder_authority = read_holder_authority
 
     def configure(
         self,
@@ -594,6 +605,20 @@ class SavedOdooDataService:
         )
         return self.repository.get_definition(project_id, saved_data_id)
 
+    def require_saved_version_owner(
+        self, version: SavedOdooDataVersion, *, actor: Actor,
+    ) -> WorkspaceAccessContext:
+        """Verify exact protected evidence ownership before a materializing read."""
+        owner = self.access.require(
+            actor, Capability.PROTECTED_EVIDENCE_READ, workspace_id=version.workspace_id,
+        )
+        if (
+            owner.project_id != version.project_id
+            or owner.data_version_id != version.data_version_id
+        ):
+            raise WorkspaceError("Saved version evidence has different ownership")
+        return owner
+
     def retain_current(
         self,
         project_id: str,
@@ -902,31 +927,54 @@ class SavedOdooDataService:
     ) -> WorkspaceState:
         """Bind one retained version to a fresh run without contacting its source."""
 
-        self.get(project_id, saved_data_id, actor=actor)
-        self.authorization.require(
-            actor, Capability.EXPORT_PLAN_EXECUTE, project_id=project_id
-        )
-        version = self.repository.get_version(project_id, saved_data_id, version_number)
-        state = self.workspaces.prepare_restore(
-            version.workspace_id,
-            actor=actor,
-            operation_id=operation_id,
-            expected_source_selection_hash=version.source_selection_hash,
-            expected_manifest_hashes=version.manifest_hashes,
-        )
-        self.repository.bind_restore(
-            SavedOdooRestoreBinding(
-                project_id=project_id,
-                workspace_id=state.workspace_id,
-                saved_data_id=saved_data_id,
-                version_number=version_number,
-                source_workspace_id=version.workspace_id,
-                data_version_id=version.data_version_id,
-                generation_id=self._restore_generation_id(operation_id),
-                created_at=state.created_at,
+        # Validate the operation before claiming bytes. Each preparation gets
+        # a new claim, including exact replays of an already bound restore.
+        generation_id = self._restore_generation_id(operation_id)
+
+        def admit(stack: ExitStack):
+            self.get(project_id, saved_data_id, actor=actor)
+            self.authorization.require(
+                actor, Capability.EXPORT_PLAN_EXECUTE, project_id=project_id
             )
-        )
-        return self.states.repository.get(state.workspace_id)
+            version = self.repository.get_version(project_id, saved_data_id, version_number)
+            self.require_saved_version_owner(version, actor=actor)
+            holder = stack.enter_context(hold_saved_read(self.read_holder_authority))
+            claims = self.repository.acquire_version_uses(
+                (version,), kind=SavedOdooVersionUseKind.RESTORE, actor=actor.identity,
+                read_holder=holder,
+            )
+            return version, claims
+
+        def prepare():
+            state = self.workspaces.prepare_restore(
+                version.workspace_id,
+                actor=actor,
+                operation_id=operation_id,
+                expected_source_selection_hash=version.source_selection_hash,
+                expected_manifest_hashes=version.manifest_hashes,
+            )
+            self.repository.bind_restore(
+                SavedOdooRestoreBinding(
+                    project_id=project_id,
+                    workspace_id=state.workspace_id,
+                    saved_data_id=saved_data_id,
+                    version_number=version_number,
+                    source_workspace_id=version.workspace_id,
+                    data_version_id=version.data_version_id,
+                    generation_id=generation_id,
+                    created_at=state.created_at,
+                )
+            )
+            return self.states.repository.get(state.workspace_id)
+
+        with ExitStack() as stack:
+            version, claims = self.local_operation(lambda: admit(stack))
+            try:
+                return self.local_operation(prepare)
+            finally:
+                self.local_operation(
+                    lambda: self.repository.release_version_uses(claims, actor=actor.identity),
+                )
 
     def _completed_operation(
         self, project_id: str, saved_data_id: str, operation_id: str, actor: Actor

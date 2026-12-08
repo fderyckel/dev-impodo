@@ -160,6 +160,11 @@ from ..target_credentials import (
     get_target_credential_status,
     store_target_credential,
 )
+from .company_source import (
+    company_source_href,
+    group_capture_progress_url,
+    register_company_source_routes,
+)
 from .schema import _read_selected_schema_sync
 
 _ODOO_CAPTURE_ASSESSMENT_SESSION_KEY = "odoo_capture_assessment"
@@ -595,6 +600,7 @@ def build_sources_router(context: WebContext) -> APIRouter:
     """
 
     router = APIRouter()
+    register_company_source_routes(router, context, render_page=_render, flash=_flash)
     related_data_checks = _WorkspaceOperationGate()
 
     @router.get("/workspaces/{workspace_id}/sources", response_class=HTMLResponse)
@@ -615,8 +621,26 @@ def build_sources_router(context: WebContext) -> APIRouter:
     def render_sources(request: Request, workspace_id: str):
         """Read source choices and render within one database-scoped worker."""
 
-        source_page = context.queries.get_source_page(workspace_id)
+        try:
+            source_page = context.queries.get_source_page(workspace_id)
+        except (MigrationFoundationError, WorkspaceStateError):
+            # Only inspect group state after the ordinary source guard rejects
+            # this page. Do not add package or remote reads to normal sources.
+            runtime = context.company_source_capture
+            if runtime is not None:
+                actor = request_identity(request, context.identity_resolver).actor
+                try:
+                    group = runtime.status(workspace_id, actor=actor)
+                except (MigrationFoundationError, WorkspaceStateError):
+                    pass
+                else:
+                    if group.scope is not None:
+                        return RedirectResponse(company_source_href(group.package.project_id, workspace_id), status_code=303)
+            raise
         workspace_state = source_page.workspace_state
+        if source_page.company_scope_selected:
+            owner = request.state.workspace_access_context
+            return RedirectResponse(company_source_href(owner.project_id, workspace_id), status_code=303)
         if workspace_state.status is not WorkspaceStatus.REGISTERED:
             setup_page = (
                 "files" if workspace_state.source_mode is SourceMode.FILE else "target"
@@ -633,7 +657,8 @@ def build_sources_router(context: WebContext) -> APIRouter:
             )
             if active is not None:
                 return RedirectResponse(
-                    _odoo_capture_progress_url(workspace_id, active.job_id),
+                    group_capture_progress_url(active) if active.group_capture
+                    else _odoo_capture_progress_url(workspace_id, active.job_id),
                     status_code=303,
                 )
             return _render_odoo_capture_selection(request, context, workspace_state)
@@ -2147,7 +2172,22 @@ def build_sources_router(context: WebContext) -> APIRouter:
     def render_datasets(request: Request, workspace_id: str):
         """Read saved tables and render while sharing bounded database owners."""
 
-        source_page = context.queries.get_source_page(workspace_id)
+        try:
+            source_page = context.queries.get_source_page(workspace_id)
+        except (MigrationFoundationError, WorkspaceStateError):
+            # Only inspect group state after the ordinary source guard rejects
+            # this page. Do not add package or remote reads to normal sources.
+            runtime = context.company_source_capture
+            if runtime is not None:
+                actor = request_identity(request, context.identity_resolver).actor
+                try:
+                    group = runtime.status(workspace_id, actor=actor)
+                except (MigrationFoundationError, WorkspaceStateError):
+                    pass
+                else:
+                    if group.scope is not None:
+                        return RedirectResponse(company_source_href(group.package.project_id, workspace_id), status_code=303)
+            raise
         workspace_state = source_page.workspace_state
         selection = source_page.selection
         if selection is None:
@@ -2801,6 +2841,7 @@ def _render_odoo_capture_selection(
         read_credential_present=read_credential_present,
         read_credential_matches_schema=read_credential_matches_schema,
         capture_ready_to_assess=capture_ready_to_assess,
+        group_capture_available=(context.company_source_capture is not None and context.odoo_capture_jobs is not None and not has_linked_only),
         capture_policy_refresh_required=capture_policy_refresh_required,
         show_capture_plan_editor=show_capture_plan_editor,
         capture_editor_model_names=capture_editor_model_names,
@@ -2850,7 +2891,10 @@ def _get_odoo_capture_job(
     """Return one job only when it belongs to the requested project."""
 
     try:
-        return _odoo_capture_manager(context).get(workspace_id, job_id)
+        job = _odoo_capture_manager(context).get(workspace_id, job_id)
+        if job.group_capture:
+            raise OdooCaptureJobNotFoundError("Open the group source capture progress")
+        return job
     except OdooCaptureJobNotFoundError as error:
         raise HTTPException(
             status_code=404,

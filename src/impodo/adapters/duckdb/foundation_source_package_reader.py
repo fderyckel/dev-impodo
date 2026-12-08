@@ -6,7 +6,10 @@ import json
 from datetime import datetime
 
 from impodo.application.data_version.company_acceptance_receipt import (
+    CompanyArchiveSourceAcceptanceReceipt,
+    CompanyCaptureAcceptanceReceipt,
     CompanySourceAcceptanceReceipt,
+    decode_company_capture_acceptance,
 )
 from impodo.application.data_version.source_packages import (
     DataVersionSourcePackage,
@@ -189,7 +192,8 @@ def read_source_package_store(
         configurations=configurations,
         datasets=datasets,
         odoo_company_scope=company_scope,
-        company_acceptance=acceptance,
+        company_acceptance=acceptance if isinstance(acceptance, CompanySourceAcceptanceReceipt) else None,
+        company_archive_acceptance=acceptance if isinstance(acceptance, CompanyArchiveSourceAcceptanceReceipt) else None,
         updated_at=datetime.fromisoformat(str(state[4])),
         frozen_at=(
             datetime.fromisoformat(str(state[5])) if state[5] is not None else None
@@ -214,7 +218,7 @@ def read_company_acceptance_receipt(
     revision: int,
     package_hash: str,
     frozen_at: str,
-) -> CompanySourceAcceptanceReceipt:
+) -> CompanyCaptureAcceptanceReceipt:
     """Reopen exactly one immutable source-store freeze event and its receipt."""
     rows = connection.execute(
         """SELECT detail_json, occurred_at FROM source_package_event
@@ -228,9 +232,7 @@ def read_company_acceptance_receipt(
         )
     try:
         detail = _json_mapping(str(rows[0][0]))
-        receipt = CompanySourceAcceptanceReceipt.from_dict(
-            detail.get("company_acceptance")
-        )
+        receipt = decode_company_capture_acceptance(detail.get("company_acceptance"))
         if (
             detail
             != {

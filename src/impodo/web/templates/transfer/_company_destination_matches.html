@@ -1,0 +1,37 @@
+        <p>Choose the existing destination company for each selected source company. Check and save all matches together.</p>
+        <form method="post" action="{{ group_destination_href }}/mapping">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="revision" value="{{ state.revision }}">
+          <input type="hidden" name="acceptance_request_hash" value="{{ group_status.acceptance_request_hash }}">
+          <input type="hidden" name="review_token" value="{{ group_review.token }}">
+          <input type="hidden" name="mapping_operation_id" value="{{ group_review.operation_id }}">
+          <input type="hidden" name="expected_mapping_revision" value="{{ group_review.expected_revision }}">
+          {% if group_review.searchable %}
+            <datalist id="group-destination-options">
+              {% for option in group_review.choices %}<option value="{{ option.name }}"></option>{% endfor %}
+            </datalist>
+          {% endif %}
+          <div class="table-scroll">
+            <table>
+              <thead><tr><th scope="col">Source company</th><th scope="col">Destination company</th></tr></thead>
+              <tbody>
+                {% for row in group_review.rows %}
+                  <tr>
+                    <th scope="row">{{ row.source }}</th>
+                    <td>
+                      {% if group_review.searchable %}
+                        <input name="destination_company" list="group-destination-options" aria-label="Destination for {{ row.source }}" value="{{ row.selected_name }}" required autocomplete="off">
+                      {% else %}
+                        <select name="destination_company" aria-label="Destination for {{ row.source }}" required>
+                          <option value="">Choose company</option>
+                          {% for option in group_review.choices %}<option value="{{ option.ordinal }}" {% if row.selected == option.ordinal %}selected{% endif %}>{{ option.name }}</option>{% endfor %}
+                        </select>
+                      {% endif %}
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+          <div class="actions"><button class="button action" data-next-step="100" type="submit">Check and save company matches</button></div>
+        </form>

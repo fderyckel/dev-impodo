@@ -20,6 +20,10 @@ from uuid import uuid4
 from impodo.application.reconciliation_evidence_service import (
     ReconciliationEvidenceService,
 )
+from impodo.application.shared.local_operations import (
+    LocalOperation,
+    direct_local_operation,
+)
 from impodo.domain.execution.identity import identity_domain, portable_key
 from impodo.domain.execution.models import (
     ExecutionRowAttempt,
@@ -42,6 +46,7 @@ from impodo.domain.execution_snapshot import (
     ExecutionRow,
     ExecutionSnapshot,
     FieldIntent,
+    ScheduledNativeExecutionPlan,
 )
 from impodo.domain.odoo.html import odoo_html_values_equal
 from impodo.domain.odoo.website import matches_default_contact_website
@@ -137,301 +142,27 @@ class _PendingIdentityReference:
     domain: tuple[tuple[str, str, Any], ...]
 
 
-@dataclass(slots=True)
-class ReconciliationService:
-    """Bind a bounded read-back result to one immutable execution journal.
+class NativeReadbackVerifier:
+    """Shared exact native read-back independent of the owning approval lifecycle."""
 
-    The service reads only the identifiers and fields frozen by the reviewed
-    execution snapshot.  Final verification may publish compact browser-safe
-    evidence and a protected difference artifact, but recovery assessment
-    returns an ephemeral report for the execution service to use.
-    """
-
-    preflight: ExecutionSnapshotRepository
-    execution: ReconciliationExecutionRepository
-    results: ReconciliationResultRepository
-    authorization: WorkspaceAuthorizationPolicy
-    database_admission: Callable[[str, Actor], None]
-    evidence: ReconciliationEvidenceService | None = None
-    schemas: ReconciliationSchemaReader | None = None
-
-    def current(self, workspace_id: str) -> ReconciliationRun | None:
-        """Return the latest published result for the current execution run."""
-
-        run = self.execution.get_current_run(workspace_id)
-        if run is None:
-            return None
-        return self.results.get_current(workspace_id, run.run_id)
-
-    def reconcile(
-        self,
-        workspace_id: str,
-        *,
-        expected_execution_run_id: str,
-        reader: OdooReadbackReader,
-        actor: Actor,
-        write_identity: OdooWriteIdentity | None = None,
-        write_credential_binding_hash: str = "",
-        protected_values: Mapping[str, Any] | None = None,
-        refresh: bool = False,
-    ) -> ReconciliationRun:
-        """Verify one completed run and publish a replacement result when needed.
-
-        The run, reviewed snapshot, write identity, target, and reader scope
-        must still agree.  A normal call reuses an existing result; ``refresh``
-        deliberately creates a new immutable re-verification instead.
-        """
-
-        self.authorization.require(
-            actor,
-            Capability.EXPORT_PLAN_EXECUTE,
-            workspace_id=workspace_id,
-        )
-        self.database_admission(workspace_id, actor)
-        run = self.execution.get_run(workspace_id, expected_execution_run_id)
-        current = self.execution.get_current_run(workspace_id)
-        if run is None or current is None or current.run_id != expected_execution_run_id:
-            raise WorkspaceError("The saved load outcome is no longer current")
-        _require_matching_write_identity(
-            run,
-            write_identity,
-            write_credential_binding_hash,
-        )
-        existing = self.results.get_current(workspace_id, run.run_id)
-        if existing is not None and not refresh:
-            self.database_admission(workspace_id, actor)
-            return existing
-        if run.status is ExecutionRunStatus.RUNNING or run.planned_count:
-            raise WorkspaceError("The Odoo load is not finished yet")
-        snapshot = self.preflight.execution_snapshot(
-            workspace_id,
-            run.preflight_run_id,
-        )
-        if (
-            snapshot.semantic_hash != run.snapshot_hash
-            or snapshot.root_hash != run.snapshot_root_hash
-            or snapshot.target_hash != run.target_hash
-            or snapshot.target_database != run.target_database
+    def verify_native_plan(self, run: ExecutionRun, plan: ScheduledNativeExecutionPlan,
+                           reader: OdooReadbackReader, actor: Actor, *,
+                           write_identity: OdooWriteIdentity,
+                           write_credential_binding_hash: str) -> ReconciliationRun:
+        """Verify the original admitted journal with its exact native reader and identity."""
+        _require_matching_write_identity(run, write_identity, write_credential_binding_hash)
+        if (plan.semantic_hash != run.snapshot_hash
             or reader.target_hash != run.target_hash
-        ):
-            raise WorkspaceError("The verification connection or preview changed")
-        if reader.scope_hash != execution_api_scope(snapshot).semantic_hash:
-            raise WorkspaceError(
-                "Verification is not bound to this reviewed load preview"
-            )
-        differences: list[ReconciliationFieldDifference] = []
-        report = self._read_back(
-            run,
-            snapshot,
-            reader,
-            actor,
-            write_identity=write_identity,
-            write_credential_binding_hash=write_credential_binding_hash,
-            difference_sink=differences,
-            target_digits=self._target_digits(workspace_id, snapshot),
-            protected_values=protected_values,
-        )
-        # Exercise the portable contract before it reaches durable storage.
-        report = ReconciliationRun.from_json(report.to_json())
-        self.database_admission(workspace_id, actor)
-        candidate = None
-        evidence = self.evidence
-        if evidence is not None:
-            detail = ReconciliationDetailArtifact(
-                reconciliation_id=report.reconciliation_id,
-                workspace_id=report.workspace_id,
-                execution_run_id=report.execution_run_id,
-                snapshot_hash=report.snapshot_hash,
-                target_hash=report.target_hash,
-                differences=tuple(
-                    sorted(
-                        differences,
-                        key=lambda item: (
-                            item.dataset,
-                            item.source_row,
-                            item.field,
-                            item.row_id,
-                        ),
-                    )
-                ),
-            )
-            detail = ReconciliationDetailArtifact.from_json(detail.to_json())
-            candidate = evidence.prepare(report, detail, actor=actor)
-            self.database_admission(workspace_id, actor)
-            evidence.publish(report, candidate)
-        try:
-            self.database_admission(workspace_id, actor)
-            if candidate is None:
-                self.results.publish(workspace_id, report, actor=actor)
-            else:
-                self.results.publish(
-                    workspace_id,
-                    report,
-                    actor=actor,
-                    detail=candidate.manifest,
-                )
-        except Exception:
-            # The protected detail file has no current-pointer meaning until
-            # its matching compact result is durable, so compensate on failure.
-            if candidate is not None and evidence is not None:
-                try:
-                    evidence.delete(report)
-                except Exception:
-                    logging.getLogger(__name__).exception(
-                        "Could not remove incomplete reconciliation evidence"
-                    )
-            raise
-        return report
-
-    def reverify(
-        self,
-        workspace_id: str,
-        *,
-        expected_execution_run_id: str,
-        reader: OdooReadbackReader,
-        actor: Actor,
-        write_identity: OdooWriteIdentity | None = None,
-        write_credential_binding_hash: str = "",
-        protected_values: Mapping[str, Any] | None = None,
-    ) -> ReconciliationRun:
-        """Append a fresh read-only verification for one completed load."""
-
-        return self.reconcile(
-            workspace_id,
-            expected_execution_run_id=expected_execution_run_id,
-            reader=reader,
-            actor=actor,
-            write_identity=write_identity,
-            write_credential_binding_hash=write_credential_binding_hash,
-            protected_values=protected_values,
-            refresh=True,
-        )
-
-    def current_detail(
-        self,
-        workspace_id: str,
-        *,
-        actor: Actor,
-    ) -> ReconciliationDetailArtifact | None:
-        """Open protected difference details only for the current published run."""
-
-        report = self.current(workspace_id)
-        return self.detail_for(report, actor=actor) if report is not None else None
-
-    def detail_for(
-        self, report: ReconciliationRun, *, actor: Actor,
-    ) -> ReconciliationDetailArtifact | None:
-        """Open only the protected evidence bound to this immutable attempt."""
-
-        if self.evidence is None:
-            return None
-        manifest = self.results.get_detail_manifest(
-            report.workspace_id, report.reconciliation_id,
-        )
-        if manifest is None:
-            return None
-        return self.evidence.open(report, manifest, actor=actor)
-
-    def _target_digits(
-        self,
-        workspace_id: str,
-        snapshot: ExecutionSnapshot,
-    ) -> dict[tuple[str, str], tuple[int, int]]:
-        result = {
-            (dataset.dataset, field): digits
-            for dataset in snapshot.datasets
-            for field, digits in getattr(dataset, "field_digits", ())
-        }
-        if result or self.schemas is None:
-            return result
-        catalog = self.schemas.get_odoo_schema_catalog(workspace_id)
-        if catalog is None or (
-            catalog.connection_target_hash != snapshot.target_hash
-            or catalog.database != snapshot.target_database
-        ):
-            return result
-        by_model = {model.name: model for model in catalog.models}
-        for dataset in snapshot.datasets:
-            model = by_model.get(dataset.target_model)
-            if model is None:
-                continue
-            for field in model.fields:
-                if field.digits is not None:
-                    result[(dataset.dataset, field.name)] = field.digits
-        return result
-
-    def assess_recovery(
-        self,
-        workspace_id: str,
-        *,
-        expected_execution_run_id: str,
-        reader: OdooReadbackReader,
-        actor: Actor,
-        write_identity: OdooWriteIdentity | None = None,
-        write_credential_binding_hash: str = "",
-        protected_values: Mapping[str, Any] | None = None,
-        targeted: bool = False,
-    ) -> ReconciliationRun:
-        """Read an interrupted run without publishing final reconciliation.
-
-        The returned report is intentionally ephemeral.  ``ExecutionService``
-        alone binds it to a journal before a safe retry can begin.
-        """
-
-        self.authorization.require(
-            actor,
-            Capability.EXPORT_PLAN_EXECUTE,
-            workspace_id=workspace_id,
-        )
-        self.database_admission(workspace_id, actor)
-        run = self.execution.get_run(workspace_id, expected_execution_run_id)
-        current = self.execution.get_current_run(workspace_id)
-        if (
-            run is None
-            or current is None
-            or current.run_id != expected_execution_run_id
-            or run.status is not ExecutionRunStatus.RUNNING
-        ):
-            raise WorkspaceError("The interrupted Odoo load is no longer current")
-        _require_matching_write_identity(
-            run,
-            write_identity,
-            write_credential_binding_hash,
-        )
-        snapshot = self.preflight.execution_snapshot(
-            workspace_id,
-            run.preflight_run_id,
-        )
-        if (
-            snapshot.semantic_hash != run.snapshot_hash
-            or snapshot.root_hash != run.snapshot_root_hash
-            or snapshot.target_hash != run.target_hash
-            or snapshot.target_database != run.target_database
-            or reader.target_hash != run.target_hash
-            or reader.scope_hash != execution_api_scope(snapshot).semantic_hash
-        ):
-            raise WorkspaceError("The recovery connection or preview changed")
-        report = self._read_back(
-            run,
-            snapshot,
-            reader,
-            actor,
-            write_identity=write_identity,
-            write_credential_binding_hash=write_credential_binding_hash,
-            protected_values=protected_values,
-            row_ids=(
-                targeted_recovery_row_ids(snapshot, run)
-                if targeted else None
-            ),
-        )
-        result = ReconciliationRun.from_json(report.to_json())
-        self.database_admission(workspace_id, actor)
-        return result
+            or reader.scope_hash != execution_api_scope(plan).semantic_hash
+            or write_credential_binding_hash != run.write_credential_binding_hash):
+            raise WorkspaceError("Native verification is not bound to the original load")
+        return self._read_back(run, plan, reader, actor,
+            write_identity=write_identity, write_credential_binding_hash=write_credential_binding_hash)
 
     def _read_back(
         self,
         run: ExecutionRun,
-        snapshot: ExecutionSnapshot,
+        snapshot: ScheduledNativeExecutionPlan,
         reader: OdooReadbackReader,
         actor: Actor,
         *,
@@ -566,7 +297,7 @@ class ReconciliationService:
             status=status,
             verified_at=datetime.now(UTC),
             verified_by=actor.identity.display_name,
-            unchanged_count=int(snapshot.counts.get("UNCHANGED", 0)),
+            unchanged_count=sum(row.disposition == "UNCHANGED" for row in snapshot.rows),
             rows=outcome_rows,
             readback_scope=(
                 "RECOVERY_TARGETED" if row_ids is not None else "FULL"
@@ -1312,6 +1043,309 @@ class ReconciliationService:
                 "A related Odoo business key now matches more than one record"
             )
         return next(iter(identifiers))
+
+
+
+@dataclass(slots=True)
+class ReconciliationService(NativeReadbackVerifier):
+    """Bind a bounded read-back result to one immutable execution journal.
+
+    The service reads only the identifiers and fields frozen by the reviewed
+    execution snapshot.  Final verification may publish compact browser-safe
+    evidence and a protected difference artifact, but recovery assessment
+    returns an ephemeral report for the execution service to use.
+    """
+
+    preflight: ExecutionSnapshotRepository
+    execution: ReconciliationExecutionRepository
+    results: ReconciliationResultRepository
+    authorization: WorkspaceAuthorizationPolicy
+    database_admission: Callable[[str, Actor], None]
+    evidence: ReconciliationEvidenceService | None = None
+    schemas: ReconciliationSchemaReader | None = None
+    local_operation: LocalOperation = direct_local_operation
+
+    def current(self, workspace_id: str) -> ReconciliationRun | None:
+        """Return the latest published result for the current execution run."""
+
+        run = self.execution.get_current_run(workspace_id)
+        if run is None:
+            return None
+        return self.results.get_current(workspace_id, run.run_id)
+
+    def _current_admitted_run(
+        self, workspace_id: str, expected_execution_run_id: str, actor: Actor,
+        *, message: str,
+    ) -> ExecutionRun:
+        """Read the exact current journal once inside the caller's local phase."""
+        self.authorization.require(
+            actor, Capability.EXPORT_PLAN_EXECUTE, workspace_id=workspace_id,
+        )
+        self.database_admission(workspace_id, actor)
+        run = self.execution.get_current_run(workspace_id)
+        if (
+            run is None
+            or run.workspace_id != workspace_id
+            or run.run_id != expected_execution_run_id
+        ):
+            raise WorkspaceError(message)
+        return run
+
+    def reconcile(
+        self,
+        workspace_id: str,
+        *,
+        expected_execution_run_id: str,
+        reader: OdooReadbackReader,
+        actor: Actor,
+        write_identity: OdooWriteIdentity | None = None,
+        write_credential_binding_hash: str = "",
+        protected_values: Mapping[str, Any] | None = None,
+        refresh: bool = False,
+    ) -> ReconciliationRun:
+        """Verify one completed run and publish a replacement result when needed.
+
+        The run, reviewed snapshot, write identity, target, and reader scope
+        must still agree.  A normal call reuses an existing result; ``refresh``
+        deliberately creates a new immutable re-verification instead.
+        """
+
+        def admit():
+            run = self._current_admitted_run(
+                workspace_id, expected_execution_run_id, actor,
+                message="The saved load outcome is no longer current",
+            )
+            _require_matching_write_identity(
+                run, write_identity, write_credential_binding_hash,
+            )
+            existing = self.results.get_current(workspace_id, run.run_id)
+            if existing is not None and not refresh:
+                self.database_admission(workspace_id, actor)
+                return run, existing, None, {}
+            if run.status is ExecutionRunStatus.RUNNING or run.planned_count:
+                raise WorkspaceError("The Odoo load is not finished yet")
+            snapshot = self.preflight.execution_snapshot(workspace_id, run.preflight_run_id)
+            if (
+                snapshot.semantic_hash != run.snapshot_hash
+                or snapshot.root_hash != run.snapshot_root_hash
+                or snapshot.target_hash != run.target_hash
+                or snapshot.target_database != run.target_database
+                or reader.target_hash != run.target_hash
+            ):
+                raise WorkspaceError("The verification connection or preview changed")
+            if reader.scope_hash != execution_api_scope(snapshot).semantic_hash:
+                raise WorkspaceError(
+                    "Verification is not bound to this reviewed load preview"
+                )
+            return run, None, snapshot, self._target_digits(workspace_id, snapshot)
+
+        run, existing, snapshot, target_digits = self.local_operation(admit)
+        if existing is not None:
+            return existing
+        if snapshot is None:
+            raise WorkspaceError("The verification preview is unavailable")
+        differences: list[ReconciliationFieldDifference] = []
+        report = self._read_back(
+            run,
+            snapshot,
+            reader,
+            actor,
+            write_identity=write_identity,
+            write_credential_binding_hash=write_credential_binding_hash,
+            difference_sink=differences,
+            target_digits=target_digits,
+            protected_values=protected_values,
+        )
+        # Exercise the portable contract before it reaches durable storage.
+        report = ReconciliationRun.from_json(report.to_json())
+        candidate = None
+        evidence = self.evidence
+        if evidence is not None:
+            detail = ReconciliationDetailArtifact(
+                reconciliation_id=report.reconciliation_id,
+                workspace_id=report.workspace_id,
+                execution_run_id=report.execution_run_id,
+                snapshot_hash=report.snapshot_hash,
+                target_hash=report.target_hash,
+                differences=tuple(
+                    sorted(
+                        differences,
+                        key=lambda item: (
+                            item.dataset,
+                            item.source_row,
+                            item.field,
+                            item.row_id,
+                        ),
+                    )
+                ),
+            )
+            detail = ReconciliationDetailArtifact.from_json(detail.to_json())
+            def prepare_evidence():
+                self.database_admission(workspace_id, actor)
+                prepared = evidence.prepare(report, detail, actor=actor)
+                self.database_admission(workspace_id, actor)
+                return prepared
+
+            candidate = self.local_operation(prepare_evidence)
+            evidence.publish(report, candidate)
+        try:
+            def publish_result():
+                self.database_admission(workspace_id, actor)
+                if candidate is None:
+                    self.results.publish(workspace_id, report, actor=actor)
+                else:
+                    self.results.publish(
+                        workspace_id, report, actor=actor, detail=candidate.manifest,
+                    )
+
+            self.local_operation(publish_result)
+        except Exception:
+            # The protected detail file has no current-pointer meaning until
+            # its matching compact result is durable, so compensate on failure.
+            if candidate is not None and evidence is not None:
+                try:
+                    evidence.delete(report)
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Could not remove incomplete reconciliation evidence"
+                    )
+            raise
+        return report
+
+    def reverify(
+        self,
+        workspace_id: str,
+        *,
+        expected_execution_run_id: str,
+        reader: OdooReadbackReader,
+        actor: Actor,
+        write_identity: OdooWriteIdentity | None = None,
+        write_credential_binding_hash: str = "",
+        protected_values: Mapping[str, Any] | None = None,
+    ) -> ReconciliationRun:
+        """Append a fresh read-only verification for one completed load."""
+
+        return self.reconcile(
+            workspace_id,
+            expected_execution_run_id=expected_execution_run_id,
+            reader=reader,
+            actor=actor,
+            write_identity=write_identity,
+            write_credential_binding_hash=write_credential_binding_hash,
+            protected_values=protected_values,
+            refresh=True,
+        )
+
+    def current_detail(
+        self,
+        workspace_id: str,
+        *,
+        actor: Actor,
+    ) -> ReconciliationDetailArtifact | None:
+        """Open protected difference details only for the current published run."""
+
+        report = self.current(workspace_id)
+        return self.detail_for(report, actor=actor) if report is not None else None
+
+    def detail_for(
+        self, report: ReconciliationRun, *, actor: Actor,
+    ) -> ReconciliationDetailArtifact | None:
+        """Open only the protected evidence bound to this immutable attempt."""
+
+        if self.evidence is None:
+            return None
+        manifest = self.results.get_detail_manifest(
+            report.workspace_id, report.reconciliation_id,
+        )
+        if manifest is None:
+            return None
+        return self.evidence.open(report, manifest, actor=actor)
+
+    def _target_digits(
+        self,
+        workspace_id: str,
+        snapshot: ExecutionSnapshot,
+    ) -> dict[tuple[str, str], tuple[int, int]]:
+        result = {
+            (dataset.dataset, field): digits
+            for dataset in snapshot.datasets
+            for field, digits in getattr(dataset, "field_digits", ())
+        }
+        if result or self.schemas is None:
+            return result
+        catalog = self.schemas.get_odoo_schema_catalog(workspace_id)
+        if catalog is None or (
+            catalog.connection_target_hash != snapshot.target_hash
+            or catalog.database != snapshot.target_database
+        ):
+            return result
+        by_model = {model.name: model for model in catalog.models}
+        for dataset in snapshot.datasets:
+            model = by_model.get(dataset.target_model)
+            if model is None:
+                continue
+            for field in model.fields:
+                if field.digits is not None:
+                    result[(dataset.dataset, field.name)] = field.digits
+        return result
+
+    def assess_recovery(
+        self,
+        workspace_id: str,
+        *,
+        expected_execution_run_id: str,
+        reader: OdooReadbackReader,
+        actor: Actor,
+        write_identity: OdooWriteIdentity | None = None,
+        write_credential_binding_hash: str = "",
+        protected_values: Mapping[str, Any] | None = None,
+        targeted: bool = False,
+    ) -> ReconciliationRun:
+        """Read an interrupted run without publishing final reconciliation.
+
+        The returned report is intentionally ephemeral.  ``ExecutionService``
+        alone binds it to a journal before a safe retry can begin.
+        """
+
+        def admit():
+            run = self._current_admitted_run(
+                workspace_id, expected_execution_run_id, actor,
+                message="The interrupted Odoo load is no longer current",
+            )
+            if run.status is not ExecutionRunStatus.RUNNING:
+                raise WorkspaceError("The interrupted Odoo load is no longer current")
+            _require_matching_write_identity(
+                run, write_identity, write_credential_binding_hash,
+            )
+            snapshot = self.preflight.execution_snapshot(workspace_id, run.preflight_run_id)
+            if (
+                snapshot.semantic_hash != run.snapshot_hash
+                or snapshot.root_hash != run.snapshot_root_hash
+                or snapshot.target_hash != run.target_hash
+                or snapshot.target_database != run.target_database
+                or reader.target_hash != run.target_hash
+                or reader.scope_hash != execution_api_scope(snapshot).semantic_hash
+            ):
+                raise WorkspaceError("The recovery connection or preview changed")
+            return run, snapshot
+
+        run, snapshot = self.local_operation(admit)
+        report = self._read_back(
+            run,
+            snapshot,
+            reader,
+            actor,
+            write_identity=write_identity,
+            write_credential_binding_hash=write_credential_binding_hash,
+            protected_values=protected_values,
+            row_ids=(
+                targeted_recovery_row_ids(snapshot, run)
+                if targeted else None
+            ),
+        )
+        result = ReconciliationRun.from_json(report.to_json())
+        self.local_operation(lambda: self.database_admission(workspace_id, actor))
+        return result
 
 
 def _require_matching_write_identity(

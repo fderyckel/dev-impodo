@@ -89,19 +89,10 @@ async def _mapping_request_form(request: Request) -> FormData:
         ]
         return FormData(form_pairs)
     if content_type == "application/x-www-form-urlencoded":
-        try:
-            pairs = parse_qsl(
-                body.decode("ascii"),
-                keep_blank_values=True,
-                encoding="utf-8",
-                errors="strict",
-                max_num_fields=MAPPING_MAX_FORM_FIELDS,
-            )
-        except (UnicodeDecodeError, ValueError) as error:
-            raise HTTPException(
-                status_code=400,
-                detail="Mapping form could not be read safely",
-            ) from error
+        pairs = _urlencoded_pairs(
+            body, maximum_fields=MAPPING_MAX_FORM_FIELDS,
+            error_detail="Mapping form could not be read safely",
+        )
         _validate_mapping_form_pairs(pairs)
         form_pairs = [(name, value) for name, value in pairs]
         return FormData(form_pairs)
@@ -109,6 +100,32 @@ async def _mapping_request_form(request: Request) -> FormData:
         status_code=415,
         detail="Mapping saves require JSON or URL-encoded form data",
     )
+
+
+async def read_bounded_urlencoded_form(
+    request: Request, *, maximum_bytes: int, maximum_fields: int,
+) -> FormData:
+    """Read a bounded HTML form without accepting file uploads or JSON values."""
+    content_type = request.headers.get("content-type", "").partition(";")[0].strip()
+    if content_type != "application/x-www-form-urlencoded":
+        raise HTTPException(status_code=415, detail="This form requires URL-encoded choices")
+    body = await _bounded_request_body(request, maximum_bytes=maximum_bytes)
+    pairs = _urlencoded_pairs(
+        body, maximum_fields=maximum_fields,
+        error_detail="The form could not be read safely",
+    )
+    form_pairs: list[tuple[str, str | UploadFile]] = [(name, value) for name, value in pairs]
+    return FormData(form_pairs)
+
+
+def _urlencoded_pairs(body: bytes, *, maximum_fields: int, error_detail: str) -> list[tuple[str, str]]:
+    try:
+        return parse_qsl(
+            body.decode("ascii"), keep_blank_values=True, encoding="utf-8",
+            errors="strict", max_num_fields=maximum_fields,
+        )
+    except (UnicodeDecodeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail=error_detail) from error
 
 
 async def _bounded_request_body(
@@ -214,16 +231,23 @@ def _positive_query_int(value: str | None, *, default: int) -> int:
     return parsed if parsed > 0 else default
 
 
-def _revision(form: FormData) -> int:
+def form_revision(form: FormData) -> int:
+    """Read the submitted project revision through the shared form contract."""
     try:
-        return int(_text(form, "revision"))
+        return int(form_text(form, "revision"))
     except ValueError as error:
         raise WorkspaceStateError("Invalid project revision") from error
 
 
-def _text(form: FormData, name: str) -> str:
+def form_text(form: FormData, name: str) -> str:
+    """Read a text field without coercing uploaded or typed form values."""
     value = form.get(name, "")
     return value if isinstance(value, str) else ""
+
+
+# Existing routes and the public API share these implementations.
+_revision = form_revision
+_text = form_text
 
 
 def _form_values(form: FormData) -> dict[str, str]:

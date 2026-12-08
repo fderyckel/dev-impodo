@@ -649,6 +649,13 @@
                 {% endif %}
                 <button class="button action" {% if not omission_review_token %}data-next-step="100"{% endif %} type="submit" data-submitting-label="Counting selected source records in Odoo...">Count selected source records and continue</button>
               </form>
+              {% if group_capture_available and migration_context and migration_context.project_id %}
+                <form method="post" action="/projects/{{ migration_context.project_id }}/company-transfer/{{ workspace_id }}/source/check" data-single-submit>
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="selection_hash" value="{{ selection_set_hash }}">
+                  <button class="button action" type="submit" data-submitting-label="Checking source companies…">Choose multiple companies</button>
+                </form>
+              {% endif %}
             </div>
           </div>
         {% endif %}

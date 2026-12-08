@@ -1,39 +1,41 @@
 from __future__ import annotations
 
-from dataclasses import fields, replace
-from datetime import datetime, timedelta, timezone
 import json
-from hashlib import sha256
-from pathlib import Path
 import os
 import stat
 import tempfile
 import unittest
+from dataclasses import fields, replace
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
 from unittest.mock import patch
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from impodo.domain.shared.access import (
-    Actor,
-    ActorIdentity,
-    Capability,
-    CapabilityAuthorizationPolicy,
-    LOCAL_ACTOR,
-)
+from impodo.adapters.artifacts.local_store import LocalArtifactStore
 from impodo.adapters.duckdb.database import DuckDbWorkspaceDatabase
 from impodo.adapters.duckdb.derived_entity_repository import DerivedEntityRepository
 from impodo.adapters.duckdb.odoo_provenance_repository import (
     OdooProvenanceRepository,
 )
-from impodo.adapters.duckdb.workspace_state_repository import WorkspaceStateRepository
 from impodo.adapters.duckdb.schema_repository import SchemaRepository
 from impodo.adapters.duckdb.source_repository import SourceRepository
+from impodo.adapters.duckdb.workspace_state_repository import WorkspaceStateRepository
+from impodo.adapters.protected_evidence.credential_vault import MemorySecretStore
+from impodo.adapters.protected_odoo_comparison import ProtectedOdooComparisonCodec
 from impodo.adapters.protected_odoo_provenance import (
+    ProtectedOdooProvenanceCodec,
     ProtectedOdooProvenanceError,
 )
-from impodo.adapters.artifacts.local_store import LocalArtifactStore
+from impodo.application.data_version.source_snapshots import (
+    SourceSnapshotCandidateWriter,
+)
 from impodo.application.odoo_provenance_service import OdooProvenanceService
-from impodo.adapters.protected_odoo_comparison import ProtectedOdooComparisonCodec
-from impodo.adapters.protected_odoo_provenance import ProtectedOdooProvenanceCodec
+from impodo.application.shared.secrets import SecretStoreError
+from impodo.application.workspace.access import (
+    WorkspaceAccessContext,
+    WorkspaceAccessService,
+)
 from impodo.domain.odoo_capture import (
     OdooCaptureFilterPolicy,
     OdooCaptureSelection,
@@ -49,21 +51,20 @@ from impodo.domain.odoo_provenance import (
 )
 from impodo.domain.odoo_source_policy import ODOO_SOURCE_POLICY_HASH
 from impodo.domain.serialization import content_hash
+from impodo.domain.shared.access import (
+    LOCAL_ACTOR,
+    Actor,
+    ActorIdentity,
+    Capability,
+    CapabilityAuthorizationPolicy,
+)
 from impodo.domain.source_snapshot import (
     SourceSnapshot,
     SourceSnapshotColumn,
     SourceSnapshotSchema,
 )
-from impodo.domain.workspace.workbench import (
-    WorkspaceState,
-    OdooConnectionMode,
-    WorkspaceStatus,
-    SourceMode,
-)
-from impodo.adapters.protected_evidence.credential_vault import MemorySecretStore
-from impodo.application.shared.secrets import SecretStoreError
-from impodo.application.data_version.source_snapshots import SourceSnapshotCandidateWriter
 from impodo.domain.workspace.contracts import (
+    WORKSPACE_EVIDENCE_IDENTITY_CONTRACT_VERSION,
     OdooSchemaCatalog,
     SchemaField,
     SchemaModel,
@@ -71,11 +72,14 @@ from impodo.domain.workspace.contracts import (
     SourceDataset,
     SourceDatasetColumn,
     SourceSelection,
-    WORKSPACE_EVIDENCE_IDENTITY_CONTRACT_VERSION,
 )
-from impodo.application.workspace.access import WorkspaceAccessContext, WorkspaceAccessService
 from impodo.domain.workspace.errors import WorkspaceError
-
+from impodo.domain.workspace.workbench import (
+    OdooConnectionMode,
+    SourceMode,
+    WorkspaceState,
+    WorkspaceStatus,
+)
 
 HASHES = tuple("sha256:" + digit * 64 for digit in "123456789abcdef")
 
@@ -136,7 +140,7 @@ class OdooProvenanceTests(unittest.TestCase):
             ProtectedOdooProvenanceCodec(),
             ProtectedOdooComparisonCodec(),
         )
-        self.now = datetime.now(timezone.utc)
+        self.now = datetime.now(UTC)
         self.workspace_state = WorkspaceState(
             workspace_id=str(uuid4()),
             name="Odoo contacts",
@@ -263,6 +267,14 @@ class OdooProvenanceTests(unittest.TestCase):
             )
         self.assertEqual(bulk, {manifest.dataset_id: batches})
         manifests.assert_called_once_with(self.workspace_state.workspace_id)
+        with patch.object(self.repository, "get_currents", wraps=self.repository.get_currents) as packet_manifests:
+            packets = tuple(self.service.iter_current_origin_packets_by_dataset(
+                self.workspace_state.workspace_id, actor=LOCAL_ACTOR,
+                dataset_ids=(manifest.dataset_id, "uncaptured-dataset"),
+                now=self.now + timedelta(hours=1),
+            ))
+        self.assertEqual(packets, ((manifest, (header, batches)),))
+        packet_manifests.assert_called_once_with(self.workspace_state.workspace_id)
 
         self.assertEqual(
             self.service.history(self.workspace_state.workspace_id, actor=LOCAL_ACTOR),
@@ -502,6 +514,14 @@ class OdooProvenanceTests(unittest.TestCase):
             capture_finished_at=self.now + timedelta(days=1),
         )
         self.assertEqual(first.data_storage_key, second.data_storage_key)
+        self.assertEqual(
+            self.service.history(self.workspace_state.workspace_id, actor=LOCAL_ACTOR, limit=1),
+            (first,),
+        )
+        self.assertEqual(
+            self.service.history(self.workspace_state.workspace_id, actor=LOCAL_ACTOR, limit=2),
+            (first, second),
+        )
         self.repository.invalidate_current(
             self.workspace_state.workspace_id,
             reason="TEST_HISTORY",

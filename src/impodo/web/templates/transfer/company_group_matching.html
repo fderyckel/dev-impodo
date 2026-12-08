@@ -1,0 +1,276 @@
+{% extends "base.html" %}
+{% block title %}Match company records · {{ project.display_name }} · Impodo{% endblock %}
+{% block content %}
+  {% if review_details %}
+    {% set detail = review_details %}
+    {% macro record_href(record, fields=1) -%}{{ matching_href }}?review_record={{ record }}&amp;field_page={{ fields }}&amp;review_draft_hash={{ detail.draft_hash|urlencode }}{%- endmacro %}
+    {% macro keep_form(effect, selected, label) -%}
+      <form method="post" action="{{ matching_href }}/records/{{ detail.record_number }}/keep" data-single-submit>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="review_operation_id" value="{{ keep_operation_id }}">
+        <input type="hidden" name="mapping_receipt_hash" value="{{ mapping_receipt_hash }}">
+        <input type="hidden" name="draft_revision" value="{{ detail.revision }}">
+        <input type="hidden" name="draft_hash" value="{{ detail.draft_hash }}">
+        <input type="hidden" name="comparison_hash" value="{{ detail.comparison_hash }}">
+        <input type="hidden" name="effect_key" value="{{ effect }}">
+        <input type="hidden" name="keep_choice" value="{{ 'undo' if selected else 'keep' }}">
+        <button class="button navigation compact" type="submit">{{ label }}</button>
+      </form>
+    {%- endmacro %}
+    <div class="page-heading"><div>
+      <p class="eyebrow">Saved group review · Revision {{ detail.revision }}</p>
+      <h1>{{ detail.model }}</h1>
+      <p>Record {{ detail.record_number }} of {{ detail.record_count }} · Captured row {{ detail.row_ordinal }}</p>
+    </div><span class="status review">{{ detail.status }}</span></div>
+    <section class="form-card" aria-labelledby="record-navigation">
+      <h2 id="record-navigation">Saved record decisions</h2>
+      <div class="actions">
+        <a class="button navigation" href="{{ matching_href }}">Back to group review</a>
+        {% if detail.record_number > 1 %}<a class="button navigation" href="{{ record_href(detail.record_number - 1) }}">Previous record</a>{% endif %}
+        {% if detail.record_number < detail.record_count %}<a class="button navigation" href="{{ record_href(detail.record_number + 1) }}">Next record</a>{% endif %}
+      </div>
+      <form method="get" action="{{ matching_href }}">
+        <input type="hidden" name="review_draft_hash" value="{{ detail.draft_hash }}">
+        <label>Record number<input type="number" name="review_record" min="1" max="{{ detail.record_count }}" value="{{ detail.record_number }}" required></label>
+        <button class="button navigation" type="submit">Go to record</button>
+      </form>
+      {% if detail.issues %}
+        <ul>{% for issue in detail.issues %}<li>{{ issue }}</li>{% endfor %}</ul>
+      {% endif %}
+      <details><summary>Company matching evidence</summary>
+        <dl class="definition-list">
+          {% for status, companies in detail.matches %}<div><dt>{{ status }}</dt><dd>{{ companies|join(', ') }}</dd></div>{% endfor %}
+        </dl>
+      </details>
+      {% if detail.membership %}
+        <h3>Company membership</h3>
+        <dl class="definition-list">{% for name, value in detail.membership %}<div><dt>{{ name }}</dt><dd>{{ value }}</dd></div>{% endfor %}</dl>
+        <p>Only observed membership is shown; this is not proof of all company assignments.</p>
+        {% if detail.membership_keep_selected is not none %}
+          {{ keep_form('membership', detail.membership_keep_selected, 'Remove membership KEEP choice' if detail.membership_keep_selected else 'Keep checked Odoo membership') }}
+        {% endif %}
+      {% endif %}
+    </section>
+    <section class="form-card" aria-labelledby="record-fields-title">
+      <h2 id="record-fields-title">Compared field values</h2>
+      {% if detail.fields %}
+        <p>Field page {{ detail.field_page }} of {{ detail.field_pages }}</p>
+        <div class="table-scroll"><table class="data-table">
+          <thead><tr><th>Field</th><th>Companies</th><th>Captured source</th><th>Checked Odoo</th><th>Saved decision</th></tr></thead>
+          {% set effect_controls = namespace(seen=[]) %}
+          <tbody>{% for field in detail.fields %}
+            <tr>
+              <td>{{ field.field }}<small>{{ field.scope }}</small></td>
+              <td>{% if field.companies|length > 3 %}<details><summary>{{ field.companies|length }} company contexts</summary><ul>{% for company in field.companies %}<li>{{ company }}</li>{% endfor %}</ul></details>{% else %}{{ field.companies|join(', ') }}{% endif %}</td>
+              <td><pre>{{ field.source }}</pre></td><td><pre>{{ field.destination }}</pre></td>
+              <td>{{ field.action }}<small>{{ field.status }}</small>{% if field.issues %}<ul>{% for issue in field.issues %}<li>{{ issue }}</li>{% endfor %}</ul>{% endif %}
+                {% if field.keep_effect_key and field.keep_effect_key not in effect_controls.seen %}
+                  {% set effect_controls.seen = effect_controls.seen + [field.keep_effect_key] %}
+                  {{ keep_form(field.keep_effect_key, field.keep_selected, 'Remove KEEP choice' if field.keep_selected else 'Keep checked Odoo values for this effect') }}
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}</tbody>
+        </table></div>
+        <div class="actions">
+          {% if detail.field_page > 1 %}<a class="button navigation" href="{{ record_href(detail.record_number, detail.field_page - 1) }}">Previous fields</a>{% endif %}
+          {% if detail.field_page < detail.field_pages %}<a class="button navigation" href="{{ record_href(detail.record_number, detail.field_page + 1) }}">Next fields</a>{% endif %}
+        </div>
+      {% else %}
+        <p>No scalar comparisons were retained for this record.</p>
+      {% endif %}
+    </section>
+  {% else %}
+  <div class="page-heading"><div>
+    <p class="eyebrow">{% if execution and execution.stage or review and review.approval %}Stage 6 of 6 · Load and verify{% elif review and review.compilation %}Stage 5 of 6 · Review group{% else %}Stage 4 of 6 · Match destination records{% endif %}</p>
+    <h1>{{ 'Load and verify company records' if execution and execution.stage or review and review.approval else 'Review company records' if review and review.compilation else 'Match records in all companies' }}</h1>
+    <p>{{ project.display_name }} · Apply the same reviewed rules across each selected company.</p>
+  </div></div>
+  {% if draft %}
+    {% set totals = draft.revision.request.totals %}
+    {% macro review_fields() -%}
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="review_operation_id" value="{{ review_operation_id }}">
+      <input type="hidden" name="draft_revision" value="{{ draft.revision.revision }}">
+      <input type="hidden" name="draft_hash" value="{{ draft.revision.content_hash }}">
+      <input type="hidden" name="mapping_receipt_hash" value="{{ mapping_receipt_hash }}">
+    {%- endmacro %}
+    <section class="form-card" aria-labelledby="review-title">
+      <div class="page-heading compact"><h2 id="review-title">Saved group draft</h2>
+        {% if execution and execution.stage == 'GROUP_NATIVE_DISPATCH_VERIFIED' %}<span class="status ready">Load verified</span>
+        {% elif execution and execution.stage == 'GROUP_NATIVE_DISPATCH_STARTED' %}<span class="status review">Verification needed</span>
+        {% elif review and review.approval %}<span class="status ready">Approved</span>
+        {% elif review and review.can_approve %}<span class="status ready">Checked across companies</span>
+        {% else %}<span class="status review">Review required</span>{% endif %}
+      </div>
+      <p>Revision {{ draft.revision.revision }} · Logical records across all selected companies, counted once.</p>
+      <dl class="definition-list capture-summary">
+        <div><dt>Create</dt><dd>{{ totals.logical_creates }}</dd></div>
+        <div><dt>Update</dt><dd>{{ totals.logical_updates }}</dd></div>
+        <div><dt>Unchanged</dt><dd>{{ totals.unchanged }}</dd></div>
+        <div><dt>Use existing</dt><dd>{{ totals.reuse_only }}</dd></div>
+        <div><dt>Needs attention</dt><dd>{{ totals.blocked }}</dd></div>
+      </dl>
+      {% if draft.manifest.row_count %}
+        <p><a href="{{ matching_href }}?review_record=1&amp;review_draft_hash={{ draft.revision.content_hash|urlencode }}">Inspect saved record decisions</a></p>
+      {% endif %}
+      {% if archive_preparation %}
+        <p class="notice">Archive matching review saved. Record loading is not yet available from this archive group.</p>
+      {% elif review_unavailable %}
+        <p class="notice">A user with group review permission must continue.</p>
+      {% elif execution and execution.stage in ['GROUP_NATIVE_DISPATCH_STARTED', 'GROUP_NATIVE_DISPATCH_VERIFIED'] %}
+        <h3>Original load</h3>
+        <p>{{ execution.verified_children }} of {{ execution.total_children }} company loads verified.</p>
+        {% if execution.stage == 'GROUP_NATIVE_DISPATCH_VERIFIED' %}
+          <p class="notice">Group load verified.</p>
+        {% else %}
+          <p class="notice warning">The original load has started. Verify its saved results; do not repeat the load.</p>
+          <form method="post" action="{{ matching_href }}/review/recover" data-single-submit>
+            {{ review_fields() }}
+            <input type="hidden" name="approval_hash" value="{{ execution.approval_hash }}">
+            <label><input type="checkbox" name="confirm_recover" value="yes" required> Verify the original load without repeating writes.</label>
+            <div class="actions"><button type="submit" class="button action" data-next-step="100">Verify original load</button></div>
+          </form>
+        {% endif %}
+      {% elif review and review.approval %}
+        <p class="notice">Group review approved.</p>
+        {% if not totals.logical_updates %}
+          <p>No destination updates are needed.</p>
+        {% elif execution and execution.stage in [none, 'INTENT_RESERVED'] %}
+          <form method="post" action="{{ matching_href }}/review/execute" data-single-submit>
+            {{ review_fields() }}
+            <input type="hidden" name="preflight_operation_id" value="{{ review.preflight.request.operation_id }}">
+            <input type="hidden" name="preflight_hash" value="{{ review.preflight.content_hash }}">
+            <input type="hidden" name="approval_hash" value="{{ review.approval.content_hash }}">
+            <label><input type="checkbox" name="confirm_execute" value="yes" required> I confirm this test transfer will update the checked Odoo records in the selected companies.</label>
+            <div class="actions"><button type="submit" class="button action" data-next-step="100">Load checked updates</button></div>
+          </form>
+        {% else %}
+          <p>A permitted load operator must continue.</p>
+        {% endif %}
+      {% elif execution and execution.stage == 'INTENT_RESERVED' %}
+        <p class="notice warning">An original load reservation exists, but its approval is no longer current. Do not create a replacement load. Contact support to review the reservation.</p>
+      {% elif review and review.compilation %}
+        <h3>Prepared group</h3>
+        <dl class="definition-list capture-summary">
+          <div><dt>Company contexts</dt><dd>{{ review.compilation.request.children|length }}</dd></div>
+          <div><dt>Prepared rows</dt><dd>{{ review.compilation.request.children|sum(attribute='compiled_rows') }}</dd></div>
+          <div><dt>Unresolved rows</dt><dd>{{ review.compilation.request.children|sum(attribute='unresolved_rows') }}</dd></div>
+        </dl>
+        {% if review.preflight_status in ['PENDING', 'FAILED'] %}
+          <p class="notice warning">The last group check did not finish. Start another check after it stops.</p>
+        {% elif review.preflight and review.preflight.report.blockers %}
+          <p class="notice warning">The group could not be qualified. The destination changed or contains unsupported operations. Review the blockers before checking again.</p>
+          <details><summary>Support details</summary><ul>{% for reason in review.preflight.report.blockers %}<li>{{ reason }}</li>{% endfor %}</ul></details>
+        {% elif review.preflight and not review.can_approve %}
+          <p class="notice warning">This check cannot be approved. Run a fresh check or ask a user with approval permission.</p>
+        {% endif %}
+        {% if review.can_approve %}
+          <form method="post" action="{{ matching_href }}/review/approve" data-single-submit>
+            {{ review_fields() }}
+            <input type="hidden" name="preflight_operation_id" value="{{ review.preflight.request.operation_id }}">
+            <input type="hidden" name="preflight_hash" value="{{ review.preflight.content_hash }}">
+            <label><input type="checkbox" name="confirm_approval" value="yes" required> I approve this checked group across all selected companies.</label>
+            <div class="actions"><button type="submit" class="button action" data-next-step="100">Approve group review</button></div>
+          </form>
+        {% else %}
+          <form method="post" action="{{ matching_href }}/review/preflight" data-single-submit>
+            {{ review_fields() }}
+            <input type="hidden" name="compilation_hash" value="{{ review.compilation.content_hash }}">
+            <p>No load approved.</p>
+            <div class="actions"><button type="submit" class="button action" data-next-step="100">Check group before approval</button></div>
+          </form>
+        {% endif %}
+      {% elif review and not preparation_blockers %}
+        <form method="post" action="{{ matching_href }}/review/prepare" data-single-submit>
+          {{ review_fields() }}
+          <p>No load approved. Prepare the checked record updates for one consolidated review.</p>
+          <div class="actions"><button type="submit" class="button action" data-next-step="100">Prepare group review</button></div>
+        </form>
+      {% else %}
+        <p class="notice warning">No load approved. This group has operations that cannot be prepared yet.</p>
+        <ul>
+          {% for reason in preparation_blockers %}
+            {% if reason == 'GROUP_DIRECT_CREATE_PREPARED_NATIVE_UNQUALIFIED' %}
+              <li>{% if direct_create_prepared_count is defined %}{{ direct_create_prepared_count }} direct creates prepared{% else %}Direct creates prepared{% endif %}; native creation is not qualified.</li>
+            {% else %}
+            <li>{{ {
+              'GROUP_LOGICAL_CREATES_UNQUALIFIED': 'Some records need to be created. Only existing destination records are qualified for group preparation.',
+              'GROUP_REVIEW_BLOCKED': 'Resolve the matching findings and check the records again.',
+              'GROUP_LOGICAL_DEPENDENCIES_UNQUALIFIED': 'Relationships or shared operations need dependency qualification.',
+            'GROUP_MATCH_POLICY_UNQUALIFIED': 'Use eligible matching keys and supported scopes without aliases or row filtering.',
+              'GROUP_MATCH_SNAPSHOT_EVIDENCE_UNAVAILABLE': 'Check the records again to retain the complete matching evidence.'
+            }.get(reason, 'The protected group review could not be qualified. Check the matching rules.') }}</li>
+            {% endif %}
+          {% endfor %}
+        </ul>
+      {% endif %}
+    </section>
+  {% endif %}
+  {% macro key_select(rule, name, index, required=false) -%}
+    <select name="{{ name }}" {% if required %}required{% endif %}>
+      <option value="">Choose field{% if not required %} (optional){% endif %}</option>
+      {% for key, field, label in rule.candidates %}
+        <option value="{{ key }}" {% if rule.recommended_keys|length > index and rule.recommended_keys[index] == key %}selected{% endif %}>{{ label }} ({{ field }})</option>
+      {% endfor %}
+    </select>
+  {%- endmacro %}
+  {% macro scope_select(rule, name, index) -%}
+    <select name="{{ name }}">
+      <option value="">No scope</option>
+      {% for field, label in rule.scopes %}
+        <option value="{{ field }}" {% if rule.recommended_scopes|length > index and rule.recommended_scopes[index] == field %}selected{% endif %}>{{ label }} ({{ field }})</option>
+      {% endfor %}
+    </select>
+  {%- endmacro %}
+  {% if not (execution and execution.stage) %}
+  <section class="form-card">
+    {% if review and review.compilation %}<details><summary>Revise matching rules</summary>{% endif %}
+    <h2>Business identity and record handling</h2>
+    <p>Choose how to identify each captured record. Only reviewed retained relationships are offered. The check does not send source values to Odoo for writing.</p>
+    <form method="post" action="{{ matching_href }}" data-single-submit>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="operation_id" value="{{ operation_id }}">
+      <input type="hidden" name="expected_revision" value="{{ expected_revision }}">
+      <input type="hidden" name="mapping_receipt_hash" value="{{ mapping_receipt_hash }}">
+      <input type="hidden" name="metadata_hash" value="{{ metadata_hash }}">
+      {% for rule in rules %}
+        <fieldset>
+          <legend>{{ rule.label }} ({{ rule.model }}) · {{ rule.count }} logical records</legend>
+          {% if rule.problem %}<p class="notice warning">{{ rule.problem }}</p>{% endif %}
+          {% if rule.fixed_keys %}
+            <p>Required Odoo identity retained by the source review.</p>
+            {% for name in ['primary_key', 'second_key', 'third_key'] %}
+              <input type="hidden" name="{{ name }}" value="{{ rule.fixed_keys[loop.index0] if rule.fixed_keys|length > loop.index0 else '' }}">
+            {% endfor %}
+            {% for name in ['first_scope', 'second_scope'] %}
+              <input type="hidden" name="{{ name }}" value="{{ rule.fixed_scopes[loop.index0] if rule.fixed_scopes|length > loop.index0 else '' }}">
+            {% endfor %}
+          {% else %}
+            <div class="form-grid">
+              <label>Matching key{{ key_select(rule, 'primary_key', 0, true) }}</label>
+              <label>Additional key{{ key_select(rule, 'second_key', 1) }}</label>
+              <label>Third key{{ key_select(rule, 'third_key', 2) }}</label>
+              <label>Parent or relationship scope{{ scope_select(rule, 'first_scope', 0) }}</label>
+              <label>Additional scope{{ scope_select(rule, 'second_scope', 1) }}</label>
+            </div>
+          {% endif %}
+          <label>Handling<select name="handling">{% for value, label in rule.handling_options %}<option value="{{ value }}">{{ label }}</option>{% endfor %}</select></label>
+        </fieldset>
+      {% endfor %}
+      <div class="actions">
+        <a class="button navigation" href="{{ destination_href }}">Back to company matching</a>
+        {% if draft and review and not preparation_blockers %}
+          <button class="button navigation" type="submit" {% if rules|selectattr('problem')|list %}disabled{% endif %}>Check all destination records</button>
+        {% else %}
+          <button class="button action" data-next-step="100" type="submit" {% if rules|selectattr('problem')|list %}disabled{% endif %}>Check all destination records</button>
+        {% endif %}
+      </div>
+    </form>
+    {% if review and review.compilation %}</details>{% endif %}
+  </section>
+  {% else %}
+    <div class="actions"><a class="button navigation" href="{{ destination_href }}">Back to company matching</a></div>
+  {% endif %}
+  {% endif %}
+{% endblock %}

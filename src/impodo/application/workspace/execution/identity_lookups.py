@@ -89,6 +89,12 @@ class NestedIdentityLookup:
             raise AssertionError("Strict ancestor translation cannot contain an absent branch")
         return tuple(domain for domain in translated if domain is not None)
 
+    def find_existing_matches(
+        self, model: str, domains: Sequence[Domain],
+    ) -> tuple[tuple[int, ...], ...]:
+        """Reuse exact parent and direct reads; no absent ancestor is admitted."""
+        return self.find_create_matches(model, domains, reviewed_creates=frozenset())
+
     def find_create_matches(
         self, model: str, domains: Sequence[Domain], *, reviewed_creates: ReviewedCreateKeys,
     ) -> tuple[tuple[int, ...], ...]:

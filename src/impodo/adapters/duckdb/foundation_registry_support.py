@@ -74,70 +74,80 @@ class FoundationRegistrySupport(FoundationRepositoryMixin):
         with self.database.connect(self.registry_path) as connection:
             connection.begin()
             try:
-                existing = connection.execute(
-                    "SELECT data_version_id FROM data_version "
-                    "WHERE data_version_id = ?",
-                    [data_version.data_version_id],
-                ).fetchone()
-                if existing is None:
-                    self._assert_workspace_revision(
-                        connection,
-                        data_version.project_id,
-                        intent.expected_revision,
-                    )
-                    self._assert_identity_available(
-                        connection,
-                        data_version.data_version_id,
-                    )
-                    if data_version.parent_data_version_id is not None:
-                        parent = connection.execute(
-                            """SELECT project_id, EXISTS(
-                                   SELECT 1 FROM saved_odoo_version_retirement t
-                                   WHERE t.data_version_id = d.data_version_id
-                               ) FROM data_version d WHERE data_version_id = ?""",
-                            [data_version.parent_data_version_id],
-                        ).fetchone()
-                        if parent is None or str(parent[0]) != data_version.project_id:
-                            raise MigrationConflictError(
-                                "DataVersion parent does not belong to this Project"
-                            )
-                        if bool(parent[1]):
-                            raise SavedOdooVersionRetiredError()
-                    connection.execute(
-                        "INSERT INTO data_version_identity VALUES (?)",
-                        [data_version.data_version_id],
-                    )
-                    connection.execute(
-                        "INSERT INTO data_version VALUES "
-                        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        self._data_version_values(data_version),
-                    )
-                    next_revision = self._advance_project(
-                        connection,
-                        data_version.project_id,
-                        intent.expected_revision,
-                        data_version.updated_at,
-                    )
-                    self._insert_event(
-                        connection,
-                        project_id=data_version.project_id,
-                        aggregate_kind="DATA_VERSION",
-                        aggregate_id=data_version.data_version_id,
-                        aggregate_revision=data_version.optimistic_revision,
-                        event_type="DATA_VERSION_CREATED",
-                        detail={"project_revision": next_revision},
-                        actor=actor,
-                        occurred_at=data_version.created_at,
-                    )
-                self._set_pending_stage(
-                    connection,
-                    intent.operation_id,
-                    "REGISTRY_COMMITTED",
-                )
+                self._insert_data_version_in_transaction(connection, data_version, intent, actor)
                 connection.commit()
             except Exception:
                 connection.rollback()
                 raise
+
+    def _insert_data_version_in_transaction(
+        self,
+        connection: duckdb.DuckDBPyConnection,
+        data_version: DataVersion,
+        intent: MigrationOperationIntent,
+        actor: Actor,
+    ) -> None:
+        """Share the exact registry insertion while the caller owns its transaction."""
+        existing = connection.execute(
+            "SELECT data_version_id FROM data_version "
+            "WHERE data_version_id = ?",
+            [data_version.data_version_id],
+        ).fetchone()
+        if existing is None:
+            self._assert_workspace_revision(
+                connection,
+                data_version.project_id,
+                intent.expected_revision,
+            )
+            self._assert_identity_available(
+                connection,
+                data_version.data_version_id,
+            )
+            if data_version.parent_data_version_id is not None:
+                parent = connection.execute(
+                    """SELECT project_id, EXISTS(
+                           SELECT 1 FROM saved_odoo_version_retirement t
+                           WHERE t.data_version_id = d.data_version_id
+                       ) FROM data_version d WHERE data_version_id = ?""",
+                    [data_version.parent_data_version_id],
+                ).fetchone()
+                if parent is None or str(parent[0]) != data_version.project_id:
+                    raise MigrationConflictError(
+                        "DataVersion parent does not belong to this Project"
+                    )
+                if bool(parent[1]):
+                    raise SavedOdooVersionRetiredError()
+            connection.execute(
+                "INSERT INTO data_version_identity VALUES (?)",
+                [data_version.data_version_id],
+            )
+            connection.execute(
+                "INSERT INTO data_version VALUES "
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                self._data_version_values(data_version),
+            )
+            next_revision = self._advance_project(
+                connection,
+                data_version.project_id,
+                intent.expected_revision,
+                data_version.updated_at,
+            )
+            self._insert_event(
+                connection,
+                project_id=data_version.project_id,
+                aggregate_kind="DATA_VERSION",
+                aggregate_id=data_version.data_version_id,
+                aggregate_revision=data_version.optimistic_revision,
+                event_type="DATA_VERSION_CREATED",
+                detail={"project_revision": next_revision},
+                actor=actor,
+                occurred_at=data_version.created_at,
+            )
+        self._set_pending_stage(
+            connection,
+            intent.operation_id,
+            "REGISTRY_COMMITTED",
+        )
 
     def _insert_run_if_needed(
         self,

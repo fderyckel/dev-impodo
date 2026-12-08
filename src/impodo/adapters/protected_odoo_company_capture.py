@@ -212,7 +212,9 @@ class ProtectedOdooCompanyCaptureStore:
         """Retain exact reviewed metadata inside one authenticated budgeted artifact."""
         raw = schema.to_protected_json().encode("utf-8")
         if len(raw) > MAX_PROJECT_EVIDENCE_BYTES or len(raw) + 36 > maximum_bytes:
-            raise MigrationFoundationError("Company schema exceeds the capture byte limit")
+            raise MigrationFoundationError(
+                "Company schema exceeds the capture byte limit"
+            )
         logical_hash = _schema_hash(plan_hash, snapshot_hash, raw)
         stored = self._evidence.put_artifact(
             project_id,
@@ -225,8 +227,14 @@ class ProtectedOdooCompanyCaptureStore:
             logical_hash, stored.artifact_hash, stored.size_bytes
         )
 
-    def read_schema(self, manifest: OdooCompanyCaptureManifest) -> CompanyCaptureModelSchema:
+    def read_schema(
+        self, manifest: OdooCompanyCaptureManifest
+    ) -> CompanyCaptureModelSchema:
         """Authenticate exact metadata against the publication and shared snapshot."""
+        return _decode_schema(manifest, self.read_schema_bytes(manifest))
+
+    def read_schema_bytes(self, manifest: OdooCompanyCaptureManifest) -> bytes:
+        """Read the exact protected bytes for authorized encrypted archive export."""
         reference = manifest.schema
         try:
             raw = self._evidence.read(
@@ -234,23 +242,16 @@ class ProtectedOdooCompanyCaptureStore:
                 storage_key=self._evidence.artifact_storage_key(
                     manifest.project_id,
                     artifact_kind=_SCHEMA_KIND,
-                    artifact_id=_schema_artifact_id(manifest.publication_id, manifest.plan_hash),
+                    artifact_id=_schema_artifact_id(
+                        manifest.publication_id, manifest.plan_hash
+                    ),
                     logical_hash=reference.logical_hash,
                 ),
                 logical_hash=reference.logical_hash,
                 expected_artifact_hash=reference.artifact_hash,
             )
-            if (
-                len(raw) + 36 != reference.size_bytes
-                or len(raw) > MAX_PROJECT_EVIDENCE_BYTES
-                or _schema_hash(manifest.plan_hash, manifest.snapshot_hash, raw)
-                != reference.logical_hash
-            ):
-                raise ValueError("Schema bytes differ")
-            schema = CompanyCaptureModelSchema.from_protected_json(raw.decode("utf-8"))
-            if schema.model != manifest.model or schema.odoo_major != manifest.odoo_major:
-                raise ValueError("Schema model or version differs")
-            return schema
+            _require_schema_bytes(manifest, raw)
+            return raw
         except (ValueError, TypeError, OSError, RuntimeError) as error:
             raise MigrationFoundationError(
                 "Company schema evidence is unavailable or changed"
@@ -356,51 +357,118 @@ class ProtectedOdooCompanyCaptureStore:
             expected_artifact_hash=reference.artifact_hash,
         )
 
+    def read_page_bytes(
+        self, manifest: OdooCompanyCaptureManifest, index: int
+    ) -> bytes:
+        """Authenticate one exact page without exposing project encryption keys."""
+        try:
+            reference = manifest.pages[index]
+            raw = self._evidence.read(
+                manifest.project_id,
+                storage_key=self._evidence.artifact_storage_key(
+                    manifest.project_id,
+                    artifact_kind=_KIND,
+                    artifact_id=_artifact_id(
+                        manifest.publication_id, manifest.plan_hash, index
+                    ),
+                    logical_hash=reference.logical_hash,
+                ),
+                logical_hash=reference.logical_hash,
+                expected_artifact_hash=reference.artifact_hash,
+            )
+            _require_page_bytes(manifest, index, raw)
+            return raw
+        except (ValueError, TypeError, OSError, RuntimeError, IndexError) as error:
+            raise MigrationFoundationError(
+                "Company observation evidence is unavailable or changed"
+            ) from error
+
     def read(
         self, manifest: OdooCompanyCaptureManifest
     ) -> Iterator[CompanyCaptureFact]:
         """Authenticate and decode pages in their exact protected row order."""
-        for index, reference in enumerate(manifest.pages):
-            try:
-                raw = self._evidence.read(
-                    manifest.project_id,
-                    storage_key=self._evidence.artifact_storage_key(
-                        manifest.project_id,
-                        artifact_kind=_KIND,
-                        artifact_id=_artifact_id(
-                            manifest.publication_id, manifest.plan_hash, index
-                        ),
-                        logical_hash=reference.logical_hash,
-                    ),
-                    logical_hash=reference.logical_hash,
-                    expected_artifact_hash=reference.artifact_hash,
-                )
-                if (
-                    len(raw) + 36 != reference.size_bytes
-                    or _page_hash(
-                        manifest.plan_hash, manifest.snapshot_hash, index, raw
-                    )
-                    != reference.logical_hash
-                ):
-                    raise ValueError("Observation bytes differ")
-                frame = pl.read_parquet(BytesIO(raw))
-                if (
-                    dict(frame.schema)
-                    != _schema(manifest.scoped_fields, manifest.relationship_fields)
-                    or frame.height != reference.row_count
-                ):
-                    raise ValueError("Observation page contract differs")
-                for row in frame.iter_rows(named=False):
-                    yield _restore_row(
-                        row, manifest.scoped_fields, manifest.relationship_fields
-                    )
-            except (
-                ValueError,
-                TypeError,
-                OSError,
-                RuntimeError,
-                pl.exceptions.PolarsError,
-            ) as error:
-                raise MigrationFoundationError(
-                    "Company observation evidence is unavailable or changed"
-                ) from error
+        for index in range(len(manifest.pages)):
+            yield from _decode_page(
+                manifest, index, self.read_page_bytes(manifest, index)
+            )
+
+
+def _require_schema_bytes(manifest: OdooCompanyCaptureManifest, raw: bytes) -> None:
+    reference = manifest.schema
+    if (
+        len(raw) + 36 != reference.size_bytes
+        or len(raw) > MAX_PROJECT_EVIDENCE_BYTES
+        or _schema_hash(manifest.plan_hash, manifest.snapshot_hash, raw)
+        != reference.logical_hash
+    ):
+        raise MigrationFoundationError("Company schema bytes differ")
+
+
+def decode_company_schema(
+    manifest: OdooCompanyCaptureManifest, raw: bytes
+) -> CompanyCaptureModelSchema:
+    """Validate original plaintext schema identity before decoding an offline member."""
+    _require_schema_bytes(manifest, raw)
+    return _decode_schema(manifest, raw)
+
+
+def _decode_schema(
+    manifest: OdooCompanyCaptureManifest, raw: bytes
+) -> CompanyCaptureModelSchema:
+    try:
+        schema = CompanyCaptureModelSchema.from_protected_json(raw.decode("utf-8"))
+        if schema.model != manifest.model or schema.odoo_major != manifest.odoo_major:
+            raise ValueError("Schema model or version differs")
+        return schema
+    except (ValueError, TypeError, OSError, RuntimeError) as error:
+        raise MigrationFoundationError(
+            "Company schema evidence is unavailable or changed"
+        ) from error
+
+
+def _require_page_bytes(
+    manifest: OdooCompanyCaptureManifest, index: int, raw: bytes
+) -> None:
+    reference = manifest.pages[index]
+    if (
+        len(raw) + 36 != reference.size_bytes
+        or len(raw) > MAX_PROJECT_EVIDENCE_BYTES
+        or _page_hash(manifest.plan_hash, manifest.snapshot_hash, index, raw)
+        != reference.logical_hash
+    ):
+        raise MigrationFoundationError("Company observation bytes differ")
+
+
+def _decode_page(
+    manifest: OdooCompanyCaptureManifest, index: int, raw: bytes
+) -> Iterator[CompanyCaptureFact]:
+    try:
+        frame = pl.read_parquet(BytesIO(raw))
+        if (
+            dict(frame.schema)
+            != _schema(manifest.scoped_fields, manifest.relationship_fields)
+            or frame.height != manifest.pages[index].row_count
+        ):
+            raise ValueError("Observation page contract differs")
+        for row in frame.iter_rows(named=False):
+            yield _restore_row(
+                row, manifest.scoped_fields, manifest.relationship_fields
+            )
+    except (
+        ValueError,
+        TypeError,
+        OSError,
+        RuntimeError,
+        pl.exceptions.PolarsError,
+    ) as error:
+        raise MigrationFoundationError(
+            "Company observation evidence is unavailable or changed"
+        ) from error
+
+
+def decode_company_page(
+    manifest: OdooCompanyCaptureManifest, index: int, raw: bytes
+) -> Iterator[CompanyCaptureFact]:
+    """Validate original plaintext page bytes and decode exact ordered facts."""
+    _require_page_bytes(manifest, index, raw)
+    yield from _decode_page(manifest, index, raw)

@@ -397,9 +397,13 @@ class OdooProvenanceRepository(DuckDbRepository):
         )
         return tuple(sorted(manifests, key=lambda item: item.model))
 
-    def history(self, workspace_id: str) -> tuple[OdooCaptureManifest, ...]:
+    def history(
+        self, workspace_id: str, *, limit: int | None = None,
+    ) -> tuple[OdooCaptureManifest, ...]:
         """Restore immutable capture manifests without opening protected files."""
 
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 1001):
+            raise ValueError("Choose a valid capture history limit")
         return tuple(
             OdooCaptureManifest.from_json(value)
             for value in self._read_json_rows(
@@ -408,7 +412,8 @@ class OdooProvenanceRepository(DuckDbRepository):
                 SELECT manifest_json
                   FROM odoo_capture_manifest_revision
                  ORDER BY captured_at, manifest_id
-                """,
+                """ + (" LIMIT ?" if limit is not None else ""),
+                [limit] if limit is not None else None,
             )
         )
 

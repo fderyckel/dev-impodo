@@ -233,7 +233,7 @@ class SavedOdooRestoreFlowTests(ProjectSetupBrowserTestCase):
         with (
             patch.multiple(context, **adapters) if adapters else nullcontext(),
             patch(
-                "impodo.web.composition.saved_odoo_restore._company_choice_connector",
+                "impodo.web.composition.saved_odoo_restore.company_choice_connector",
                 return_value=SimpleNamespace(
                     get_company_access=lambda: SimpleNamespace(choices=(company,))
                 ),

@@ -45,6 +45,7 @@ class MigrationProjectRepository(Protocol):
         project_id: str,
         *,
         expected_revision: int,
+        actor: Actor,
     ) -> MigrationProject: ...
 
 

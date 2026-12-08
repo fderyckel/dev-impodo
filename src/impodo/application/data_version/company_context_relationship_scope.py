@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from uuid import NAMESPACE_URL, uuid5
 
 from impodo.application.data_version.company_source_projection import (
-    CompanySourceProjection,
+    CompanyGroupSourceProjection,
 )
 from impodo.domain.odoo_relationship_scope import (
     ODOO_RELATIONSHIP_SCOPE_CONTRACT_VERSION,
@@ -103,7 +103,7 @@ class _CapturedRelationship:
 
 
 def _relationships(
-    projection: CompanySourceProjection,
+    projection: CompanyGroupSourceProjection,
     retained_relationships: Mapping[str, Sequence[str]],
 ) -> tuple[dict[tuple[str, str], _CapturedRelationship], tuple[SchemaModel, ...]]:
     """Index exact accepted relation metadata once, including unreviewed edges."""
@@ -337,8 +337,21 @@ def _reference_models(
     )
 
 
+def _authored_matching_scope(
+    projection: CompanyGroupSourceProjection,
+) -> tuple[bool, OdooRelationshipScope | None]:
+    """Read the immutable ordinary action policy from exact accepted group evidence."""
+    if not projection.models:
+        raise MigrationFoundationError("Company matching source evidence is incomplete")
+    scope = projection.models[0].scope
+    if any(model.scope.content_hash != scope.content_hash for model in projection.models):
+        raise MigrationFoundationError("Company matching source scopes changed")
+    return ((False, None) if scope.authoring is None
+            else (True, scope.authoring.relationship_scope))
+
+
 def bind_company_matching_relationship_scope(
-    projection: CompanySourceProjection,
+    projection: CompanyGroupSourceProjection,
     *,
     retained_relationships: Mapping[str, Sequence[str]],
     reviewed_scope: OdooRelationshipScope | None = None,
@@ -349,6 +362,11 @@ def bind_company_matching_relationship_scope(
     ordinary source selection. Unreviewed fields get adapter-owned negative
     decisions to suppress shared matcher self-parent and inverse implications.
     """
+    authored, accepted_review = _authored_matching_scope(projection)
+    if authored:
+        if reviewed_scope is not None and reviewed_scope != accepted_review:
+            raise WorkspaceError("The accepted ordinary relationship actions changed; start a fresh reviewed source capture")
+        reviewed_scope = accepted_review
     edges, schema_models = _relationships(projection, retained_relationships)
     decisions = _effective_decisions(edges, schema_models, reviewed_scope)
     intent_hash = content_hash(
@@ -388,3 +406,39 @@ def bind_company_matching_relationship_scope(
         scope=scope,
         _intent_hash=intent_hash,
     )
+
+
+def revalidate_company_matching_relationship_scope(
+    projection: CompanyGroupSourceProjection,
+    *,
+    retained_relationships: Mapping[str, Sequence[str]],
+    checked: CompanyMatchingRelationshipScope,
+) -> CompanyMatchingRelationshipScope:
+    """Validate exact retained relationship meaning without inventing a new review.
+
+    The caller owns the already authenticated prior projection and checks that
+    the same accepted receipt was scanned. Re-evaluate each effective edge
+    against current authenticated metadata, retaining the original restriction
+    hash and reviewer-intent binding rather than minting another scope.
+    """
+    authored, _accepted_review = _authored_matching_scope(projection)
+    if authored:
+        # The effective scope's timestamp is not reviewer intent. Rebuild its
+        # exact content/intent digest from immutable authored actions rather
+        # than treating the previously supplied synthetic restriction as a
+        # new ordinary review with different relationship roles.
+        rebound = bind_company_matching_relationship_scope(
+            projection, retained_relationships=retained_relationships,
+        )
+        if rebound.content_hash != checked.content_hash:
+            raise MigrationFoundationError("Company matching relationship review changed")
+        return checked
+    edges, schema_models = _relationships(projection, retained_relationships)
+    decisions = _effective_decisions(edges, schema_models, checked.scope)
+    if (
+        decisions != checked.scope.decisions
+        or checked.scope.version != projection.receipt.acceptance.package_revision
+        or _reference_models(decisions, checked.scope.root_models) != checked.reference_models
+    ):
+        raise MigrationFoundationError("Company matching relationship review changed")
+    return checked

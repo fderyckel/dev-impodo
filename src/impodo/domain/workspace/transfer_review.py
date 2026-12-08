@@ -29,7 +29,8 @@ from impodo.domain.workspace.hierarchical_transfer_identity import (
 TRANSFER_REVIEW_CONTRACT_VERSION = 9
 TRANSFER_REVIEW_APPROVAL_CONTRACT_VERSION = 1
 TRANSFER_REVIEW_POLICY_VERSION = "odoo-transfer-review-v5"
-TRANSFER_MODEL_POLICIES = frozenset({"reuse_only", "create_if_missing", "upsert"})
+TRANSFER_HIERARCHY_UPSERT_POLICY = "upsert_hierarchy"
+TRANSFER_MODEL_POLICIES = frozenset({"reuse_only", "create_if_missing", "upsert", TRANSFER_HIERARCHY_UPSERT_POLICY})
 TRANSFER_CREATE_FIELD_PROVIDERS = frozenset(
     {
         "existing_reference",
@@ -168,6 +169,8 @@ class TransferReviewDataset:
             raise ValueError("Transfer-review write fields overlap")
         if self.model_policy not in TRANSFER_MODEL_POLICIES:
             raise ValueError("Transfer-review model policy is invalid")
+        if self.model_policy == TRANSFER_HIERARCHY_UPSERT_POLICY and not self.hierarchical_identity:
+            raise ValueError("Hierarchy upserts require a reviewed hierarchy identity")
         if self.model_policy == "reuse_only" and self.destination_create_record_count:
             raise ValueError("Reuse-only models cannot have missing destination records")
         if self.hierarchical_identity and self.excluded_source_record_count:
@@ -180,6 +183,17 @@ class TransferReviewDataset:
                 or {*self.key_fields, *self.scope_fields}.intersection(self.scalar_write_fields)
             ):
                 raise ValueError("Hierarchy updates require existing records and non-identity scalar fields")
+        elif self.hierarchy_update_or_create:
+            if not self.hierarchy_update_scalar_fields or (
+                self.destination_create_record_count and (
+                    not set(self.key_fields).issubset(self.scalar_write_fields)
+                    or not set(self.scope_fields).issubset(self.relationship_write_fields)
+                )
+            ) or (not self.destination_create_record_count and (
+                self.relationship_write_fields
+                or self.scalar_write_fields != self.hierarchy_update_scalar_fields
+            )):
+                raise ValueError("Hierarchy upserts require non-identity scalar updates and complete create identities")
         elif self.hierarchical_identity and (
             (not self.destination_create_record_count and (self.scalar_write_fields or self.relationship_write_fields))
             or (self.destination_create_record_count and (
@@ -216,6 +230,22 @@ class TransferReviewDataset:
         """An approved existing-only scalar update of a hierarchy."""
 
         return self.hierarchical_identity and self.model_policy == "upsert"
+
+    @property
+    def hierarchy_update_or_create(self) -> bool:
+        """An explicit ordinary update-and-create policy; not generic upsert."""
+
+        return self.hierarchical_identity and self.model_policy == TRANSFER_HIERARCHY_UPSERT_POLICY
+
+    @property
+    def hierarchy_updates(self) -> bool:
+        return self.hierarchy_update_only or self.hierarchy_update_or_create
+
+    @property
+    def hierarchy_update_scalar_fields(self) -> tuple[str, ...]:
+        """Only reviewed non-identity scalar fields may update existing records."""
+
+        return tuple(sorted(set(self.scalar_write_fields) - {*self.key_fields, *self.scope_fields}))
 
     @property
     def hierarchical_identity(self) -> bool:

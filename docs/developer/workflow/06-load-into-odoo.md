@@ -157,7 +157,7 @@ full ordered tuple is used for match counts, binding hashes, review, preflight,
 relationship resolution, and execution. This supports the current 10,000-row
 Odoo capture boundary without one broad first-field query.
 
-### Direct existing-parent matching scope
+### Direct parent matching scope
 
 Destination-matching contract version 18 and transfer-review contract version 9
 bind an optional single `scope_fields` entry and its selected parent dataset.
@@ -165,17 +165,34 @@ The **Match within** control uses
 [`destination_match_scope_candidates`](../../../src/impodo/application/destination_matching_service.py)
 to offer captured, writable, stored Many2one relationships admitted by the saved
 relationship decision or its approved inverse One2many. The related model must
-be selected and use an unscoped scalar identity. The existing key rule still
-requires a text or Selection first field; this increment does not admit a
-sequence-only integer key. Every reached parent must already match exactly one
-existing destination record. This slice does not create a missing scope parent.
+be selected and use an unscoped scalar identity. Ordinary transfer additionally
+admits one native integer key within a qualified direct scope. Its field and
+Many2one scope need verified stored, searchable, non-company-dependent metadata.
+A single exact typed frozen projection avoids the legacy text normalization;
+the typed key preserves zero and negative numbers and rejects text, Boolean
+and missing values. The capability is explicitly enabled by ordinary matching,
+preflight and load preparation, not saved restore or company-group matching.
+Every reached parent must match exactly one existing destination record or be
+qualified for creation under the ordinary transfer's own explicit policy.
+The incoming-parent capability is bounded to one direct scope, one stored
+writable searchable text or integer child key, and one stored writable
+searchable unscoped text/Selection parent key. Neither record can have an
+existing-only policy or a mapped identity. This capability is not admitted in
+saved restoration or grouped transfers.
 
 [`captured_scope_references`](../../../src/impodo/domain/workspace/portable_identity.py)
 joins protected source relationship origins to the parent's reviewed scalar
 identity. `scoped_identity` combines the child's scalar key with that portable
 `BusinessReference`. Source counts therefore distinguish equal child keys under
 different parents. Matching reads unscoped parents first, then sends bounded
-exact child key-and-parent domains. Numeric source and destination IDs remain
+exact child key-and-parent domains for existing parents. If a reviewed
+parent is absent, its children's identities remain portable but require no
+physical child lookup. The shared compiler uses a hard incoming relationship
+dependency and retains the portable parent BusinessReference as scope.
+The shared loader rechecks the parent and child identity before journaling,
+and rechecks each later create wave after the parent has actually been created;
+unexpected generated children block the import rather than create duplicates.
+Numeric source and destination IDs remain
 inside the protected evidence or current read boundary; they do not enter the
 portable scope key or matching plan.
 
@@ -221,7 +238,7 @@ and [notice tests](../../../tests/integration/web/test_transfer_evidence_notice.
 cover these boundaries. The notice tests perform no database opens.
 
 A null scope, incomplete source origins, missing or ambiguous parent identity,
-missing destination parent, recursively scoped parent, or inbound relationship
+unqualified missing destination parent, recursively scoped parent, or inbound relationship
 to a scoped model is blocked in this increment. Duplicate child keys within the
 same parent remain identity issues. Qualified Product Categories use their
 separate governed complete-path behavior. Choosing the operation company or a company
@@ -232,7 +249,27 @@ row-inclusion rules remain available and retain their existing confirmation.
 
 [Scoped transfer tests](../../../tests/application/workspace/test_scoped_odoo_transfer.py)
 cover the shared matching and execution path, including Odoo 19 and Odoo 20
-with local and remote metadata. The
+with local and remote metadata. The [native scoped integer tests](../../../tests/application/workspace/test_scoped_integer_odoo_transfer.py)
+exercise typed exact lookup domains, shared load, before-write interruption,
+lost acknowledgement, read-back, repeat matching, and bounded read calls on
+both majors and modes. The
+[incoming direct scope tests](../../../tests/application/workspace/test_incoming_direct_scope_transfer.py)
+cover mixed existing/missing and all-missing parent populations, hard order
+even for nullable scope metadata, interrupted parent and child creation,
+reconciliation, repeated matching and absence of unnecessary child reads.
+The native Odoo 20 LOCAL-to-LOCAL disposable qualification on 8 December
+2026 passed both the shared BoM-plus-owned-line and missing shared
+Category-plus-Product scenarios (application build
+`sha256:8e60fa4b04f3d1ad2f7d24e29cccadd441c54fd9c458d02d3d42000bc921d7ec`).
+Each scenario created exactly two rows, independently reconciled all outcomes,
+reported zero unknown or fallout, matched every record without duplicate
+creates on repeat, preserved the source and supporting records, and verified
+fixture cleanup. The Product scenario also verified the generated variant.
+The generic [persisted integer regression](../../../tests/integration/odoo/test_persisted_scoped_integer_qualification.py)
+protects the real Parquet typed-value boundary in both majors and modes. Native
+Odoo 19 Product/BoM, broader connection and platform qualification are not
+implied by these bounded results.
+The
 [scope-choice route tests](../../../tests/integration/web/test_transfer_matching_scope_choices.py)
 cover the browser projection, submitted choices and saved-profile protections.
 [Saved scoped-transfer tests](../../../tests/application/workspace/test_scoped_saved_odoo_transfer.py)
@@ -248,9 +285,14 @@ visual browser capture was produced for this control.
 ### Reviewed values for existing reference records
 
 **Use different destination values** adds an explicit alias between a captured
-scalar reference key and a different existing destination key. The generic
-boundary admits only `reference_only` or `reuse_only` datasets with one scalar
-key and no identity scope. The target must exist uniquely and be accessible.
+reference key and a different existing destination key. The generic boundary
+admits only `reference_only` or `reuse_only` datasets with no identity scope.
+Ordinary and saved workflows admit the existing single scalar key or two to
+three stored, searchable, context-independent text or selection components
+whose source and destination metadata are qualified. An explicit capability
+gate excludes composite aliases from the company-group path. Composite
+mappings use exact ordered tuples and no numeric, scoped or hierarchy
+components. The target must exist uniquely and be accessible.
 Aliases cannot name an excluded or unknown source, merge retained source
 identities, create a missing reference or enable writes to it. Unmapped source
 keys retain their ordinary matching meaning. An aliased reference can be the
@@ -287,12 +329,17 @@ evidence. The shared writer, independent reconciliation and recovery consume
 the mapped business references from the frozen execution snapshot.
 [`identity_alias_form_rows`](../../../src/impodo/web/presenters/identity_alias_forms.py)
 and its form helpers bound the editable draft and preserve invalid submissions
-without accepting them. Unavailable saved rules require an explicit replacement
+without accepting them. Composite inputs render each component, bind the
+protected tuple mapping to the selected field order and reject stale key
+changes before destination lookup. Source identity rows are reused from the
+existing scan; destination tuple lookups use the shared bounded exact-key
+requests. Unavailable saved rules require an explicit replacement
 decision; blank replacement choices clear them. No new record-level query or
 DuckDB connection loop is introduced by these controls.
 
 Controlled coverage includes
 [ordinary aliases and Many2many links](../../../tests/application/workspace/test_aliased_odoo_transfer.py),
+[composite existing-only aliases and scoped references](../../../tests/application/workspace/test_composite_aliased_transfer.py),
 [saved policies, scoped parents, native account company membership and read-back](../../../tests/application/workspace/test_aliased_saved_odoo_transfer.py),
 [domain rules](../../../tests/domain/workspace/test_transfer_identity_aliases.py),
 [encrypted evidence](../../../tests/integration/protected_evidence/test_destination_identity_aliases.py),
@@ -304,10 +351,12 @@ also covers real capture publication, Parquet and protected origins, encrypted
 saved-profile rules, fresh matching/review/preflight, shared execution with a
 fictional write adapter, and independent read-back. Four Odoo 19/20 and
 local/remote cases each restore twice without source reconnect, preserving
-target IDs and creating no duplicates. Repeated restoration may reassert
-writes; this is not a zero-write-repeat guarantee.
-These checks do not qualify a live Odoo round trip, a complete independent
-package import and restore, browser screenshots or platform latency.
+target IDs and creating no duplicates. The same fixture also exercises an
+independent installation's encrypted package import, freshly protected rules
+and two source-off restore and read-back runs with composite identities in
+all four version/mode cases. Repeated restoration may reassert writes; this
+is not a zero-write-repeat guarantee. These are controlled adapter tests,
+not live Odoo round trips, browser screenshots or platform latency evidence.
 
 ### Destination matching and transfer review
 
@@ -385,14 +434,25 @@ admitted shape.
 
 The [generic hierarchy identity contract](../../../src/impodo/domain/workspace/hierarchical_transfer_identity.py)
 accepts one to three reviewed scalar fields, a nullable stored searchable
-self-referential Many2one, and optionally one other nullable Many2one whose
-value must be explicitly blank on every record. It uses the selected dataset
-crosswalk and actual field metadata, not model or field names. Protected source
-origins must cover the entire ancestor chain. The optional additional scope
-requires a selected existing-only dataset even when its captured row count is
-zero. Matching reconstructs exact literal identities and nested
-`BusinessReference` values and reads bounded candidate groups. Incomplete or
-ambiguous ancestry, or a nonblank additional scope, blocks matching.
+self-referential Many2one, and optionally one other nullable Many2one. Its
+external value must be explicitly blank on every record, or, for an admitted
+ordinary generic hierarchy, populated on every record. It uses the selected
+dataset crosswalk and actual field metadata, not model or field names.
+Protected source origins must cover the entire ancestor chain. The optional
+additional scope requires a selected existing-only dataset even when its
+captured row count is zero. Matching reconstructs exact literal identities
+and nested `BusinessReference` values and reads bounded candidate groups.
+Populated external scopes require a qualified unscoped existing-only provider
+with one to three stored searchable text or selection key components, no
+identity aliases, and a unique accessible destination match for each linked
+provider. The source provider key tuples are retained from the existing frozen
+scan. Exact bounded ancestry requests include the full provider identity at
+each level, and the same destination read supplies the unique provider
+crosswalk. The compiler reconstructs the identical hierarchy without
+modifying its keys, scopes or relationships. Incomplete or ambiguous
+ancestry, mixed blank and populated scopes, provider drift, and any proposed
+create with a populated scope block matching. Group and saved workflows keep
+their previous scope boundaries.
 With the `reuse_or_create` handling an ordinary transfer can create missing
 hierarchy records using compatible scalar keys, every scope relationship,
 and required create values. Existing records stay unchanged. An explicit
@@ -405,7 +465,21 @@ compiler independently reconstructs the protected recursive identity and
 rejects missing targets, changed field capabilities and any identity or
 relationship writes. Execution admission rejects a row whose disposition or
 scalar intents differ from that reviewed shape. No row omission, partial
-hierarchy update or mixed create/update policy is admitted by this capability.
+hierarchy update or create is admitted by this existing-only policy. The
+separate `update_or_create_hierarchy` handling binds an explicit
+`upsert_hierarchy` review policy for ordinary transfers. It requires complete
+captured ancestry and permits an optional additional scope only when every
+value is blank. Matching compares qualified non-identity scalar fields and,
+when records are missing, their identity fields and required relationships.
+Review binds both kinds of write; compilation emits identity and create-only
+relationship intents only on missing records. Existing updates emit the
+reviewed scalar fields excluding every identity component and relationship.
+A missing child of an existing updated parent retains the parent's exact
+destination binding, while a newly created parent supplies its incoming row
+reference to the shared dependency scheduler. Preflight checks that the
+explicit policy, field scope and create/update populations have not changed.
+Execution rejects forged identity, scope or relationship update intents.
+The new policy does not reinterpret an earlier existing-only approval.
 Group matching and saved-data restore remain outside the ordinary hierarchy
 update capability.
 
@@ -446,8 +520,21 @@ review, preflight, compilation, journalled scalar updates, independent
 read-back, before/after-write interruption recovery, repeat matching, and
 missing, ambiguous, incompatible and forged identity/scope update rejection.
 It covers both majors, local and remote modes, with and without an explicitly
-blank additional scope. This is controlled evidence, not live qualification
-or a latency claim. The
+blank additional scope. The populated-scope cases prove identical paths in
+different external scopes remain distinct, no provider or identity writes
+occur, the provider key scan is not repeated, and changed scope fails
+independent read-back. The
+[ordinary load-preparation route](../../../tests/integration/web/test_hierarchy_external_scope_load.py)
+rechecks these populated scopes and stages the shared compiled snapshot without
+opening a writer. These are controlled cases, not live qualification or a
+latency claim. The [mixed hierarchy regression](../../../tests/application/workspace/test_hierarchy_upsert_transfer.py)
+checks children of existing and newly created parents, an unrelated consumer,
+all existing identity and relationship preservation, interruption before and
+after both create and update calls, original-journal recovery and a freshly
+compiled repeat with zero creates. It covers both majors and local and remote
+modes with no external scope or a blank external scope. The same fixture
+checks that the existing source key scans and grouped destination-read calls
+are reused; it does not establish live latency or Windows performance. The
 [create-ancestor lookup tests](../../../tests/application/workspace/execution/test_create_ancestor_matches.py)
 check that an approved absent parent propagates absence without an invented
 numeric destination identifier and that unresolved or ambiguous unreviewed
@@ -1342,14 +1429,29 @@ rows retain their saved receipts and are never called verified by that report.
 It checks the uncertain create's External ID even when the business key is
 absent. An existing External ID with no matching key blocks the retry.
 
-`ExecutionService.resume_transfer` still requires a full recovery read-back,
+`ExecutionService.resume_transfer` requires a full recovery read-back,
 the current transfer preflight, exact staged snapshot, original destination-key
-binding, and matching read and write identity. Each path records the recovery
+binding, and matching read and write identity for ordinary recovery. When the
+original key is unavailable, **Check recovery key** validates and stores a
+replacement without granting write authority. The separately confirmed
+**Confirm and resume original transfer** form binds the actor and stored key
+to the signed check receipt. The [recovery composition](../../../src/impodo/web/composition/transfer_recovery_review.py)
+repeats the metadata and read-back checks and compares their stable contracts
+with that receipt. The [typed confirmation](../../../src/impodo/domain/execution/transfer_recovery.py)
+and [application admission](../../../src/impodo/application/workspace/execution/transfer_recovery_review.py)
+reject changed authority or outcomes before the shared execution service can resume.
+The journal transaction rechecks the exact old rows and control state and
+records the confirmed receipt and fresh recovery evidence. The original
+credential binding, snapshot, approval and journal identities remain unchanged.
+The replacement check is consumed when the worker is queued.
+Each path records the recovery
 report hash atomically before continuing the same journal. It retries only a
 create proven absent, an exact update whose reviewed fields still differ, or
 the frozen deferred fields of a created row. Both paths revalidate the target
 crosswalk before transport resumes. Transfer creates repeat their absence
 check and retain their original External IDs.
+The replacement-key browser regression is
+[`test_transfer_recovery_key_check_route.py`](../../../tests/integration/web/test_transfer_recovery_key_check_route.py).
 
 After a prepared-data continuation, normal final reconciliation reads every
 written row, including committed rows omitted from targeted recovery. Only a
@@ -1678,3 +1780,13 @@ fields and preservation of independent Odoo changes.
 [`tests/application/test_continuation_eligibility.py`](../../../tests/application/test_continuation_eligibility.py)
 checks that unsupported source construction and additional checks cannot be
 silently discarded when starting another working revision.
+
+### Archived multi-company destination preparation
+
+The [archive destination route](../../../src/impodo/web/routers/company_archive_destination.py)
+uses the same checked destination and company mapping controls for a
+receiver-owned accepted archive, with an explicit archive coordinator and
+no historical source key or SOURCE database binding. The
+[browser integration regression](../../../tests/integration/web/test_company_archive_destination_routes.py)
+checks exact archive/project ownership, persisted collective mappings and
+offline reopen. Record-write approval is separate from this preparation.

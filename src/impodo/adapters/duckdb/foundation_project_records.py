@@ -16,6 +16,7 @@ from impodo.domain.project.foundation import (
     require_revision,
     require_uuid,
 )
+from impodo.domain.serialization import content_hash
 from impodo.domain.shared.access import Actor
 
 from ...domain.project.models import (
@@ -24,6 +25,14 @@ from ...domain.project.models import (
     MigrationProjectSummary,
 )
 from .foundation_repository_mixin import FoundationRepositoryMixin
+from .project_evidence_fences import (
+    fence_project_evidence_mutation,
+    require_no_pending_project_deletion,
+)
+
+
+class _ProjectDeletionRecoveryRequired(MigrationConflictError):
+    """Do not release the deletion marker while its rollback is incomplete."""
 
 
 class FoundationProjectRecords(FoundationRepositoryMixin):
@@ -214,18 +223,36 @@ class FoundationProjectRecords(FoundationRepositoryMixin):
         project_id: str,
         *,
         expected_revision: int,
+        actor: Actor,
     ) -> MigrationProject:
         """Delete one Project root after staging every contained local directory."""
 
         project_id = require_uuid(project_id, "project_id")
         expected_revision = require_revision(expected_revision)
-        with self.database.connect(self.registry_path) as connection:
-            project = self.get_project(project_id)
+        deletion_id = str(uuid4())
+        with self._registry_transactions.transaction() as connection:
+            project = self._project_from_row(self._exact_row(
+                connection, table="migration_project", id_column="project_id",
+                identity=project_id, expected_kind="MIGRATION_PROJECT",
+            ))
             if project.optimistic_revision != expected_revision:
                 raise MigrationConflictError(
                     "The project changed in another request; reload before deleting"
                 )
             self._require_no_saved_odoo_versions(connection, project_id)
+            require_no_pending_project_deletion(connection, project_id)
+            # Archive imports and deletion reserve the exact same Project
+            # row before filesystem work. The durable pending marker stays
+            # visible throughout the multi-store deletion and rollback.
+            fence_project_evidence_mutation(connection, project_id)
+            detail = {"project_id": project_id, "expected_revision": expected_revision}
+            self._reserve_intent(
+                operation_id=deletion_id, project_id=project_id,
+                owner_kind="MIGRATION_PROJECT", owner_id=project_id,
+                kind=MigrationOperationKind.PROJECT_DELETE,
+                request_hash=content_hash(detail), expected_revision=expected_revision,
+                detail=detail, actor=actor, connection=connection,
+            )
             data_version_ids = self._project_owner_ids(
                 connection,
                 "data_version",
@@ -245,34 +272,41 @@ class FoundationProjectRecords(FoundationRepositoryMixin):
                 project_id,
             )
 
-        staged = self._stage_project_directories(
-            project_id,
-            data_version_ids=data_version_ids,
-            workspace_ids=workspace_ids,
-            recipe_ids=recipe_ids,
-        )
-        registry_deleted = False
+        staged: tuple[tuple[Path, Path], ...] = ()
         try:
+            staged = self._stage_project_directories(
+                project_id,
+                data_version_ids=data_version_ids,
+                workspace_ids=workspace_ids,
+                recipe_ids=recipe_ids,
+            )
             with self.database.connect(self.registry_path) as connection:
                 self._delete_project_registry_rows_safely(
                     connection,
                     project_id,
                     expected_revision=expected_revision,
+                    deletion_id=deletion_id,
                 )
-            registry_deleted = True
-        except BaseException:
+        except BaseException as error:
             self._restore_staged_directories(staged)
+            # A successfully restored project may be deleted or imported into
+            # again. If restoration itself cannot finish, leave the marker.
+            if not isinstance(error, _ProjectDeletionRecoveryRequired):
+                with self._registry_transactions.transaction() as connection:
+                    connection.execute(
+                        "DELETE FROM project_operation_intent WHERE operation_id = ? AND project_id = ? AND kind = 'PROJECT_DELETE' AND state = 'PENDING'",
+                        [deletion_id, project_id],
+                    )
             raise
 
-        if registry_deleted:
-            for _original, temporary in staged:
-                if temporary.is_dir():
-                    cleanup_path = temporary
-                    if os.name == "nt":
-                        cleanup_path = Path("\\\\?\\" + str(temporary.resolve()))
-                    shutil.rmtree(cleanup_path, ignore_errors=True)
-                elif temporary.exists():
-                    temporary.unlink()
+        for _original, temporary in staged:
+            if temporary.is_dir():
+                cleanup_path = temporary
+                if os.name == "nt":
+                    cleanup_path = Path("\\\\?\\" + str(temporary.resolve()))
+                shutil.rmtree(cleanup_path, ignore_errors=True)
+            elif temporary.exists():
+                temporary.unlink()
         return project
 
     @staticmethod
@@ -324,8 +358,13 @@ class FoundationProjectRecords(FoundationRepositoryMixin):
                 temporary = parent / f".{candidate.name}.deleting-{uuid4()}"
                 candidate.rename(temporary)
                 staged.append((candidate, temporary))
-        except Exception:
-            self._restore_staged_directories(tuple(staged))
+        except BaseException:
+            try:
+                self._restore_staged_directories(tuple(staged))
+            except BaseException as restore_error:
+                raise _ProjectDeletionRecoveryRequired(
+                    "Project deletion could not be completed safely"
+                ) from restore_error
             raise
         return tuple(staged)
 
@@ -334,7 +373,11 @@ class FoundationProjectRecords(FoundationRepositoryMixin):
         staged: tuple[tuple[Path, Path], ...],
     ) -> None:
         for original, temporary in reversed(staged):
-            if temporary.exists() and not original.exists():
+            if temporary.exists():
+                if original.exists():
+                    raise _ProjectDeletionRecoveryRequired(
+                        "Project deletion could not restore its original directory"
+                    )
                 temporary.rename(original)
 
     @classmethod
@@ -344,6 +387,7 @@ class FoundationProjectRecords(FoundationRepositoryMixin):
         project_id: str,
         *,
         expected_revision: int,
+        deletion_id: str,
     ) -> None:
         """Delete one Project in committed foreign-key layers with recovery."""
 
@@ -380,6 +424,10 @@ class FoundationProjectRecords(FoundationRepositoryMixin):
                         connection,
                         primary_keys=primary_keys,
                     )
+                    connection.execute(
+                        "DELETE FROM project_operation_intent WHERE project_id = ? AND operation_id = ? AND kind = 'PROJECT_DELETE' AND state = 'PENDING'",
+                        [project_id, deletion_id],
+                    )
                 else:
                     cls._delete_project_registry_layer(
                         connection,
@@ -399,7 +447,7 @@ class FoundationProjectRecords(FoundationRepositoryMixin):
                 connection.commit()
             except BaseException as restore_error:
                 connection.rollback()
-                raise MigrationConflictError(
+                raise _ProjectDeletionRecoveryRequired(
                     "Project deletion could not be completed safely"
                 ) from restore_error
             raise
@@ -409,8 +457,10 @@ class FoundationProjectRecords(FoundationRepositoryMixin):
         """Protect reusable source versions before project artifacts are staged."""
 
         retained = connection.execute(
-            "SELECT EXISTS(SELECT 1 FROM saved_odoo_data_version WHERE project_id = ?)",
-            [project_id],
+            """SELECT EXISTS(SELECT 1 FROM saved_odoo_data_version WHERE project_id = ?)
+                         OR EXISTS(SELECT 1 FROM project_operation_intent WHERE project_id = ?
+                           AND kind = 'COMPANY_ARCHIVE_IMPORT' AND state IN ('PENDING', 'COMMITTED'))""",
+            [project_id, project_id],
         ).fetchone()
         if retained is not None and bool(retained[0]):
             raise MigrationConflictError(
@@ -451,9 +501,15 @@ class FoundationProjectRecords(FoundationRepositoryMixin):
         recipe_ids = "SELECT recipe_id FROM recipe WHERE project_id = ?"
         plan_ids = "SELECT cutover_plan_id FROM cutover_plan WHERE project_id = ?"
         saved_ids = "SELECT saved_data_id FROM saved_odoo_data_definition WHERE project_id = ?"
+        group_ids = "SELECT group_id FROM company_transfer_group_identity WHERE project_id = ?"
         return {
+            "company_group_child_context": f"group_id IN ({group_ids})",
+            "company_group_child_provision": f"group_id IN ({group_ids})",
             "company_transfer_group_revision": "project_id = ?",
             "company_transfer_group": "project_id = ?",
+            "saved_odoo_cleanup_plan": "project_id = ?",
+            "saved_odoo_read_holder": "use_id IN (SELECT use_id FROM saved_odoo_version_use WHERE project_id = ?)",
+            "saved_odoo_version_use": "project_id = ?",
             "saved_odoo_version_retirement": "project_id = ?",
             "saved_odoo_capture_operation": "project_id = ?",
             "saved_odoo_restore_profile": "project_id = ?",
@@ -498,7 +554,7 @@ class FoundationProjectRecords(FoundationRepositoryMixin):
             "production_run_binding": "project_id = ?",
             "production_run_values": f"migration_run_id IN ({run_ids})",
             "correction_run_binding": "project_id = ?",
-            "project_operation_intent": "project_id = ?",
+            "project_operation_intent": "project_id = ? AND kind <> 'PROJECT_DELETE'",
             "migration_event": "project_id = ?",
         }
 

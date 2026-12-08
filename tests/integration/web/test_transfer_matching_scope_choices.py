@@ -18,7 +18,7 @@ from impodo.domain.odoo_relationship_scope import (
     OdooRelationshipScopeDecision,
 )
 from impodo.domain.odoo_source_scope import RelatedDataHandling
-from impodo.domain.workspace.contracts import SchemaField
+from impodo.domain.workspace.contracts import SchemaField, SchemaModel
 from impodo.domain.workspace.errors import WorkspaceError
 from impodo.domain.workspace.workbench import WorkspaceStateError
 from impodo.web.routers.destination_matching import _matching_rows, _parse_choices
@@ -32,6 +32,7 @@ from tests.application.workspace.test_destination_matching import (
     _source_schema,
     _workspace,
 )
+from tests.application.workspace.test_scoped_integer_odoo_transfer import _IntegerScope
 from tests.integration.web import (
     test_destination_matching_presenter as presenter_fixture,
 )
@@ -87,6 +88,40 @@ def _fixture(major, mode):
 
 
 class TransferMatchingScopeChoiceTests(unittest.TestCase):
+    def test_qualified_native_bom_sequence_recommendation_is_visible_for_ordinary_transfer(self):
+        for major in (19, 20):
+            for mode in ("LOCAL", "REMOTE"):
+                with self.subTest(major=major, mode=mode):
+                    fixture = _IntegerScope(major, mode)
+                    child, parent = fixture.schema.models
+                    child_dataset = replace(
+                        fixture.child,
+                        source=replace(fixture.child.source, model="mrp.bom.line"),
+                        columns=(replace(fixture.child.columns[0], source_name="sequence"), fixture.child.columns[1]),
+                    )
+                    parent_dataset = replace(fixture.parent, source=replace(fixture.parent.source, model="mrp.bom"))
+                    selection = replace(fixture.selection, datasets=(child_dataset, parent_dataset))
+                    schema = replace(fixture.schema, models=(
+                        replace(child, name="mrp.bom.line", fields=(
+                            replace(child.fields[0], name="sequence", label="Sequence"),
+                            child.fields[1],
+                            replace(child.fields[2], name="bom_id", relation="mrp.bom"),
+                        )),
+                        replace(parent, name="mrp.bom"),
+                    ))
+                    rows = _matching_rows(fixture.workspace, selection, schema)
+                    self.assertEqual(rows[0]["selected_keys"], ("product-code",))
+                    self.assertEqual(rows[0]["selected_scopes"], ("bom_id",))
+                    self.assertTrue(rows[0]["direct_integer_key_available"])
+                    self.assertIn("sequence", {item["field_name"] for item in rows[0]["primary_candidates"]})
+                    unqualified = replace(schema, models=(
+                        replace(schema.models[0], fields=(replace(schema.models[0].fields[0], stored=None), *schema.models[0].fields[1:])),
+                        schema.models[1],
+                    ))
+                    rows = _matching_rows(fixture.workspace, selection, unqualified)
+                    self.assertFalse(rows[0]["direct_integer_key_available"])
+                    self.assertNotIn("sequence", {item["field_name"] for item in rows[0]["primary_candidates"]})
+
     def test_post_parser_retains_one_scope_and_rejects_unknown_table_or_repetition(
         self,
     ):
@@ -197,9 +232,21 @@ class TransferMatchingScopeChoiceTests(unittest.TestCase):
             "key_rows": [
                 {
                     "model": "x.line",
+                    "label": "Line",
+                    "_identity_version": "20.0",
+                    "_identity_model": SchemaModel(
+                        name="x.line", label="Line",
+                        fields=(
+                            SchemaField("code", "Code", "char", True, False, None, None, (),
+                                        stored=True, searchable=True, company_dependent=False),
+                            SchemaField("parent_id", "Parent", "many2one", True, False,
+                                        "x.parent", None, (), stored=True, searchable=True,
+                                        company_dependent=False),
+                        ),
+                    ),
                     "selected": ("code",),
-                    "fields": ({"name": "code"},),
-                    "scope_fields": ({"name": "parent_id"},),
+                    "fields": ({"name": "code", "label": "Code"},),
+                    "scope_fields": ({"name": "parent_id", "label": "Parent"},),
                     "identity_alias_prefix": "identity_alias__x.line",
                     "identity_alias_rows": (
                         {"index": 0, "source_value": "", "target_value": ""},

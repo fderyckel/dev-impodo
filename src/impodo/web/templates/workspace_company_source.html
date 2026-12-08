@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}Choose source companies · {{ project_name }} · Impodo{% endblock %}
+{% block content %}
+  <div class="page-heading">
+    <div>
+      <p class="eyebrow">Source data · Download and freeze</p>
+      <h1>Source companies</h1>
+      <p>{{ project_name }}</p>
+    </div>
+  </div>
+  <section class="form-card" aria-labelledby="group-source-title">
+    {% if review %}
+      <h2 id="group-source-title">Choose the companies to transfer</h2>
+      {% if review.access.companies|length > 1 %}
+        <form method="post" action="{{ source_href }}/capture" data-single-submit>
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="review_token" value="{{ review_token }}">
+          <fieldset>
+            <legend>Select at least two companies</legend>
+            {% for entry in review.access.companies %}
+              <label class="checkbox"><input type="checkbox" name="company" value="{{ loop.index }}"> {{ entry.company.name }}</label>
+            {% endfor %}
+          </fieldset>
+          <div class="actions">
+            <a class="button navigation" href="/workspaces/{{ workspace_id }}/sources">Single-company capture</a>
+            <button class="button action" data-next-step="100" type="submit">Download and freeze selected companies</button>
+          </div>
+        </form>
+      {% else %}
+        <p>Only one company is available to the checked source key.</p>
+        <a class="button action" href="/workspaces/{{ workspace_id }}/sources">Continue with single-company capture</a>
+      {% endif %}
+    {% elif group_status and group_status.scope %}
+      <h2 id="group-source-title">Selected companies</h2>
+      <ul>{% for entry in group_status.scope.choice.selected.companies %}<li>{{ entry.company.name }}</li>{% endfor %}</ul>
+      <p>{{ group_status.scope.authoring.models|length }} reviewed record types · {{ group_status.scope.choice.selected.companies|length }} companies</p>
+      <form method="post" action="{{ source_href }}/resume" data-single-submit>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="package_revision" value="{{ group_status.package.revision }}">
+        {% if not group_status.package.datasets and not group_status.credential_matches %}
+          <label for="group-source-key">Source read-only Odoo key</label>
+          <input id="group-source-key" type="password" name="read_api_key" autocomplete="off">
+          <small>Enter a replacement key or leave it blank to recheck the saved key.</small>
+          <label for="group-source-key-storage">Keep a new key</label>
+          <select name="remember_read_api_key" id="group-source-key-storage"><option value="1">On this computer</option><option value="0">Until Impodo closes</option></select>
+        {% else %}
+          <input type="hidden" name="read_api_key" value="">
+          <input type="hidden" name="remember_read_api_key" value="0">
+        {% endif %}
+        <div class="actions">
+          <a class="button navigation" href="/projects/{{ project_id }}">Back to project</a>
+          <button class="button action" data-next-step="100" type="submit">{% if group_status.package.datasets %}Finish freezing verified source{% elif group_status.credential_matches %}Resume capture{% else %}Recheck key and resume capture{% endif %}</button>
+        </div>
+      </form>
+    {% else %}
+      <h2 id="group-source-title">Review source plans</h2>
+      <a class="button action" href="/workspaces/{{ workspace_id }}/sources">Return to source data</a>
+    {% endif %}
+    <details class="technical-details"><summary>Checks and safety</summary><p>The selected source plans and company choice become protected evidence. Impodo reads the source in bounded pages and verifies that the complete capture has not changed before freezing it. No Odoo records are written.</p></details>
+  </section>
+{% endblock %}

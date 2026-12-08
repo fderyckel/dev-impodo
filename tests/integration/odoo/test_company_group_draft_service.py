@@ -12,9 +12,6 @@ from uuid import uuid4
 from impodo.adapters.duckdb.company_transfer_group_repository import (
     DuckDbCompanyTransferGroupRepository,
 )
-from impodo.adapters.duckdb.migration_foundation_database import (
-    MigrationFoundationDatabase,
-)
 from impodo.adapters.duckdb.migration_foundation_repository import (
     MigrationFoundationRepository,
 )
@@ -154,6 +151,10 @@ class CompanyGroupDraftServiceTests(unittest.TestCase):
                     first.revision.request.review_hash, checked.review.content_hash
                 )
                 self.assertEqual(first.revision.request.totals.blocked, 1)
+                self.assertEqual(
+                    first.revision.request.ownership_hash,
+                    checked.ownership.content_hash,
+                )
                 self.assertEqual(first.revision.to_dict()["state"], "DRAFT")
                 self.assertEqual(first.manifest.row_count, 1)
                 ((dataset_id, (decision,)),) = checked.review.models
@@ -180,10 +181,12 @@ class CompanyGroupDraftServiceTests(unittest.TestCase):
                     second.revision.request.review_hash,
                     first.revision.request.review_hash,
                 )
-                # Reopen actual registry and encrypted evidence owners, then
-                # recover the historical receipt and today's exact draft.
+                # New repository and evidence owners reopen actual persisted
+                # bytes, without any retained database connection. The shared
+                # capture fixture also owns extra trial paths; do not rerun the
+                # production root-layout admission against that fixture root.
                 reopened_foundation = MigrationFoundationRepository(
-                    MigrationFoundationDatabase(fixture.foundation.database.root)
+                    fixture.foundation.database
                 )
                 reopened_evidence = ProtectedProjectEvidenceStore(
                     fixture.foundation.database.root,

@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
 from fastapi.responses import HTMLResponse
+from starlette.datastructures import FormData
 
 from impodo.adapters.protected_destination_create_fields import (
     ProtectedDestinationCreateFieldStore,
@@ -27,7 +28,12 @@ from impodo.domain.shared.access import (
 )
 from impodo.domain.workspace.errors import WorkspaceError
 from impodo.domain.workspace.workbench import WorkspaceStateService
-from impodo.web.presenters.identity_alias_forms import identity_alias_form_rows
+from impodo.web.presenters.identity_alias_forms import (
+    identity_alias_drafts_present,
+    identity_alias_form_drafts,
+    identity_alias_form_rows,
+    parse_identity_alias_drafts,
+)
 from impodo.web.routers.destination_matching import build_destination_matching_router
 from tests.application.workspace.test_aliased_odoo_transfer import (
     AliasedTransferFixture,
@@ -193,6 +199,28 @@ class DestinationIdentityAliasRouteTests(unittest.TestCase):
                 self.assertIn("restore their reviewed field order", rejected.body.decode())
                 self.assertEqual(len(fixture.calls), calls_before)
                 self.assertEqual(repository.workspace.destination_match_plan, saved)
+
+    def test_incomplete_composite_draft_preserves_components_without_rule_authority(self):
+        keys = ("uom-name", "region-key")
+        form = FormData([
+            ("alias_key_fields", canonical_json(keys)),
+            ("alias_source_0_0", "Shared name"),
+            ("alias_source_0_1", "Source A"),
+            ("alias_target_0_0", "Different name"),
+            ("alias_target_0_1", ""),
+        ])
+        drafts = identity_alias_form_drafts(
+            form, prefix="alias", slots=2, key_fields=keys,
+        )
+        self.assertTrue(identity_alias_drafts_present(drafts, key_fields=keys))
+        rows = identity_alias_form_rows(drafts=drafts, key_fields=keys)
+        self.assertEqual(rows[0]["components"], (
+            {"index": 0, "source_value": "Shared name", "target_value": "Different name"},
+            {"index": 1, "source_value": "Source A", "target_value": ""},
+        ))
+        self.assertFalse(identity_alias_drafts_present(drafts[1:], key_fields=keys))
+        with self.assertRaisesRegex(ValueError, "every reference key component"):
+            parse_identity_alias_drafts(drafts, key_fields=keys)
 
     def test_new_mapping_is_checked_and_encrypted_for_both_majors_and_modes(self):
         for major in (19, 20):

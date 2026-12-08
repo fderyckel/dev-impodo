@@ -38,7 +38,10 @@ from .odoo_source_policy import (
     capture_field_names_fit_request,
     odoo_source_policy_from_hash,
 )
-from .odoo_source_scope import is_writable_related_many2one
+from .odoo_source_scope import (
+    capture_relationship_role_override,
+    is_writable_related_many2one,
+)
 from .serialization import canonical_json
 
 CaptureScalar = bool | int | float | str | date | datetime | None
@@ -716,27 +719,16 @@ def plan_odoo_source_capture(
     )
 
     def relationship_is_allowed(field: SchemaField) -> bool:
-        if (
-            schema_model.name in leaf_models
-            and selection.capture_role is OdooCaptureRole.LINKED_ONLY
-            and field.name in identity_scope_fields
-        ):
-            # A relationship-scoped business key is part of the leaf's
-            # identity evidence, not optional graph expansion. Keep it even
-            # when the ordinary reviewed-edge allow-list is otherwise closed.
-            return True
-        if (
-            schema_model.name in reference_models
-            and selection.capture_role is OdooCaptureRole.LINKED_ONLY
-        ):
-            return False
-        if (
-            schema_model.name in preserve_leaf_models
-            and selection.capture_role is OdooCaptureRole.LINKED_ONLY
-            and not field.required
-            and field.name not in identity_scope_fields
-        ):
-            return False
+        override = capture_relationship_role_override(
+            field,
+            linked_only=selection.capture_role is OdooCaptureRole.LINKED_ONLY,
+            reference_only=schema_model.name in reference_models,
+            leaf=schema_model.name in leaf_models,
+            minimum_create_leaf=schema_model.name in preserve_leaf_models,
+            identity_scope=field.name in identity_scope_fields,
+        )
+        if override is not None:
+            return override
         if allowed_relationships is None:
             return True
         return bool(

@@ -4,7 +4,11 @@
     <ul>
       {% for item in saved_data_overview.sets %}
         <li>
-          <a href="/projects/{{ project.project_id }}/saved-odoo-data?selected={{ item.saved_data_id }}">{{ item.label }}</a>
+          {% if item.company_set_count is not none %}
+            <a href="/projects/{{ project.project_id }}/saved-odoo-data?group={{ item.saved_data_id }}">{{ item.label }}</a> · {{ item.company_set_count }} companies · Retained group evidence
+          {% else %}
+            <a href="/projects/{{ project.project_id }}/saved-odoo-data?selected={{ item.saved_data_id }}">{{ item.label }}</a>
+          {% endif %}
           {% if item.latest_version %}
             · Version {{ item.latest_version }} · Captured {{ item.captured_at.strftime('%d %b %Y %H:%M %Z') }}
           {% else %}

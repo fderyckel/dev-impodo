@@ -5,9 +5,16 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from typing import TYPE_CHECKING, Protocol
 
 from impodo.application.data_version.company_acceptance_receipt import (
+    CompanyArchiveSourceAcceptanceReceipt,
+    CompanyCaptureAcceptanceReceipt,
     CompanySourceAcceptanceReceipt,
+    decode_company_capture_acceptance,
+)
+from impodo.application.data_version.company_archive_coordinator import (
+    CompanyArchiveRestoreCoordinator,
 )
 from impodo.application.data_version.company_group_review_service import (
     CompanyGroupReviewTotals,
@@ -18,9 +25,16 @@ from impodo.domain.project.foundation import (
     require_hash,
     require_revision,
     require_uuid,
+    required_text,
 )
 from impodo.domain.serialization import canonical_json, content_hash
 from impodo.domain.shared.access import ActorIdentity
+
+if TYPE_CHECKING:
+    from impodo.application.data_version.company_destination_admission import (
+        CompanyDestinationDiscoveryAdmission,
+        CompanyDestinationMatchingAdmission,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +78,89 @@ class CompanyGroupDraftAuthority:
             )
 
 
+    @classmethod
+    def from_admission(
+        cls, admitted: CompanyDestinationMatchingAdmission | CompanyDestinationDiscoveryAdmission, *, odoo_major: int
+    ) -> CompanyGroupDraftAuthority:
+        """Bind the same verified authority in every group-owned local command."""
+        workspace = admitted.workspace
+        return cls(
+            destination_binding_hash=admitted.binding.content_hash,
+            destination_scope_hash=admitted.binding.scope_hash,
+            destination_generation_hash=admitted.binding.generation_hash,
+            destination_target_hash=workspace.destination_verified_target_hash,
+            destination_read_principal_hash=workspace.destination_verified_read_principal_hash,
+            destination_credential_binding_hash=admitted.credential.binding_hash,
+            destination_workspace_revision=workspace.revision,
+            odoo_major=odoo_major,
+        )
+
+
+def require_group_source_authority(
+    owner: CompanyGroupDraftOwner, authority: CompanyGroupDraftAuthority,
+    acceptance: CompanyCaptureAcceptanceReceipt,
+    archive_coordinator: CompanyArchiveRestoreCoordinator | None,
+    archive_destination_organization_id: str | None,
+    archive_historical_database_scope_hash: str | None,
+) -> None:
+    """Check the same typed source owner for mapping and immutable row DRAFT."""
+    if owner.project_id != acceptance.project_id or owner.data_version_id != acceptance.data_version_id:
+        raise MigrationFoundationError("Company group source owner is invalid")
+    if isinstance(acceptance, CompanyArchiveSourceAcceptanceReceipt):
+        if (
+            archive_coordinator is None or archive_coordinator.acceptance != acceptance
+            or owner.source_workspace_id != archive_coordinator.workspace_id
+            or owner.destination_workspace_id != archive_coordinator.workspace_id
+            or archive_destination_organization_id is None
+            or required_text(archive_destination_organization_id, "organization_id", maximum=200)
+                != archive_destination_organization_id
+            or archive_historical_database_scope_hash is None
+            or authority.destination_scope_hash == archive_historical_database_scope_hash
+        ):
+            raise MigrationFoundationError("Archive company group source authority is invalid")
+        require_hash(archive_historical_database_scope_hash, "historical_database_scope_hash")
+    elif (
+        owner.source_workspace_id != acceptance.source_workspace_id
+        or authority.destination_scope_hash == acceptance.database_scope_hash
+        or archive_coordinator is not None
+        or archive_destination_organization_id is not None
+        or archive_historical_database_scope_hash is not None
+    ):
+        raise MigrationFoundationError("Company group source authority is invalid")
+
+
+def group_destination_organization_id(
+    acceptance: CompanyCaptureAcceptanceReceipt, archive_destination_organization_id: str | None,
+) -> str:
+    if isinstance(acceptance, CompanySourceAcceptanceReceipt):
+        return acceptance.organization_id
+    if archive_destination_organization_id is None:
+        raise MigrationFoundationError("Archive destination organization is missing")
+    return archive_destination_organization_id
+
+
+class CompanyGroupControlRequest(Protocol):
+    """The exact source receipt, owner and destination authority shared by group CAS."""
+
+    @property
+    def owner(self) -> CompanyGroupDraftOwner: ...
+
+    @property
+    def acceptance(self) -> CompanyCaptureAcceptanceReceipt: ...
+
+    @property
+    def source_archive_coordinator(self) -> CompanyArchiveRestoreCoordinator | None: ...
+
+    @property
+    def destination_organization_id(self) -> str: ...
+
+    @property
+    def historical_database_scope_hash(self) -> str: ...
+
+    @property
+    def authority(self) -> CompanyGroupDraftAuthority: ...
+
+
 @dataclass(frozen=True, slots=True)
 class CompanyGroupDraftRequest:
     """One exact checked draft publication request; no native operation is authorized."""
@@ -71,7 +168,7 @@ class CompanyGroupDraftRequest:
     owner: CompanyGroupDraftOwner
     operation_id: str
     expected_revision: int | None
-    acceptance: CompanySourceAcceptanceReceipt
+    acceptance: CompanyCaptureAcceptanceReceipt
     projection_hash: str
     mapping_hash: str
     review_hash: str
@@ -80,6 +177,10 @@ class CompanyGroupDraftRequest:
     context_plan_hashes: tuple[tuple[str, str], ...]
     authority: CompanyGroupDraftAuthority
     totals: CompanyGroupReviewTotals
+    mapping_selection_receipt_hash: str | None = None
+    archive_coordinator: CompanyArchiveRestoreCoordinator | None = None
+    archive_destination_organization_id: str | None = None
+    archive_historical_database_scope_hash: str | None = None
 
     def __post_init__(self) -> None:
         require_uuid(self.operation_id, "operation_id")
@@ -93,6 +194,8 @@ class CompanyGroupDraftRequest:
             self.ownership_hash,
         ):
             require_hash(value, "company_group_draft_evidence_hash")
+        if self.mapping_selection_receipt_hash is not None:
+            require_hash(self.mapping_selection_receipt_hash, "company_mapping_selection_receipt_hash")
         contexts = set()
         for context_hash, plan_hash in self.context_plan_hashes:
             require_hash(context_hash, "company_context_hash")
@@ -103,11 +206,7 @@ class CompanyGroupDraftRequest:
                 )
             contexts.add(context_hash)
         if not contexts or (
-            self.owner.project_id != self.acceptance.project_id
-            or self.owner.data_version_id != self.acceptance.data_version_id
-            or self.owner.source_workspace_id != self.acceptance.source_workspace_id
-            or self.authority.destination_scope_hash
-            == self.acceptance.database_scope_hash
+            (self.archive_coordinator is not None and self.mapping_selection_receipt_hash is None)
             or any(
                 type(value) is not int or value < 0
                 for value in asdict(self.totals).values()
@@ -116,6 +215,27 @@ class CompanyGroupDraftRequest:
             raise MigrationFoundationError(
                 "Company group draft authority or totals are invalid"
             )
+
+        require_group_source_authority(
+            self.owner, self.authority, self.acceptance, self.archive_coordinator,
+            self.archive_destination_organization_id, self.archive_historical_database_scope_hash,
+        )
+
+    @property
+    def source_archive_coordinator(self) -> CompanyArchiveRestoreCoordinator | None:
+        return self.archive_coordinator
+
+    @property
+    def destination_organization_id(self) -> str:
+        return group_destination_organization_id(self.acceptance, self.archive_destination_organization_id)
+
+    @property
+    def historical_database_scope_hash(self) -> str:
+        if isinstance(self.acceptance, CompanySourceAcceptanceReceipt):
+            return self.acceptance.database_scope_hash
+        if self.archive_historical_database_scope_hash is None:
+            raise MigrationFoundationError("Archive source database history is missing")
+        return self.archive_historical_database_scope_hash
 
     @property
     def revision(self) -> int:
@@ -134,14 +254,15 @@ class CompanyGroupDraftRequest:
 
     def to_dict(self) -> dict[str, object]:
         """Encode local control facts only, without private record/company IDs."""
-        return {
-            "contract_version": 1,
+        result: dict[str, object] = {
+            "contract_version": 2,
             "owner": asdict(self.owner),
             "operation_id": self.operation_id,
             "expected_revision": self.expected_revision,
             "acceptance": self.acceptance.to_dict(),
             "projection_hash": self.projection_hash,
             "mapping_hash": self.mapping_hash,
+            "mapping_selection_receipt_hash": self.mapping_selection_receipt_hash,
             "review_hash": self.review_hash,
             "order_hash": self.order_hash,
             "ownership_hash": self.ownership_hash,
@@ -149,6 +270,14 @@ class CompanyGroupDraftRequest:
             "authority": asdict(self.authority),
             "totals": asdict(self.totals),
         }
+        if self.archive_coordinator is not None:
+            result.update({
+                "contract_version": 3, "origin": "ENCRYPTED_ARCHIVE",
+                "archive_coordinator": self.archive_coordinator.to_dict(),
+                "archive_destination_organization_id": self.archive_destination_organization_id,
+                "archive_historical_database_scope_hash": self.archive_historical_database_scope_hash,
+            })
+        return result
 
     @classmethod
     def from_dict(cls, value: object) -> CompanyGroupDraftRequest:
@@ -159,11 +288,10 @@ class CompanyGroupDraftRequest:
                 owner=CompanyGroupDraftOwner(**_mapping(payload["owner"])),
                 operation_id=payload["operation_id"],
                 expected_revision=payload["expected_revision"],
-                acceptance=CompanySourceAcceptanceReceipt.from_dict(
-                    payload["acceptance"]
-                ),
+                acceptance=decode_company_capture_acceptance(payload["acceptance"]),
                 projection_hash=payload["projection_hash"],
                 mapping_hash=payload["mapping_hash"],
+                mapping_selection_receipt_hash=payload["mapping_selection_receipt_hash"],
                 review_hash=payload["review_hash"],
                 order_hash=payload["order_hash"],
                 ownership_hash=payload["ownership_hash"],
@@ -172,6 +300,10 @@ class CompanyGroupDraftRequest:
                 ),
                 authority=CompanyGroupDraftAuthority(**_mapping(payload["authority"])),
                 totals=CompanyGroupReviewTotals(**_mapping(payload["totals"])),
+                archive_coordinator=CompanyArchiveRestoreCoordinator.from_dict(payload["archive_coordinator"])
+                    if payload.get("origin") == "ENCRYPTED_ARCHIVE" else None,
+                archive_destination_organization_id=payload.get("archive_destination_organization_id"),
+                archive_historical_database_scope_hash=payload.get("archive_historical_database_scope_hash"),
             )
             if canonical_json(request.to_dict()) != canonical_json(payload):
                 raise ValueError("shape")

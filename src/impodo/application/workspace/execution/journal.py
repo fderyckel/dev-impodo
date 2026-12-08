@@ -23,6 +23,7 @@ from impodo.domain.execution.odoo_write import (
     OdooWriteRejected,
 )
 from impodo.domain.execution.operator_errors import OperatorErrorRepository
+from impodo.domain.execution.transfer_recovery import TransferRecoveryConfirmation
 from impodo.domain.execution.write_diagnostics import (
     OdooWriteDiagnostic,
     WriteFailureCode,
@@ -86,6 +87,8 @@ class ExecutionJournalRepository(Protocol):
         rows: Sequence[ExecutionRowAttempt],
         *,
         actor: Actor,
+        expected_run: ExecutionRun | None = None,
+        replacement_confirmation: TransferRecoveryConfirmation | None = None,
     ) -> None:
         """Persist read-back recovery outcomes before an interrupted run resumes."""
         ...

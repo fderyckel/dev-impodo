@@ -28,6 +28,7 @@ from impodo.domain.execution.models import (
     ExecutionRun,
     ExecutionRunStatus,
 )
+from impodo.domain.execution.transfer_recovery import TransferRecoveryConfirmation
 from impodo.domain.execution_snapshot import ExecutionSnapshot
 from impodo.domain.reconciliation import ReconciliationRun
 from impodo.domain.reconciliation_detail import ReconciliationDetailManifest
@@ -160,7 +161,11 @@ class ScenarioExecutionJournal:
         rows: Sequence[ExecutionRowAttempt],
         *,
         actor: Actor,
+        expected_run: ExecutionRun | None = None,
+        replacement_confirmation: TransferRecoveryConfirmation | None = None,
     ) -> None:
+        if expected_run is not None or replacement_confirmation is not None:
+            raise WorkspaceError("Replacement-key recovery requires the durable transfer journal")
         del actor
         self.record_outcomes(workspace_id, run_id, rows)
 

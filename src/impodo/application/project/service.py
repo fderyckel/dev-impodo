@@ -110,6 +110,7 @@ class MigrationProjectService:
         return self.repository.delete_project(
             project_id,
             expected_revision=require_revision(expected_revision),
+            actor=actor,
         )
 
     def rename(

@@ -33,9 +33,13 @@ from impodo.domain.workspace.transfer_identity_aliases import (
 
 DESTINATION_MATCH_CONTRACT_VERSION = 18
 DESTINATION_HIERARCHY_UPDATE_HANDLING = "update_existing_hierarchy"
-DESTINATION_HANDLINGS = frozenset(
-    {"transfer", "reuse_or_create", "reuse_only", "reference_only", DESTINATION_HIERARCHY_UPDATE_HANDLING}
+DESTINATION_HIERARCHY_UPSERT_HANDLING = "update_or_create_hierarchy"
+DESTINATION_HIERARCHY_UPDATE_HANDLINGS = frozenset(
+    {DESTINATION_HIERARCHY_UPDATE_HANDLING, DESTINATION_HIERARCHY_UPSERT_HANDLING}
 )
+DESTINATION_HANDLINGS = frozenset(
+    {"transfer", "reuse_or_create", "reuse_only", "reference_only"}
+) | DESTINATION_HIERARCHY_UPDATE_HANDLINGS
 DESTINATION_NO_WRITE_HANDLINGS = frozenset(
     {"reuse_only", "reference_only"}
 )
@@ -75,7 +79,7 @@ def resolver_origin_for_destination_handling(
 
     if destination_handling not in DESTINATION_HANDLINGS:
         raise ValueError("Destination handling is invalid")
-    if destination_handling in {"transfer", "reuse_or_create"}:
+    if destination_handling in {"transfer", "reuse_or_create", DESTINATION_HIERARCHY_UPSERT_HANDLING}:
         return ResolverOrigin.TARGET_THEN_DATASET
     return ResolverOrigin.TARGET_CATALOG
 
@@ -645,8 +649,8 @@ class DestinationModelMatch:
             raise TypeError("Destination workflow requirement is invalid")
         if self.destination_handling not in DESTINATION_HANDLINGS:
             raise ValueError("Destination handling is invalid")
-        if self.destination_handling == DESTINATION_HIERARCHY_UPDATE_HANDLING and not self.hierarchical_identity:
-            raise ValueError("The existing hierarchy update policy requires a hierarchy identity")
+        if self.destination_handling in DESTINATION_HIERARCHY_UPDATE_HANDLINGS and not self.hierarchical_identity:
+            raise ValueError("The hierarchy update policy requires a hierarchy identity")
         if self.hierarchical_identity and (
             self.destination_handling == "transfer"
             or self.row_inclusion.mode is not RowInclusionMode.ALL_ROWS
@@ -732,6 +736,21 @@ class DestinationModelMatch:
             or not (self.compatible_fields or self.missing_fields or self.incompatible_fields)
         ):
             raise ValueError("Hierarchy updates require existing identities and non-identity scalar fields")
+        if self.hierarchy_update_or_create and (
+            not (
+                set(self.compatible_fields + self.missing_fields + self.incompatible_fields)
+                - {*self.key_fields, *self.scope_fields, *self.minimum_create_relationship_fields}
+            )
+            or (not self.destination_create_key_count and (
+                self.minimum_create_fields
+                or self.minimum_create_relationship_fields
+                or self.unresolved_create_fields
+                or {*self.key_fields, *self.scope_fields}.intersection(
+                    (*self.compatible_fields, *self.missing_fields, *self.incompatible_fields)
+                )
+            ))
+        ):
+            raise ValueError("Hierarchy upserts require reviewed non-identity scalar fields")
         if not set(self.minimum_create_fields).issubset(
             set(self.compatible_fields)
             | set(self.missing_fields)
@@ -777,6 +796,18 @@ class DestinationModelMatch:
         """An explicitly selected existing-only scalar update of a hierarchy."""
 
         return self.hierarchical_identity and self.destination_handling == DESTINATION_HIERARCHY_UPDATE_HANDLING
+
+    @property
+    def hierarchy_update_or_create(self) -> bool:
+        """An ordinary hierarchy may update scalars and create missing identities."""
+
+        return self.hierarchical_identity and self.destination_handling == DESTINATION_HIERARCHY_UPSERT_HANDLING
+
+    @property
+    def hierarchy_updates(self) -> bool:
+        """Both explicit hierarchies that permit updates preserve existing identity."""
+
+        return self.hierarchy_update_only or self.hierarchy_update_or_create
 
     @property
     def omitted_source_row_numbers(self) -> tuple[int, ...]:

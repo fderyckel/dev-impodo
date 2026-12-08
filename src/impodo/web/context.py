@@ -26,6 +26,7 @@ from impodo.application.destination_matching_service import (
     DestinationCreateFieldStore,
 )
 from impodo.application.odoo_database_binding_service import OdooDatabaseBindingService
+from impodo.application.odoo_saved_archive_use import SavedOdooReadUseRecoveryService
 from impodo.application.odoo_saved_data_archive import OdooSavedDataArchiveService
 from impodo.application.odoo_saved_data_comparison import (
     SavedOdooVersionComparisonService,
@@ -76,6 +77,7 @@ from impodo.domain.workspace.workbench import (
     WorkspaceStateError,
     WorkspaceStateService,
 )
+from impodo.web.company_group_review_jobs import CompanyGroupReviewJobManager
 
 from ..application.browser_queries import BrowserQueryService
 from ..application.correction_workflow import CorrectionWorkflowService
@@ -141,9 +143,14 @@ from .request_identity import RequestIdentityResolver
 if TYPE_CHECKING:
     from impodo.adapters.odoo.local_reader import LocalOdooMetadataReader
     from impodo.adapters.odoo.local_stack import LocalStackService
+    from impodo.application.odoo_saved_company_archive import (
+        OdooSavedCompanyArchiveService,
+    )
     from impodo.domain.execution.models import ExecutionRowAttempt
     from impodo.domain.execution.operator_errors import OperatorErrorReceipt
 
+    from .composition.company_group_matching import CompanyTransferGroupRuntime
+    from .composition.company_source_capture import CompanySourceCaptureRuntime
     from .diagnostic_settings import DiagnosticSettingsSnapshot
 
 ConnectionTester = Callable[[WorkspaceState, str], TargetFingerprint]
@@ -352,9 +359,14 @@ class WebContext:
     local_target: LocalTargetRuntime | None
     odoo_connection_tests: OdooConnectionTestService
     remote_connections: RemoteConnectionStatusService
+    company_source_capture: CompanySourceCaptureRuntime | None = None
+    company_transfer_group: CompanyTransferGroupRuntime | None = None
+    company_group_review_jobs: CompanyGroupReviewJobManager | None = None
     saved_odoo_data: SavedOdooDataService | None = None
     saved_odoo_jobs: SavedOdooDataJobManager | None = None
     saved_odoo_archive: OdooSavedDataArchiveService | None = None
+    saved_odoo_company_archive: OdooSavedCompanyArchiveService | None = None
+    saved_odoo_read_use_recovery: SavedOdooReadUseRecoveryService | None = None
     saved_odoo_version_comparison: SavedOdooVersionComparisonService | None = None
     preflight_read_workers: int = 1
 

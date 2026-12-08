@@ -8,7 +8,10 @@ from datetime import datetime
 import duckdb
 
 from impodo.application.data_version.company_acceptance_receipt import (
+    CompanyArchiveSourceAcceptanceReceipt,
+    CompanyCaptureAcceptanceReceipt,
     CompanySourceAcceptanceReceipt,
+    decode_company_capture_acceptance,
 )
 from impodo.application.data_version.source_packages import (
     DataVersionSourcePackage,
@@ -26,6 +29,7 @@ from impodo.domain.project.foundation import (
     MigrationOperationKind,
     MigrationOperationReplayError,
     MigrationOperationState,
+    require_uuid,
     utc_now,
 )
 from impodo.domain.shared.access import Actor
@@ -42,11 +46,51 @@ from .odoo_database_binding_repository import DuckDbOdooDatabaseBindingRepositor
 class FoundationCompanyAcceptanceCommands(FoundationRepositoryMixin):
     """Own the company acceptance admission; reuse the existing freeze journal."""
 
+    def accepted_company_source_workspaces(self, project_id: str) -> dict[str, str]:
+        """Project only committed group-source owners from the value-free registry.
+
+        The result selects a navigation destination, never grants access to the
+        source package or proves current Odoo authority. The group entrypoint
+        separately authenticates the frozen acceptance before reading evidence.
+        """
+        project_id = require_uuid(project_id, "project_id")
+        with self.database.connect(self.registry_path) as connection:
+            rows = self._rows(connection, """
+                SELECT i.*, d.source_package_hash AS current_package_hash,
+                       d.optimistic_revision AS current_data_revision,
+                       d.frozen_at AS current_frozen_at,
+                       w.workspace_id AS accepted_workspace_id
+                  FROM project_operation_intent i
+                  JOIN data_version d ON d.data_version_id = i.owner_id
+                  JOIN migration_workspace w
+                    ON w.workspace_id = json_extract_string(i.detail_json, '$.company_acceptance.source_workspace_id')
+                   AND w.data_version_id = d.data_version_id
+                 WHERE i.project_id = ? AND d.project_id = ? AND w.project_id = ?
+                   AND i.owner_kind = 'DATA_VERSION' AND i.kind = 'DATA_VERSION_FREEZE'
+                   AND i.state = 'COMMITTED' AND i.stage = 'SOURCE_PACKAGE_FROZEN'
+                   AND i.last_error = '' AND d.state = 'FROZEN'
+            """, [project_id, project_id, project_id])
+        result: dict[str, str] = {}
+        for row in rows:
+            intent = self._intent_from_row(row)
+            receipt = CompanySourceAcceptanceReceipt.from_dict(intent.detail.get("company_acceptance"))
+            if (
+                receipt.project_id != project_id
+                or receipt.package_hash != row["current_package_hash"]
+                or receipt.expected_data_version_revision + 1 != row["current_data_revision"]
+                or receipt.require_intent(intent) != datetime.fromisoformat(str(row["current_frozen_at"]))
+                or receipt.source_workspace_id != row["accepted_workspace_id"]
+                or receipt.data_version_id in result
+            ):
+                raise MigrationConflictError("The accepted company source navigation evidence changed")
+            result[receipt.data_version_id] = receipt.source_workspace_id
+        return result
+
     def freeze_company_source_package(
         self,
         data_version_id: str,
         *,
-        receipt: CompanySourceAcceptanceReceipt,
+        receipt: CompanyCaptureAcceptanceReceipt,
         expected_data_version_revision: int,
         expected_package_revision: int,
         operation_id: str,
@@ -70,7 +114,7 @@ class FoundationCompanyAcceptanceCommands(FoundationRepositoryMixin):
         if package is None:
             raise MigrationConflictError("Source package is not assembled")
         try:
-            package.require_company_acceptance(receipt)
+            package.require_company_capture_acceptance(receipt)
         except MigrationFoundationError:
             if package.state is SourcePackageState.DRAFT and (
                 package.content_hash != receipt.package_hash
@@ -98,7 +142,7 @@ class FoundationCompanyAcceptanceCommands(FoundationRepositoryMixin):
             self._fault(fault, "INTENT_RESERVED")
             with self._registry_transactions.transaction() as connection:
                 self._fence_company_data_version(connection, receipt)
-                if package.state is SourcePackageState.DRAFT:
+                if package.state is SourcePackageState.DRAFT or isinstance(receipt, CompanyArchiveSourceAcceptanceReceipt):
                     self._fence_company_authority(connection, receipt)
                 self._freeze_source_store(
                     data_version,
@@ -140,14 +184,14 @@ class FoundationCompanyAcceptanceCommands(FoundationRepositoryMixin):
         frozen = self.get_source_package(data_version_id)
         if frozen is None or frozen.state is not SourcePackageState.FROZEN:
             raise MigrationConflictError("Frozen company source package is missing")
-        frozen.require_company_acceptance(receipt)
+        frozen.require_company_capture_acceptance(receipt)
         return frozen
 
     def _reserve_company_acceptance(
         self,
         data_version: DataVersion,
         package: DataVersionSourcePackage,
-        receipt: CompanySourceAcceptanceReceipt,
+        receipt: CompanyCaptureAcceptanceReceipt,
         *,
         actor: Actor,
     ) -> MigrationOperationIntent:
@@ -186,7 +230,7 @@ class FoundationCompanyAcceptanceCommands(FoundationRepositoryMixin):
         connection: duckdb.DuckDBPyConnection,
         source_connection: duckdb.DuckDBPyConnection,
         package: DataVersionSourcePackage,
-        receipt: CompanySourceAcceptanceReceipt,
+        receipt: CompanyCaptureAcceptanceReceipt,
         detail: dict[str, object],
         actor: Actor,
     ) -> MigrationOperationIntent:
@@ -229,7 +273,7 @@ class FoundationCompanyAcceptanceCommands(FoundationRepositoryMixin):
     @staticmethod
     def _require_company_intent(
         intent: MigrationOperationIntent,
-        receipt: CompanySourceAcceptanceReceipt,
+        receipt: CompanyCaptureAcceptanceReceipt,
         actor: Actor,
     ) -> None:
         if (
@@ -243,7 +287,7 @@ class FoundationCompanyAcceptanceCommands(FoundationRepositoryMixin):
 
     @staticmethod
     def _fence_company_data_version(
-        connection: duckdb.DuckDBPyConnection, receipt: CompanySourceAcceptanceReceipt
+        connection: duckdb.DuckDBPyConnection, receipt: CompanyCaptureAcceptanceReceipt
     ) -> None:
         # Lock the same root row updated by metadata edits and competing
         # acceptances before reserving or publishing an exact group freeze.
@@ -261,10 +305,12 @@ class FoundationCompanyAcceptanceCommands(FoundationRepositoryMixin):
         if changed != (receipt.data_version_id,):
             raise MigrationConflictError("DataVersion changed before source acceptance")
 
-    @staticmethod
     def _fence_company_authority(
-        connection: duckdb.DuckDBPyConnection, receipt: CompanySourceAcceptanceReceipt
+        self, connection: duckdb.DuckDBPyConnection, receipt: CompanyCaptureAcceptanceReceipt
     ) -> None:
+        if isinstance(receipt, CompanyArchiveSourceAcceptanceReceipt):
+            self._fence_archive_company_source(connection, receipt)
+            return
         owner = connection.execute(
             """UPDATE migration_workspace SET optimistic_revision = optimistic_revision
                  WHERE workspace_id = ? AND project_id = ? AND data_version_id = ? AND state = 'OPEN'
@@ -288,7 +334,7 @@ class FoundationCompanyAcceptanceCommands(FoundationRepositoryMixin):
 
     @staticmethod
     def _require_no_other_company_acceptance(
-        connection: duckdb.DuckDBPyConnection, receipt: CompanySourceAcceptanceReceipt
+        connection: duckdb.DuckDBPyConnection, receipt: CompanyCaptureAcceptanceReceipt
     ) -> None:
         rows = connection.execute(
             """SELECT operation_id, detail_json FROM project_operation_intent
@@ -303,7 +349,7 @@ class FoundationCompanyAcceptanceCommands(FoundationRepositoryMixin):
             )
         if rows:
             operation_id, detail = rows[0]
-            previous = CompanySourceAcceptanceReceipt.from_dict(
+            previous = decode_company_capture_acceptance(
                 json.loads(str(detail)).get("company_acceptance")
             )
             if (
@@ -324,7 +370,7 @@ class FoundationCompanyAcceptanceCommands(FoundationRepositoryMixin):
             )
 
     def _fail_company_acceptance(
-        self, receipt: CompanySourceAcceptanceReceipt, *, actor: Actor
+        self, receipt: CompanyCaptureAcceptanceReceipt, *, actor: Actor
     ) -> None:
         with self._registry_transactions.transaction() as connection:
             connection.execute(

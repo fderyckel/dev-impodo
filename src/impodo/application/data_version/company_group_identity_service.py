@@ -19,7 +19,11 @@ from impodo.application.data_version.company_context_matching_source import (
     CompanyContextMatchingInput,
     CompanyContextMatchingInputs,
 )
+from impodo.application.data_version.company_group_direct_create import (
+    CompanyDirectCreateModelReadEvidence,
+)
 from impodo.application.data_version.company_source_projection import (
+    AcceptedArchiveCompanyProjection,
     CompanySourceProjectionService,
 )
 from impodo.domain.odoo.company_destination_impact_review import (
@@ -49,6 +53,7 @@ from impodo.domain.odoo.company_source_projection import (
     CompanyLogicalRecord,
     CompanyProjectionModel,
 )
+from impodo.domain.odoo.contracts import MetadataSnapshot
 from impodo.domain.odoo_provenance import OdooOriginBatch
 from impodo.domain.odoo_source_capture import CancellationProbe, require_not_cancelled
 from impodo.domain.project.foundation import MigrationFoundationError
@@ -76,6 +81,9 @@ class CompanyContextMatchEvidence:
     scalar_records: tuple[CompanyDestinationScalarRecord, ...] | None = field(
         default=None, repr=False
     )
+    semantic_snapshot_hashes: tuple[str, str] | None = None
+    direct_create_models: tuple[CompanyDirectCreateModelReadEvidence, ...] = ()
+    direct_create_metadata: MetadataSnapshot | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -187,7 +195,7 @@ class CompanyGroupIdentityService:
         require_not_cancelled(cancellation)
         accepted = inputs.projection
         if (
-            accepted.receipt.acceptance.source_workspace_id != source_workspace_id
+            inputs.source_workspace_id != source_workspace_id
             or accepted.receipt.acceptance.package_hash != mapping.source_package_hash
             or accepted.receipt.acceptance.request_hash
             != mapping.acceptance_request_hash
@@ -225,11 +233,16 @@ class CompanyGroupIdentityService:
                  review_company_source_membership(logical, mapping))
             )
 
-        actual = self._projection.scan(
-            source_workspace_id,
-            actor=actor,
-            consume_logical=consume,
-            cancellation=cancellation,
+        actual = (
+            self._projection.scan_archive(
+                accepted.receipt.acceptance.project_id, accepted.receipt.acceptance.data_version_id,
+                expected_acceptance_request_hash=accepted.receipt.acceptance.request_hash,
+                actor=actor, consume_logical=consume, cancellation=cancellation,
+            )
+            if isinstance(accepted, AcceptedArchiveCompanyProjection)
+            else self._projection.scan(
+                source_workspace_id, actor=actor, consume_logical=consume, cancellation=cancellation,
+            )
         )
         if actual != accepted:
             raise MigrationFoundationError(

@@ -8,20 +8,27 @@ live source credentials, publish an ordinary selection, or admit a target.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from sys import getsizeof
 from types import MappingProxyType
 from uuid import UUID, uuid5
 
+from impodo.application.data_version.company_archive_coordinator import (
+    CompanyArchiveRestoreCoordinator,
+)
 from impodo.application.data_version.company_context_origins import (
     CompanyContextOriginCollector,
 )
 from impodo.application.data_version.company_context_relationship_scope import (
     CompanyMatchingRelationshipScope,
     bind_company_matching_relationship_scope,
+    revalidate_company_matching_relationship_scope,
 )
 from impodo.application.data_version.company_source_projection import (
+    AcceptedArchiveCompanyProjection,
+    CompanyGroupSourceProjection,
+    CompanySourceMatchingDescription,
     CompanySourceProjection,
     CompanySourceProjectionService,
 )
@@ -41,6 +48,7 @@ from impodo.domain.odoo_source_capture import (
     require_not_cancelled,
 )
 from impodo.domain.odoo_source_policy import odoo_source_policy
+from impodo.domain.preparation.source import SourceRow
 from impodo.domain.project.foundation import (
     MigrationFoundationError,
     require_hash,
@@ -127,6 +135,56 @@ class CompanyContextSourceValues:
     def require_columns(self, dataset_id: str, keys: Sequence[str]) -> None:
         """Validate retained column coverage without materializing any rows."""
         self._read(self.matching_workspace_id, dataset_id, keys)
+
+    def _iter_full_rows(self, dataset: SourceDataset) -> Iterator[SourceRow]:
+        """Expose every authenticated scalar in shared compiler row format.
+
+        A matching-only view may not have retained all columns. Reject that
+        incomplete view rather than supplying a missing field as a blank.
+        Each row is a fresh dictionary; no ordinary SourceSnapshot is forged.
+        """
+        columns = tuple(dataset.columns)
+        rows, positions = self._read(
+            self.matching_workspace_id, dataset.dataset_id,
+            tuple(column.stable_key for column in columns),
+        )
+        model = rows.projection.model
+        if (
+            dataset.name != model.manifest.model
+            or columns != model.columns
+            or dataset.row_count != len(rows.rows)
+        ):
+            raise WorkspaceError("Company full source row evidence changed")
+        for ordinal, row in enumerate(rows.rows, 1):
+            yield SourceRow(ordinal, {
+                column.source_name: row[position]
+                for column, position in zip(columns, positions, strict=True)
+            })
+
+    def require_preserved_by(self, expanded: CompanyContextSourceValues) -> None:
+        """Ensure a full context scan preserves exact prior retained operands."""
+        if (
+            expanded.matching_workspace_id != self.matching_workspace_id
+            or expanded.context_hash != self.context_hash
+            or set(expanded._datasets) != set(self._datasets)
+        ):
+            raise MigrationFoundationError("Company expanded source context changed")
+        for dataset_id, previous in self._datasets.items():
+            current, positions = expanded._read(
+                self.matching_workspace_id, dataset_id, previous.projection.column_keys
+            )
+            if (
+                previous.projection.model != current.projection.model
+                or len(previous.rows) != len(current.rows)
+                or any(
+                    any(
+                        type(value) is not type(row[position]) or value != row[position]
+                        for value, position in zip(old, positions, strict=True)
+                    )
+                    for old, row in zip(previous.rows, current.rows, strict=True)
+                )
+            ):
+                raise MigrationFoundationError("Company expanded source operands changed")
 
     def require_observed_row(
         self, record: CompanyContextRecord, context_row_ordinal: int
@@ -218,6 +276,18 @@ class CompanyContextMatchingInput:
         """Keep protected operands and incidental memory addresses out of repr."""
         return "<CompanyContextMatchingInput protected>"
 
+    def iter_full_rows(self, dataset_id: str) -> Iterator[SourceRow]:
+        """Read complete typed rows of an exact authenticated context dataset."""
+        if self.source_values.context_hash != self.context_hash:
+            raise MigrationFoundationError("Company full source context changed")
+        selected = next(
+            (dataset for dataset in self.selection.datasets if dataset.dataset_id == dataset_id),
+            None,
+        )
+        if selected is None:
+            raise WorkspaceError("Choose a current company execution source dataset")
+        return self.source_values._iter_full_rows(selected)
+
     @property
     def relationship_scope(self) -> OdooRelationshipScope:
         """Return only the effective capture-bound relationship review."""
@@ -290,7 +360,7 @@ class CompanyContextMatchingInput:
 class CompanyContextMatchingInputs:
     """All singleton input views from the same accepted projection receipt."""
 
-    projection: CompanySourceProjection
+    projection: CompanyGroupSourceProjection
     contexts: tuple[CompanyContextMatchingInput, ...]
     _by_context: Mapping[str, CompanyContextMatchingInput] = field(
         init=False, compare=False
@@ -305,7 +375,33 @@ class CompanyContextMatchingInputs:
             raise MigrationFoundationError(
                 "Company matching context views are incomplete"
             )
+        if isinstance(self.projection, AcceptedArchiveCompanyProjection):
+            admission = self.projection.admission
+            if (
+                admission is None or admission.receipt != self.projection.receipt.acceptance
+                or admission.package != self.projection.package or admission.data_version != self.projection.data_version
+                or any(context.source_values.matching_workspace_id != admission.coordinator.workspace_id for context in self.contexts)
+            ):
+                raise MigrationFoundationError("Company archive matching requires its exact admitted coordinator")
         object.__setattr__(self, "_by_context", MappingProxyType(by_context))
+
+    @property
+    def archive_coordinator(self) -> CompanyArchiveRestoreCoordinator | None:
+        if isinstance(self.projection, CompanySourceProjection):
+            return None
+        admission = self.projection.admission
+        if admission is None:
+            raise MigrationFoundationError("Company archive matching coordinator is missing")
+        return admission.coordinator
+
+    @property
+    def source_workspace_id(self) -> str:
+        if isinstance(self.projection, CompanySourceProjection):
+            return self.projection.receipt.acceptance.source_workspace_id
+        admission = self.projection.admission
+        if admission is None:
+            raise MigrationFoundationError("Company archive matching coordinator is missing")
+        return admission.source_workspace_id
 
     def context_for(self, context_hash: str) -> CompanyContextMatchingInput:
         """Resolve only an authenticated selected singleton, not a broad view."""
@@ -470,6 +566,25 @@ class CompanyContextMatchingSourceService:
     def __init__(self, projection: CompanySourceProjectionService) -> None:
         self._projection = projection
 
+    def describe(
+        self, source_workspace_id: str, *, actor: Actor,
+        expected_acceptance_request_hash: str | None = None,
+    ) -> CompanySourceMatchingDescription:
+        """Expose the existing accepted metadata without building matching operands."""
+        return self._projection.describe(
+            source_workspace_id, actor=actor,
+            expected_acceptance_request_hash=expected_acceptance_request_hash,
+        )
+
+    def describe_archive(
+        self, project_id: str, data_version_id: str, *, actor: Actor,
+        expected_acceptance_request_hash: str,
+    ) -> CompanySourceMatchingDescription:
+        return self._projection.describe_archive(
+            project_id, data_version_id, actor=actor,
+            expected_acceptance_request_hash=expected_acceptance_request_hash,
+        )
+
     def prepare(
         self,
         source_workspace_id: str,
@@ -479,10 +594,48 @@ class CompanyContextMatchingSourceService:
         required_columns: Mapping[str, Sequence[str]],
         required_relationships: Mapping[str, Sequence[str]] | None = None,
         reviewed_relationship_scope: OdooRelationshipScope | None = None,
+        checked_relationship_review: CompanyMatchingRelationshipScope | None = None,
         cancellation: CancellationProbe | None = None,
     ) -> CompanyContextMatchingInputs:
         """Scan once and release no candidate until receipt authentication succeeds."""
+        return self._prepare(
+            lambda consume: self._projection.scan(source_workspace_id, actor=actor, consume_context=consume, cancellation=cancellation),
+            actor=actor, matching_workspace_id=matching_workspace_id, required_columns=required_columns,
+            required_relationships=required_relationships, reviewed_relationship_scope=reviewed_relationship_scope,
+            checked_relationship_review=checked_relationship_review, cancellation=cancellation,
+        )
+
+    def prepare_archive(
+        self, project_id: str, data_version_id: str, *, actor: Actor,
+        expected_acceptance_request_hash: str, matching_workspace_id: str,
+        required_columns: Mapping[str, Sequence[str]],
+        required_relationships: Mapping[str, Sequence[str]] | None = None,
+        reviewed_relationship_scope: OdooRelationshipScope | None = None,
+        checked_relationship_review: CompanyMatchingRelationshipScope | None = None,
+        cancellation: CancellationProbe | None = None,
+    ) -> CompanyContextMatchingInputs:
+        """Build exact same bounded inputs from an accepted local archive coordinator."""
+        return self._prepare(
+            lambda consume: self._projection.scan_archive(
+                project_id, data_version_id, expected_acceptance_request_hash=expected_acceptance_request_hash,
+                actor=actor, consume_context=consume, cancellation=cancellation,
+            ),
+            actor=actor, matching_workspace_id=matching_workspace_id, required_columns=required_columns,
+            required_relationships=required_relationships, reviewed_relationship_scope=reviewed_relationship_scope,
+            checked_relationship_review=checked_relationship_review, cancellation=cancellation,
+        )
+
+    def _prepare(
+        self, scan: Callable[[Callable[[CompanyContextRecord, int], None]], CompanyGroupSourceProjection],
+        *, actor: Actor, matching_workspace_id: str, required_columns: Mapping[str, Sequence[str]],
+        required_relationships: Mapping[str, Sequence[str]] | None,
+        reviewed_relationship_scope: OdooRelationshipScope | None,
+        checked_relationship_review: CompanyMatchingRelationshipScope | None,
+        cancellation: CancellationProbe | None,
+    ) -> CompanyContextMatchingInputs:
         require_uuid(matching_workspace_id, "matching_workspace_id")
+        if reviewed_relationship_scope is not None and checked_relationship_review is not None:
+            raise WorkspaceError("Choose one reviewed company relationship scope")
         required: dict[str, tuple[str, ...]] = {}
         for dataset_id, keys in required_columns.items():
             if (
@@ -509,22 +662,23 @@ class CompanyContextMatchingSourceService:
                 )
             relationships[dataset_id] = tuple(names)
         collector = _CandidateCollector(required, relationships)
-        projection = self._projection.scan(
-            source_workspace_id,
-            actor=actor,
-            consume_context=collector.add,
-            cancellation=cancellation,
-        )
+        projection = scan(collector.add)
         require_not_cancelled(cancellation)
         if set(required) != {model.manifest.dataset_id for model in projection.models}:
             raise WorkspaceError(
                 "Retain matching columns for every accepted company dataset"
             )
         origin_fields = collector.origins.origin_fields(projection.models)
-        relationship_review = bind_company_matching_relationship_scope(
-            projection,
-            retained_relationships=origin_fields,
-            reviewed_scope=reviewed_relationship_scope,
+        relationship_review = (
+            revalidate_company_matching_relationship_scope(
+                projection, retained_relationships=origin_fields,
+                checked=checked_relationship_review,
+            )
+            if checked_relationship_review is not None
+            else bind_company_matching_relationship_scope(
+                projection, retained_relationships=origin_fields,
+                reviewed_scope=reviewed_relationship_scope,
+            )
         )
         contexts = _build_views(
             projection,
@@ -544,7 +698,7 @@ class CompanyContextMatchingSourceService:
 
 
 def _build_views(
-    projection: CompanySourceProjection,
+    projection: CompanyGroupSourceProjection,
     collector: _CandidateCollector,
     matching_workspace_id: str,
     actor: Actor,

@@ -246,6 +246,7 @@ class ProductTransferQualificationSafetyTests(unittest.TestCase):
                     patch.object(qualification, "TestClient", return_value=browser),
                     patch.object(qualification, "_csrf", return_value="fictional"),
                     patch.object(qualification, "stop_context"),
+                    patch.object(qualification, "check_source_connection") as connection,
                     patch.object(qualification, "propose_related_odoo_data", return_value=tuple(
                         SimpleNamespace(relation_model=model, handling="reuse") for model in supporting_models
                     )),
@@ -256,6 +257,10 @@ class ProductTransferQualificationSafetyTests(unittest.TestCase):
                     result = qualification.qualify(args)
                 self.assertEqual(result["phase"], "relationship_review")
                 self.assertEqual(result["status"], "FAILED")
+                self.assertIs(result["source_connection_reviewed"], True)
+                connection.assert_called_once_with(
+                    browser, "fictional", context, workspace.workspace_id, targets.source,
+                )
                 self.assertIn("source scope or schema", result["error_detail"])
                 self.assertEqual(context.queries.get_odoo_schema_catalog.call_count, 2)
                 self.assertEqual(post.call_args.args[2], f"/workspaces/{workspace.workspace_id}/sources/odoo-related-data")

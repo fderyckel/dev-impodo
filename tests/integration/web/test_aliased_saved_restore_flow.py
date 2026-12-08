@@ -17,6 +17,7 @@ from uuid import uuid4
 from impodo.adapters.duckdb.odoo_saved_source_company import (
     OdooSavedSourceCompanyRepository,
 )
+from impodo.adapters.duckdb.request_timing import collect_duckdb_request_timings
 from impodo.adapters.odoo_saved_data_package import read_saved_odoo_package
 from impodo.adapters.protected_evidence.credential_vault import MemorySecretStore
 from impodo.domain.mapping.contracts import ValueMapping
@@ -56,12 +57,18 @@ from impodo.domain.workspace.transfer_identity_aliases import (
 from impodo.domain.workspace.workbench import OdooConnectionMode
 from impodo.web.app import create_local_app
 from impodo.web.composition.database_bindings import review_database_binding
+from impodo.web.composition.page_reads import run_local_operation_sync
+from impodo.web.composition.saved_odoo_restore import (
+    _read_restore_origins,
+    _read_restore_source_projection,
+)
 from tests.integration.web import test_saved_odoo_restore_flow as restore_fixture
 from tests.support.browser_scenarios import (
     ProjectSetupBrowserTestCase,
     ProjectWorkspaceBuilder,
     _BrowserOdooCaptureGateway,
 )
+from tests.support.database_probe import count_duckdb_statements
 from tests.support.identity import resolve_local_actor
 
 REFERENCE = "x.alias_reference"
@@ -299,7 +306,11 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
             key = next(field for field in reference_fields if field.name == "name")
             reference_fields = (*reference_fields, replace(key, name=REFERENCE_REGION, label="Region"))
         if unreviewed_leaf:
-            reference_fields = (*reference_fields, replace(relation, name="x_optional_contact_id", relation="res.partner", required=False))
+            reference_fields = (
+                *reference_fields,
+                replace(relation, name="x_optional_contact_id", relation="res.partner", required=False),
+                replace(relation, name="x_optional_predecessor_id", relation=REFERENCE, required=False),
+            )
         schema = replace(
             schema,
             connection_mode=mode.value,
@@ -725,6 +736,43 @@ class AliasedSavedRestoreFlowTests(ProjectSetupBrowserTestCase):
                 self.assertEqual(state["adapter"].records, records)
         finally:
             self.app = original_app
+
+    def test_restore_source_projection_and_origins_share_bounded_local_owners(self):
+        for major in (19, 20):
+            for mode in (OdooConnectionMode.LOCAL, OdooConnectionMode.REMOTE):
+                with self.subTest(major=major, mode=mode):
+                    _, version, _ = self._capture(major, mode)
+                    context = self.app.state.context
+                    actor = resolve_local_actor(context)
+                    workspace_id = version.workspace_id
+                    with (
+                        collect_duckdb_request_timings() as timings,
+                        count_duckdb_statements() as statements,
+                    ):
+                        selection, schema, scope = _read_restore_source_projection(
+                            context, workspace_id
+                        )
+                        origins = _read_restore_origins(
+                            context, workspace_id, selection, actor=actor
+                        )
+                    self.assertEqual(len(selection.datasets), 2)
+                    self.assertIsNotNone(scope)
+                    self.assertEqual(schema.odoo_version, f"{major}.0")
+                    self.assertEqual(
+                        set(origins), {dataset.dataset_id for dataset in selection.datasets}
+                    )
+                    for dataset in selection.datasets:
+                        expected = run_local_operation_sync(
+                            context.odoo_provenance.read_current_origins,
+                            workspace_id, actor=actor, dataset_id=dataset.dataset_id,
+                        )
+                        self.assertIsNotNone(expected)
+                        assert expected is not None
+                        self.assertEqual(origins[dataset.dataset_id], expected[1])
+                    self.assertLessEqual(timings.connection_count, 7)
+                    self.assertLessEqual(timings.schema_check_count, 5)
+                    self.assertLessEqual(len(statements), 50)
+                    self.assertEqual(timings.lock_retry_count, 0)
 
     def test_saved_aliases_restore_offline_and_repeat_without_duplicate_records(self):
         for major in (19, 20):

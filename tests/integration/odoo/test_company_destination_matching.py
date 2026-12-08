@@ -120,6 +120,7 @@ class CompanyDestinationTransport:
         self.defaults_by_company = {}
         self.denied_models = set()
         self.deny_constraints = False
+        self.constraint_rows = []
         self.calls = []
 
     @property
@@ -169,7 +170,7 @@ class CompanyDestinationTransport:
             return (
                 (403, {"message": "Fixture denied constraints"})
                 if self.deny_constraints
-                else (200, [])
+                else (200, self.constraint_rows)
             )
         if model in self.fields:
             if (

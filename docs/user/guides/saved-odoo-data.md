@@ -100,8 +100,33 @@ does not free disk space or delete any Odoo records.
 
 Impodo retains the latest complete version. When a capture workspace is still
 open, or other runs, workspaces, configurations or saved destinations use the
-records, the page explains why retirement is blocked. The action does not
-close workspaces or discard their work.
+records, the page explains why retirement is blocked. For an older version
+with its own unused internal refresh capture and no additional references, the
+page offers **Close internal capture**. Confirm the closure first. The saved
+version stays available; review its references again and confirm retirement
+separately if you still want to take that version out of use.
+
+Finish downloads, saved-version comparisons and restore preparation before
+closing or retiring a version they use. If an interruption leaves the version
+protected, the retention page reports the outstanding uses. Waiting or
+restarting does not prove an interrupted read is complete.
+For an interrupted download, comparison or restore preparation, select
+**Review protected saved-data reads**. Confirm the read and select
+**Verify and release**. Impodo first verifies that the original local holder
+is inactive. A comparison protects both saved versions and releases them
+together. A missing, changed or older unproved holder cannot release the
+protection. This action keeps all saved records, evidence and existing
+restore-run references.
+
+Authorized retention reviewers can select **Review retired evidence** after
+retiring an older version. A metadata-only review checks the published
+references and records their exact evidence without opening or deleting
+business records. Select **Record cleanup review** only to keep that review
+record. It is not a removal decision and does not recover disk space.
+
+Impodo does not offer internal capture closure for an ordinary source
+workspace, the latest version or a capture with authoring or pending work.
+Neither action removes the captured data or discards historical evidence.
 
 ### Check and restore a version
 
@@ -154,8 +179,11 @@ the captured identifier as **Source value** and the exact existing identifier
 as **Destination value**, then select **Check destination**. For example,
 `Company A` can explicitly use existing destination `Company B`.
 
-This choice is available for existing-only reference record types that use one
-matching field and no additional matching scope. The destination value must
+This choice is available for existing-only reference record types with no
+additional matching scope. Use one matching field or a composite identifier
+with two or three stored, searchable text or selection fields. Check the
+chosen fields first; composite mappings have a labelled input for every
+source and destination component. The complete destination identifier must
 have one accessible match. A missing or ambiguous target, unknown source value,
 or choice that combines distinct source records stops the check. Impodo keeps
 the saved source unchanged and does not rename or update the reference record.
@@ -163,7 +191,8 @@ An aliased existing parent can still be the matching scope for its children.
 
 Saved destinations remember the protected mapping choices. Each restore
 checks them against the selected data and current destination; earlier approval
-does not carry over. Clear both inputs and check again to remove a mapping.
+does not carry over. Clear all inputs for a mapping and check again to remove
+it. Clear the previous mappings before changing the matching field order.
 If **Review the saved reference mappings** appears, explicitly confirm the
 replacement values before continuing. Leaving those replacement values empty
 clears the unavailable mappings.

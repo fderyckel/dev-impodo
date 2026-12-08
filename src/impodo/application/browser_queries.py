@@ -61,6 +61,7 @@ class SourceReviewPage:
     catalogs: tuple[SourceFileCatalog, ...]
     configurations: tuple[SourceConfiguration, ...]
     selection: SourceSelection | None
+    company_scope_selected: bool = False
 
 
 class WorkspaceStateQueryRepository(Protocol):

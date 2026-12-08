@@ -7,12 +7,14 @@ business values, and is not destination matching or write authority.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Protocol
 
 from impodo.application.data_version.source_snapshots import (
     validate_snapshot_for_dataset,
 )
+from impodo.application.odoo_saved_archive_use import hold_saved_read
 from impodo.application.odoo_saved_data_service import SavedOdooDataService
 from impodo.application.shared.artifacts import ArtifactStoreError
 from impodo.application.shared.secrets import SecretStoreError
@@ -28,7 +30,11 @@ from impodo.domain.odoo_database_binding import (
 from impodo.domain.odoo_provenance import OdooCaptureManifest, OdooOriginBatch
 from impodo.domain.odoo_relationship_scope import OdooRelationshipScope
 from impodo.domain.odoo_saved_data import SavedOdooDataDefinition, SavedOdooDataVersion
-from impodo.domain.odoo_saved_data_retention import SavedOdooVersionRetiredError
+from impodo.domain.odoo_saved_data_retention import (
+    SavedOdooVersionRetiredError,
+    SavedOdooVersionUse,
+    SavedOdooVersionUseKind,
+)
 from impodo.domain.odoo_source_capture import validate_odoo_capture_selection_reference
 from impodo.domain.project.foundation import require_revision
 from impodo.domain.shared.access import Actor, AuthorizationError, Capability
@@ -122,19 +128,10 @@ class SavedOdooVersionComparisonService:
                 version_number - 1, version_number,
                 unavailable="The immediately preceding saved version has been retired.",
             )
-        owners: list[WorkspaceAccessContext] = []
-        for version in (previous, current):
-            owner = self.saved_data.access.require(
-                actor,
-                Capability.PROTECTED_EVIDENCE_READ,
-                workspace_id=version.workspace_id,
-            )
-            if (
-                owner.project_id != project_id
-                or owner.data_version_id != version.data_version_id
-            ):
-                raise WorkspaceError("Saved version evidence has different ownership")
-            owners.append(owner)
+        owners = tuple(
+            self.saved_data.require_saved_version_owner(version, actor=actor)
+            for version in (previous, current)
+        )
         if previous.configuration_revision != current.configuration_revision:
             return SavedOdooVersionComparison(
                 previous.version_number,
@@ -146,7 +143,14 @@ class SavedOdooVersionComparisonService:
             saved_data_id,
             current.configuration_revision,
         )
+        claims: tuple[SavedOdooVersionUse, ...] = ()
+        stack = ExitStack()
         try:
+            holder = stack.enter_context(hold_saved_read(self.saved_data.read_holder_authority))
+            claims = repository.acquire_version_uses(
+                (previous, current), kind=SavedOdooVersionUseKind.COMPARISON, actor=actor.identity,
+                read_holder=holder,
+            )
             reviewed = self._binding(configuration.source_workspace_id, actor)
             expected = repository.get_configuration_source_binding(
                 project_id,
@@ -186,6 +190,12 @@ class SavedOdooVersionComparisonService:
                 current.version_number,
                 unavailable="The complete saved evidence could not be verified. Check the retained versions and their protected data.",
             )
+        finally:
+            try:
+                if claims:
+                    repository.release_version_uses(claims, actor=actor.identity)
+            finally:
+                stack.close()
         return SavedOdooVersionComparison(
             previous.version_number, current.version_number, models
         )

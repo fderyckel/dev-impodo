@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
 from itertools import batched, zip_longest
@@ -37,7 +37,7 @@ from impodo.domain.odoo.company_capture_manifest import (
 )
 from impodo.domain.odoo.company_capture_schema import CompanyCaptureModelSchema
 from impodo.domain.odoo.company_scoped_capture import (
-    OdooCompanyScopedCapture,
+    OdooCapturedCompanyRecord,
     OdooCompanyScopedCapturePlan,
 )
 from impodo.domain.odoo_capture import (
@@ -56,7 +56,11 @@ from impodo.domain.odoo_source_policy import (
     odoo_source_policy,
     odoo_source_policy_hash,
 )
-from impodo.domain.project.foundation import MigrationFoundationError, utc_now
+from impodo.domain.project.foundation import (
+    MigrationConflictError,
+    MigrationFoundationError,
+    utc_now,
+)
 from impodo.domain.serialization import content_hash
 from impodo.domain.shared.access import Actor
 from impodo.domain.source_binding import OdooSourceBinding
@@ -121,6 +125,31 @@ class CompanyCaptureObservationStore(Protocol):
     ) -> Iterator[CompanyCaptureFact]: ...
 
 
+class CompanyCapturePublicationRows(Protocol):
+    """Authenticated typed model bytes; either live capture or verified archive rows."""
+
+    @property
+    def model(self) -> str: ...
+    @property
+    def scope_hash(self) -> str: ...
+    @property
+    def plan_hash(self) -> str: ...
+    @property
+    def membership_field(self) -> str | None: ...
+    @property
+    def records(self) -> tuple[OdooCapturedCompanyRecord, ...]: ...
+    @property
+    def context_row_counts(self) -> tuple[int, ...]: ...
+    @property
+    def context_digests(self) -> tuple[str, ...]: ...
+    @property
+    def context_high_water_ids(self) -> tuple[int, ...]: ...
+    @property
+    def schema(self) -> CompanyCaptureModelSchema: ...
+    @property
+    def row_count(self) -> int: ...
+
+
 @dataclass(frozen=True, slots=True)
 class _SetReceipt:
     plan: OdooCompanyScopedCapturePlan
@@ -142,7 +171,7 @@ class CompanyCapturePublicationService:
         self._scopes = scopes
         self._captures = captures
         self._artifacts = artifacts
-        self._observations = observations
+        self._publisher = CompanyCaptureArtifactPublisher(artifacts, observations)
 
     def publish(
         self,
@@ -152,6 +181,9 @@ class CompanyCapturePublicationService:
         *,
         actor: Actor,
         cancellation: CancellationProbe | None = None,
+        source_authority_hash: str | None = None,
+        expected_reviewed_selection_hash: str | None = None,
+        validate_source_authority: Callable[[], None] | None = None,
     ) -> DataVersionSourcePackage:
         """Capture, authenticate and promote one exact reviewed model set atomically."""
         require_not_cancelled(cancellation)
@@ -164,9 +196,19 @@ class CompanyCapturePublicationService:
             publish=True,
         )
         scope = admission.scope
+        if scope.authoring is not None:
+            scope.authoring.require_authority(source_authority_hash)
+            scope.authoring.require_model_set([plan.selection.model for plan in ordered])
+            if (
+                expected_reviewed_selection_hash != scope.authoring.selection_set_hash
+                or validate_source_authority is None
+            ):
+                raise MigrationConflictError("Review the exact company source model set before publishing it.")
+        elif expected_reviewed_selection_hash is not None:
+            raise MigrationConflictError("Save the reviewed company source choice before publishing it.")
         for plan in ordered:
             plan.require_scope(scope)
-        initial_bytes = self._retained_bytes(scope.project_id, scope.data_version_id)
+        initial_bytes = self._publisher.retained_bytes(scope.project_id, scope.data_version_id)
         remaining = policy.max_project_history_bytes - initial_bytes
         if remaining <= 0:
             raise OdooSourceCaptureLimitError(
@@ -196,8 +238,9 @@ class CompanyCapturePublicationService:
                     actor=actor,
                     cancellation=cancellation,
                     admission=admission,
+                    source_authority_hash=source_authority_hash,
                 )
-                dataset, model_bytes = self._publish_model(
+                dataset, model_bytes = self._publisher.publish_model(
                     scope.project_id,
                     publication_id,
                     plan,
@@ -232,10 +275,11 @@ class CompanyCapturePublicationService:
                     actor=actor,
                     admission=admission,
                     cancellation=cancellation,
+                    source_authority_hash=source_authority_hash,
                 )
             gateway.recheck_scope(scope, cancellation=cancellation)
             if (
-                self._retained_bytes(scope.project_id, scope.data_version_id)
+                self._publisher.retained_bytes(scope.project_id, scope.data_version_id)
                 > policy.max_project_history_bytes
             ):
                 raise OdooSourceCaptureLimitError(
@@ -244,7 +288,9 @@ class CompanyCapturePublicationService:
             require_not_cancelled(cancellation)
             try:
                 saved = self._scopes.publish_capture_set(
-                    binding, admission, tuple(datasets), actor=actor
+                    binding, admission, tuple(datasets), actor=actor,
+                    validate_source_authority=validate_source_authority,
+                    source_authority_hash=source_authority_hash,
                 )
             except BaseException:
                 # A lost reply after a successful CAS must not delete its
@@ -264,17 +310,25 @@ class CompanyCapturePublicationService:
             cleanup.pop_all()
             return saved
 
-    def _retained_bytes(self, project_id: str, data_version_id: str) -> int:
+
+class CompanyCaptureArtifactPublisher:
+    """One snapshot/protected-page writer for all authenticated capture origins."""
+
+    def __init__(self, artifacts: DataVersionSourceArtifactStore, observations: CompanyCaptureObservationStore) -> None:
+        self._artifacts = artifacts
+        self._observations = observations
+
+    def retained_bytes(self, project_id: str, data_version_id: str) -> int:
         return self._artifacts.source_snapshot_inventory_bytes(
             data_version_id
         ) + self._observations.inventory_bytes(project_id)
 
-    def _publish_model(
+    def publish_model(
         self,
         project_id: str,
         publication_id: str,
         plan: OdooCompanyScopedCapturePlan,
-        result: OdooCompanyScopedCapture,
+        result: CompanyCapturePublicationRows,
         set_plan_hashes: tuple[str, ...],
         *,
         policy: OdooSourcePolicy,
@@ -282,6 +336,8 @@ class CompanyCapturePublicationService:
         cleanup: ExitStack,
         cancellation: CancellationProbe | None,
     ) -> tuple[SourcePackageDataset, int]:
+        if (result.model, result.scope_hash, result.plan_hash, result.membership_field) != (plan.spec.model, plan.scope_hash, plan.content_hash, plan.spec.membership_field):
+            raise MigrationFoundationError("Authenticated company model rows do not match their publication plan")
         dataset_id = odoo_dataset_id(
             plan.data_version_id, plan.spec.model, slot="company-group"
         )
@@ -435,7 +491,7 @@ class CompanyCapturePublicationService:
     def _verify_protected(
         self,
         manifest: OdooCompanyCaptureManifest,
-        result: OdooCompanyScopedCapture,
+        result: CompanyCapturePublicationRows,
         cancellation: CancellationProbe | None,
     ) -> None:
         # Independently authenticate stored bytes and compare lossless typed
@@ -501,7 +557,7 @@ def _source(plan: OdooCompanyScopedCapturePlan) -> OdooSourceBinding:
 
 def _append_shared_rows(
     writer: SourceSnapshotCandidateWriter,
-    result: OdooCompanyScopedCapture,
+    result: CompanyCapturePublicationRows,
     columns: tuple[SourceDatasetColumn, ...],
     batch_rows: int,
     internal_anchor: bool,
@@ -527,7 +583,7 @@ def _append_shared_rows(
 
 
 def _facts(
-    result: OdooCompanyScopedCapture, cancellation: CancellationProbe | None
+    result: CompanyCapturePublicationRows, cancellation: CancellationProbe | None
 ) -> Iterator[CompanyCaptureFact]:
     for ordinal, record in enumerate(result.records, 1):
         require_not_cancelled(cancellation)
