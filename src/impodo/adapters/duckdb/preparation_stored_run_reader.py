@@ -32,8 +32,8 @@ from ...domain.staging.preparation_session import (
 )
 from ..polars_transformation import iter_polars_prepared_batches
 from .constants import (
+    DUCKDB_MEMORY_LIMIT,
     PREPARATION_SESSION_ROW_BATCH_SIZE,
-    PREPARED_VALUE_PROJECTOR_MEMORY_LIMIT,
     STAGING_ROW_BATCH_SIZE,
 )
 from .native_prepared_projection import (
@@ -553,7 +553,7 @@ class PreparationStoredRunReader:
                                 "autoload_known_extensions": "false",
                                 "enable_external_access": "true",
                                 "lock_configuration": "true",
-                                "memory_limit": PREPARED_VALUE_PROJECTOR_MEMORY_LIMIT,
+                                "memory_limit": DUCKDB_MEMORY_LIMIT,
                                 "threads": "1",
                             },
                         )

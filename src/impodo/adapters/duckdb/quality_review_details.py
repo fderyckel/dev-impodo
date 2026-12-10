@@ -306,20 +306,27 @@ def read_prepared_field_labels(
     models = sorted({row.target_model for row in rows.values()})
     if not models:
         return {}
-    placeholders = ", ".join("?" for _ in models)
-    labels: dict[str, list[tuple[str, str]]] = {}
-    for model, field, label in connection.execute(
-        f"""
-        SELECT json_extract_string(model.value, '$.name'),
-               json_extract_string(field.value, '$.name'),
-               json_extract_string(field.value, '$.label')
-          FROM odoo_schema_catalog AS catalog,
-               json_each(catalog.catalog_json, '$.models') AS model,
-               json_each(model.value, '$.fields') AS field
-         WHERE json_extract_string(model.value, '$.name') IN ({placeholders})
+    # Project the two label columns once. Nested json_each joins can duplicate
+    # the complete model JSON for every field in a wide catalogue.
+    records = connection.execute(
+        """
+        WITH catalog_models AS (
+            SELECT unnest(from_json(catalog_json,
+                '{"models":[{"name":"VARCHAR","fields":[{"name":"VARCHAR","label":"VARCHAR"}]}]}'
+            ).models) AS model
+              FROM odoo_schema_catalog
+             WHERE singleton_id = 1
+        ), selected_fields AS (
+            SELECT model.name AS model_name, unnest(model.fields) AS field
+              FROM catalog_models
+             WHERE model.name = ANY(?)
+        )
+        SELECT model_name, field.name, field.label FROM selected_fields
         """,
-        models,
-    ).fetchall():
+        [models],
+    ).fetchall()
+    labels: dict[str, list[tuple[str, str]]] = {}
+    for model, field, label in records:
         labels.setdefault(str(model), []).append((str(field), str(label)))
     return {model: tuple(fields) for model, fields in labels.items()}
 

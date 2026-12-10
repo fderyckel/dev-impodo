@@ -218,7 +218,7 @@ the verified participating Parquet paths to
 The evaluator opens one request-scoped in-memory DuckDB connection, scans each
 participating snapshot once into a narrow temporary key table, and performs
 all matching, duplicate checks, examples, and streamed lineage hashing over
-those temporary tables. It uses a 256 MB memory limit, two threads, projection
+those temporary tables. It uses a 1 GB memory limit, two threads, projection
 pushdown, and no process-wide or cross-request connection cache.
 `save_join_group` repeats that work and stores every rule, review, dataset-use
 decision, and output-use decision in one optimistic plan revision.

@@ -42,10 +42,18 @@ def _is_json_request(request: Request) -> bool:
 
 
 async def _mapping_request_form(request: Request) -> FormData:
-    body = await _bounded_request_body(
-        request,
-        maximum_bytes=MAPPING_MAX_REQUEST_BYTES,
-    )
+    return decode_mapping_form(request, await read_mapping_body(request))
+
+
+async def read_mapping_body(request: Request) -> bytes:
+    """Receive a size-limited mapping submission before entering a database scope."""
+
+    return await _bounded_request_body(request, maximum_bytes=MAPPING_MAX_REQUEST_BYTES)
+
+
+def decode_mapping_form(request: Request, body: bytes) -> FormData:
+    """Validate the bounded submission using the browser's mapping contract."""
+
     content_type = request.headers.get("content-type", "").partition(";")[0].strip()
     if content_type == "application/json":
         try:

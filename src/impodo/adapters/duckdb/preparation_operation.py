@@ -121,7 +121,6 @@ class DuckDbPreparationDataPlaneCommand:
 
         with self._database.connection_factory.connect(
             database_path,
-            memory_limit="256MB",
             threads="1",
             preserve_insertion_order=False,
             enable_external_access=True,

@@ -101,7 +101,7 @@ def project_hierarchy_consumer_values(
     total = 0
     previous_number = 0
     with factory.connect(
-        Path(":memory:"), memory_limit="256MB", threads="2",
+        Path(":memory:"), threads="2",
         preserve_insertion_order=False, enable_external_access=True,
     ) as connection:
         try:
@@ -224,7 +224,6 @@ def _lookup_connection(
     names = ", ".join(f"kind_{index}, value_{index}" for index in range(len(keys)))
     with factory.connect(
         Path(":memory:"),
-        memory_limit="256MB",
         threads="2",
         preserve_insertion_order=False,
         enable_external_access=True,

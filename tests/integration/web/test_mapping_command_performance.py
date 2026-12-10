@@ -134,7 +134,8 @@ class MappingCommandFixture(ProjectSetupBrowserTestCase):
         for owner in owners:
             with self.assertRaises(duckdb.ConnectionException):
                 owner.execute("SELECT 1")
-        # Preserve the independent middleware/source-admission lifetimes.
+        # Middleware admission is independent. The command shares its owners
+        # with the source gate and releases them before remote work.
         # Each contiguous command/publication phase needs at most its four
         # registry, linkage, engine and Data-version owners.
         self.assertLessEqual(timings.connection_count, opens)
@@ -154,7 +155,7 @@ class MappingCommandFixture(ProjectSetupBrowserTestCase):
         context = self.app.state.context
         original_selection = context.queries.get_mapping_source_selection(workspace_id)
         saved = self.bounded_command(
-            workspace_id, entries, opens=8, checks=6, sql_limit=120
+            workspace_id, entries, opens=6, checks=4, sql_limit=105
         )
         self.assertEqual(saved.status_code, 200, saved.text)
         self.assertEqual(saved.json()["status"], "committed")
@@ -168,7 +169,7 @@ class MappingCommandFixture(ProjectSetupBrowserTestCase):
             side_effect=AssertionError("replayed save changed the draft"),
         ):
             replayed = self.bounded_command(
-                workspace_id, entries, opens=8, checks=6, sql_limit=60
+                workspace_id, entries, opens=6, checks=4, sql_limit=48
             )
         self.assertEqual(replayed.status_code, 200, replayed.text)
         self.assertEqual(replayed.json()["operation_id"], saved.json()["operation_id"])
@@ -176,7 +177,7 @@ class MappingCommandFixture(ProjectSetupBrowserTestCase):
 
         stale_entries = self.changed_entries(entries, operation_id=str(uuid4()))
         stale = self.bounded_command(
-            workspace_id, stale_entries, opens=8, checks=6, sql_limit=94
+            workspace_id, stale_entries, opens=6, checks=4, sql_limit=82
         )
         self.assertEqual(stale.status_code, 409, stale.text)
         self.assertEqual(stale.json()["failure_code"], "MAPPING_VERSION_CONFLICT")
@@ -196,7 +197,7 @@ class MappingCommandFixture(ProjectSetupBrowserTestCase):
             # also re-reads the selected run target and reader after Odoo returns.
             # The old path used 176 statements without that selection check.
             checked = self.bounded_command(
-                workspace_id, checked_entries, opens=12, checks=9, sql_limit=158
+                workspace_id, checked_entries, opens=10, checks=7, sql_limit=140
             )
         self.assertEqual(checked.status_code, 200, checked.text)
         self.assertEqual(checked.json()["status"], "committed")
@@ -215,7 +216,7 @@ class MappingCommandFixture(ProjectSetupBrowserTestCase):
             operation_id=str(uuid4()),
         )
         confirmed = self.bounded_command(
-            workspace_id, confirmed_entries, opens=8, checks=6, sql_limit=104
+            workspace_id, confirmed_entries, opens=6, checks=4, sql_limit=92
         )
         self.assertEqual(confirmed.status_code, 200, confirmed.text)
         self.assertEqual(confirmed.json()["status"], "committed")

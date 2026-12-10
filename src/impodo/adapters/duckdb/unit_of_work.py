@@ -21,6 +21,7 @@ import duckdb
 
 from impodo.domain.workspace.errors import WorkspaceDatabaseBusyError
 
+from .constants import DUCKDB_MEMORY_LIMIT
 from .request_timing import record_duckdb_connection_timing
 
 DUCKDB_CONFIG = {
@@ -29,7 +30,7 @@ DUCKDB_CONFIG = {
     "autoload_known_extensions": "false",
     "enable_external_access": "false",
     "lock_configuration": "true",
-    "memory_limit": "256MB",
+    "memory_limit": DUCKDB_MEMORY_LIMIT,
     "threads": "2",
 }
 
@@ -145,7 +146,6 @@ class DuckDbConnectionFactory:
         self,
         path: Path,
         *,
-        memory_limit: str | None = None,
         threads: str | None = None,
         preserve_insertion_order: bool | None = None,
         enable_external_access: bool | None = None,
@@ -154,8 +154,6 @@ class DuckDbConnectionFactory:
         """Close each connection on exit, retaining only scoped database owners."""
 
         config = dict(DUCKDB_CONFIG)
-        if memory_limit is not None:
-            config["memory_limit"] = memory_limit
         if threads is not None:
             config["threads"] = threads
         if preserve_insertion_order is not None:

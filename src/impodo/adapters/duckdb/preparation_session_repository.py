@@ -17,10 +17,6 @@ from ...domain.staging.preparation_session import (
     PreparedCanonicalProjection,
 )
 from ...domain.workspace.errors import WorkspaceError
-from .constants import (
-    NATIVE_PREPARED_PROJECTION_MEMORY_LIMIT,
-    PREPARATION_SESSION_MEMORY_LIMIT,
-)
 from .preparation_canonical_projection_bindings import (
     PreparationCanonicalProjectionBindings,
 )
@@ -97,11 +93,10 @@ class PreparationSessionRepository(
                 raise
 
     def _connect(self, path):
-        """Use a smaller hardened buffer allowance for bounded session work."""
+        """Use a single-threaded connection for bounded session work."""
 
         return self._database.connection_factory.connect(
             path,
-            memory_limit=PREPARATION_SESSION_MEMORY_LIMIT,
             threads="1",
             preserve_insertion_order=False,
         )
@@ -111,7 +106,6 @@ class PreparationSessionRepository(
 
         return self._database.connection_factory.connect(
             path,
-            memory_limit=NATIVE_PREPARED_PROJECTION_MEMORY_LIMIT,
             threads="1",
             preserve_insertion_order=False,
             enable_external_access=True,

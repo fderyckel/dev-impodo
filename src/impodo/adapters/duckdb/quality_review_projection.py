@@ -24,7 +24,7 @@ from impodo.domain.staging.preparation_session import (
 )
 from impodo.domain.workspace.errors import WorkspaceError
 
-from .constants import PREPARED_VALUE_PROJECTOR_MEMORY_LIMIT
+from .constants import DUCKDB_MEMORY_LIMIT
 from .native_prepared_projection import (
     projected_encoded_rows_sql,
     projected_review_identity_sql,
@@ -225,7 +225,7 @@ def _review_projector() -> duckdb.DuckDBPyConnection:
             "autoload_known_extensions": "false",
             "enable_external_access": "true",
             "lock_configuration": "true",
-            "memory_limit": PREPARED_VALUE_PROJECTOR_MEMORY_LIMIT,
+            "memory_limit": DUCKDB_MEMORY_LIMIT,
             "threads": "1",
         },
     )

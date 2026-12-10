@@ -456,7 +456,7 @@ It still rejects stale reviews and bindings. DuckDB owners are retained only
 within separate synchronous accounting and producer operations, with no await
 or Odoo call inside either scope. Source-row accounting scans the ordinal column
 once per physical snapshot. Each group separately scans only its required keys
-and output columns once per participant, using 256 MB and two threads. Canonical
+and output columns once per participant, using 1 GB and two threads. Canonical
 pages contain at most 1,000 joined rows and database transport retains its byte
 budgets. Indexed quality stores finding transport and its consumer collections
 in a private disposable SQLite file with a two MiB page cache. The application

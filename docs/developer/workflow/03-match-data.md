@@ -1281,8 +1281,8 @@ shared selection identity when the workspace has no local selection.
 The result page uses the same check. Reading full navigation remains a
 separate operation for pages that display progress across stages.
 
-Once the form is parsed, one `run_local_operation` callback reserves
-or replays the receipt, prepares datasets, applies the local command and reads
+After receiving the size-limited request body, one local operation checks source
+readiness, decodes the form, reserves or replays the receipt, prepares datasets, applies the local command and reads
 its receipt or rejection. Each repository transaction still commits or rolls
 back independently. **Check matches** verifies the frozen Data version
 package when it resolves the mapping selection. For a new check, access
@@ -1884,7 +1884,7 @@ The DuckDB reader projects only requested output columns and necessary join
 keys, scanning each participant once into a narrow temporary table. It
 aggregates dialog choices in SQL and returns at most the choice limit plus
 one overflow value. Validation reads all needed categorical columns together
-in logical row order. Each execution owns one 256 MB, two-thread connection;
+in logical row order. Each execution owns one 1 GB, two-thread connection;
 the route releases its local operation before contacting Odoo. Original
 snapshot columns keep their existing Polars reader. Unsupported derivation
 shapes still report their capability limitation rather than claiming coverage.

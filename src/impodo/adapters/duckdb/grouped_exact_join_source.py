@@ -49,7 +49,6 @@ configure_columnar_runtime()
 
 import polars as pl
 
-_SOURCE_MEMORY_LIMIT = "256MB"
 _SOURCE_THREADS = "2"
 # Match Python str.strip(), including Unicode and control whitespace.
 _CHOICE_WHITESPACE = (
@@ -151,7 +150,6 @@ class DuckDbGroupedExactJoinSource(GroupedExactJoinSourcePort):
         needed = _needed_columns(shape)
         with self._connection_factory.connect(
             Path(":memory:"),
-            memory_limit=_SOURCE_MEMORY_LIMIT,
             threads=_SOURCE_THREADS,
             preserve_insertion_order=False,
             enable_external_access=True,
@@ -253,7 +251,6 @@ class DuckDbGroupedExactJoinSource(GroupedExactJoinSourcePort):
 
         with self._connection_factory.connect(
             Path(":memory:"),
-            memory_limit=_SOURCE_MEMORY_LIMIT,
             threads=_SOURCE_THREADS,
             preserve_insertion_order=False,
             enable_external_access=True,

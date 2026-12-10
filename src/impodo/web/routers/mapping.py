@@ -31,7 +31,6 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import FormData
 
 from impodo.adapters.artifacts.mapping_review import (
     MappingReviewGenerationError,
@@ -151,6 +150,8 @@ from ..forms import (
     _secure_form,
     _text,
     _texts,
+    decode_mapping_form,
+    read_mapping_body,
 )
 from ..mapping_catalog_runtime import (
     MappingCatalogCapacityError,
@@ -192,7 +193,7 @@ from ..presenters.required_values import matching_table_progress
 from ..presenters.supporting_review import supporting_conflict_views
 from ..request_identity import request_identity
 from ..security import require_csrf, require_session, run_workspace_page_read
-from ..source_stage_gate import source_stage_redirect, source_stage_redirect_sync
+from ..source_stage_gate import source_stage_redirect_sync
 from ..supporting_diagnostics import set_diagnostic_supporting_failure
 from .duplicate_rows import build_duplicate_rows_router
 from .matching_company_refresh import (
@@ -1661,7 +1662,28 @@ def build_mapping_router(context: WebContext) -> APIRouter:
         json_request = _is_json_request(request)
         if json_request:
             require_csrf(request, request.headers.get("x-csrf-token", ""))
-        source_redirect = await source_stage_redirect(request, context, workspace_id)
+        try:
+            body = await read_mapping_body(request)
+        except (HTTPException, ValueError) as error:
+            return await run_local_operation(
+                run_mapping_command, request, workspace_id, None, form_error=error,
+            )
+        result = await run_local_operation(run_mapping_command, request, workspace_id, body)
+        if isinstance(result, _MappingRemoteStep):
+            return await result.run()
+        return result
+
+    def run_mapping_command(
+        request: Request,
+        workspace_id: str,
+        body: bytes | None,
+        *,
+        form_error: Exception | None = None,
+    ) -> Response | _MappingRemoteStep:
+        """Reserve, apply and read back one contiguous local Match data command."""
+
+        json_request = _is_json_request(request)
+        source_redirect = source_stage_redirect_sync(request, context, workspace_id)
         if source_redirect is not None:
             if json_request:
                 return JSONResponse(
@@ -1685,28 +1707,7 @@ def build_mapping_router(context: WebContext) -> APIRouter:
                 )
             _flash(request, message)
             return RedirectResponse(active_url, status_code=303)
-        try:
-            form = await _mapping_request_form(request)
-        except (HTTPException, ValueError) as error:
-            return await run_local_operation(
-                run_mapping_command, request, workspace_id, None, form_error=error,
-            )
-        result = await run_local_operation(run_mapping_command, request, workspace_id, form)
-        if isinstance(result, _MappingRemoteStep):
-            return await result.run()
-        return result
-
-    def run_mapping_command(
-        request: Request,
-        workspace_id: str,
-        form: FormData | None,
-        *,
-        form_error: Exception | None = None,
-    ) -> Response | _MappingRemoteStep:
-        """Reserve, apply and read back one contiguous local Match data command."""
-
         actor = request_identity(request, context.identity_resolver).actor
-        json_request = _is_json_request(request)
         requested_dataset = _optional_nonnegative_query_int(
             request.query_params.get("mapping_dataset")
         )
@@ -1925,8 +1926,9 @@ def build_mapping_router(context: WebContext) -> APIRouter:
         try:
             if form_error is not None:
                 raise form_error
-            if form is None:
-                raise TypeError("A parsed mapping form is required")
+            if body is None:
+                raise TypeError("A mapping request body is required")
+            form = decode_mapping_form(request, body)
 
             def begin_mapping_command():
                 nonlocal operation_id, mutation_started

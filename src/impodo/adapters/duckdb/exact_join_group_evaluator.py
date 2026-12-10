@@ -34,7 +34,6 @@ from impodo.domain.workspace.errors import WorkspaceError
 
 from .database import DuckDbWorkspaceDatabase
 
-_EVALUATION_MEMORY_LIMIT = "256MB"
 _EVALUATION_THREADS = "2"
 _LINEAGE_BATCH_ROWS = 2_000
 
@@ -93,7 +92,6 @@ class DuckDbExactJoinGroupEvaluator(ExactJoinGroupEvaluator):
 
         with self._connection_factory.connect(
             Path(":memory:"),
-            memory_limit=_EVALUATION_MEMORY_LIMIT,
             threads=_EVALUATION_THREADS,
             preserve_insertion_order=False,
             enable_external_access=True,

@@ -4,11 +4,15 @@ from dataclasses import replace
 from datetime import UTC, datetime
 import json
 import unittest
+from types import SimpleNamespace
 from uuid import uuid4
 
 import duckdb
 
-from impodo.adapters.duckdb.quality_review_details import explain_source_match_causes
+from impodo.adapters.duckdb.quality_review_details import (
+    explain_source_match_causes,
+    read_prepared_field_labels,
+)
 from impodo.domain.preparation.quality import (
     QualityCauseCount,
     QualityOutcomePolicy,
@@ -22,6 +26,27 @@ from impodo.domain.structural import (
     structural_dataset_id,
 )
 from impodo.domain.workspace.derived_entities import DerivedEntityPlan
+
+
+class PreparedFieldLabelTests(unittest.TestCase):
+    def test_wide_schema_returns_only_page_models_within_a_small_budget(self):
+        names = [f"field_{index}" for index in range(303)]
+        fields = [
+            {"name": name, "label": f"Label {name}", "help": "x" * 850}
+            for name in names
+        ]
+        catalog = {"models": [
+            {"name": "x.unused", "fields": fields},
+            {"name": "x.review", "fields": fields},
+        ]}
+        with duckdb.connect(config={"memory_limit": "32MB", "threads": "2"}) as db:
+            db.execute("CREATE TABLE odoo_schema_catalog(singleton_id INT, catalog_json VARCHAR)")
+            db.execute("INSERT INTO odoo_schema_catalog VALUES (1, ?)", [json.dumps(catalog)])
+            rows = {"first": SimpleNamespace(target_model="x.review")}
+            self.assertEqual(
+                read_prepared_field_labels(db, rows),
+                {"x.review": tuple((name, f"Label {name}") for name in names)},
+            )
 
 
 class SourceMatchExplanationTests(unittest.TestCase):
