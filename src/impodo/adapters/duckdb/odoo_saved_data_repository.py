@@ -77,11 +77,11 @@ from .foundation_record_codecs import FoundationRecordCodecs
 from .migration_foundation_database import MigrationFoundationDatabase
 from .odoo_database_binding_repository import DuckDbOdooDatabaseBindingRepository
 from .saved_odoo_archive_use import (
+    comparison_release_guard,
     insert_read_holder,
     list_active_read_uses,
     read_use_evidence,
     record_read_use_recovery,
-    require_read_holder_batch,
 )
 from .saved_odoo_cleanup_plan import cleanup_plan_for_operation, insert_cleanup_plan
 from .saved_odoo_version_retirement import (
@@ -701,21 +701,22 @@ class DuckDbSavedOdooDataRepository:
         ):
             raise MigrationConflictError("Saved version usage belongs to another operation or actor")
         with self._connect(write=True) as connection:
-            if any(claim.kind is SavedOdooVersionUseKind.COMPARISON for claim in claims):
-                require_read_holder_batch(connection, claims)
             released_at = max(utc_now(), max(claim.acquired_at for claim in claims)).isoformat()
             for claim in sorted(claims, key=lambda item: item.use_id):
+                holder_guard, holder_parameters = comparison_release_guard(claim, claims)
                 row = connection.execute(
-                    """UPDATE saved_odoo_version_use
+                    f"""UPDATE saved_odoo_version_use
                        SET released_at = coalesce(released_at, ?)
                        WHERE use_id = ? AND project_id = ? AND saved_data_id = ?
                          AND version_number = ? AND data_version_id = ?
                          AND claim_json = ? AND content_hash = ?
+                         {holder_guard}
                        RETURNING use_id""",
                     [
                         released_at,
                         claim.use_id, claim.project_id, claim.saved_data_id, claim.version_number,
                         claim.data_version_id, canonical_json(asdict(claim)), claim.content_hash,
+                        *holder_parameters,
                     ],
                 ).fetchone()
                 if row is None:

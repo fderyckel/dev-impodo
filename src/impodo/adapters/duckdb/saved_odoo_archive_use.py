@@ -13,6 +13,8 @@ from impodo.domain.odoo_saved_data_retention import (
     SavedOdooReadUseEvidence,
     SavedOdooReadUseRecovery,
     SavedOdooVersionUse,
+    SavedOdooVersionUseKind,
+    saved_read_batch_hash,
 )
 from impodo.domain.project.foundation import (
     MigrationConflictError,
@@ -196,16 +198,46 @@ def read_use_evidence(
     return _bound_reads(connection, (_decode_use(row),))[0]
 
 
-def require_read_holder_batch(connection: duckdb.DuckDBPyConnection, claims: tuple[SavedOdooVersionUse, ...]) -> None:
-    """Reject a partial normal release of a proven adjacent comparison."""
-    placeholders = ", ".join("?" for _ in claims)
-    rows = connection.execute(
-        _READ_USE_SELECT + f" WHERE u.use_id IN ({placeholders}) AND h.holder_id IS NOT NULL",
-        [item.use_id for item in claims],
-    ).fetchall()
-    for evidence, _, _ in _bound_reads(connection, tuple(map(_decode_use, rows))):
-        if not set(evidence.claims) <= set(claims):
-            raise MigrationConflictError("Release the complete original saved-data read group")
+def comparison_release_guard(
+    claim: SavedOdooVersionUse, claims: tuple[SavedOdooVersionUse, ...],
+) -> tuple[str, list[object]]:
+    """Fence the entire proven pair in the existing terminal UPDATE, not an extra read."""
+    if claim.kind is not SavedOdooVersionUseKind.COMPARISON:
+        return "", []
+    complete_pair = (
+        len(claims) == 2
+        and abs(claims[0].version_number - claims[1].version_number) == 1
+        and all(
+            (item.project_id, item.saved_data_id, item.kind, item.actor, item.acquired_at)
+            == (claim.project_id, claim.saved_data_id, claim.kind, claim.actor, claim.acquired_at)
+            for item in claims
+        )
+    )
+    members = " OR ".join("(m.use_id = ? AND m.claim_hash = ?)" for _ in claims)
+    return f"""
+        AND NOT EXISTS (
+            SELECT 1 FROM saved_odoo_read_holder h
+             WHERE h.use_id = ? AND (
+                 NOT ? OR h.claim_hash != ? OR h.batch_hash != ?
+                 OR (SELECT count(*) FROM saved_odoo_read_holder m
+                      WHERE m.holder_id = h.holder_id) != ?
+                 OR EXISTS (
+                     SELECT 1 FROM saved_odoo_read_holder m
+                      WHERE m.holder_id = h.holder_id AND (
+                          m.batch_hash != h.batch_hash
+                          OR m.holder_hash != h.holder_hash
+                          OR m.holder_json != h.holder_json
+                          OR NOT ({members})
+                      )
+                 )
+             )
+        )
+    """, [
+        claim.use_id, complete_pair, claim.content_hash,
+        saved_read_batch_hash(tuple((item.use_id, item.content_hash) for item in claims)),
+        len(claims),
+        *(value for item in claims for value in (item.use_id, item.content_hash)),
+    ]
 
 
 def record_read_use_recovery(

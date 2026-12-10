@@ -27,6 +27,7 @@ from impodo.adapters.duckdb.schema.migration_registry import (
     MIGRATION_REGISTRY_VERSION,
     ensure_migration_registry_schema,
 )
+from impodo.adapters.saved_odoo_archive_locks import LocalSavedOdooReadLocks
 from impodo.application.data_version.service import DataVersionService
 from impodo.application.project.service import MigrationProjectService
 from impodo.application.run.service import MigrationRunService
@@ -1061,6 +1062,40 @@ class SavedOdooDataRegistryTests(unittest.TestCase):
                 connection.execute("SELECT * FROM schema_migration").fetchall(),
                 [(9, 10, "saved-odoo-cleanup-plan-v10"), (10, 11, "saved-odoo-archive-holder-v11"), (11, 12, "saved-odoo-read-holder-batch-v12")],
             )
+
+    def test_proven_comparison_terminal_guard_is_atomic_and_does_not_add_a_query(self):
+        definition = self.repository.create_definition(self.definition, source_binding_hash=None)
+        definition, first = self._isolated_retirement_capture(definition, 1)
+        definition, second = self._isolated_retirement_capture(definition, 2)
+        actor = LOCAL_ACTOR.identity
+        identity = (definition.project_id, definition.saved_data_id)
+        authority = LocalSavedOdooReadLocks(self.database.root)
+        with authority.create() as holder:
+            claims = self.repository.acquire_version_uses(
+                (first, second), kind=SavedOdooVersionUseKind.COMPARISON, actor=actor, read_holder=holder,
+            )
+            with self.assertRaises(MigrationConflictError):
+                self.repository.release_version_uses((claims[0],), actor=actor)
+            evidence, released, _ = self.repository.get_read_use(*identity, 1, claims[0].use_id)
+            self.assertIsNone(released)
+            self.assertEqual(set(evidence.claims), set(claims))
+            with self.database.connect(self.database.registry_path) as connection:
+                connection.execute("UPDATE saved_odoo_read_holder SET batch_hash = ? WHERE use_id = ?", [content_hash("tampered"), claims[1].use_id])
+            with self.assertRaises(MigrationConflictError):
+                self.repository.release_version_uses(claims, actor=actor)
+            with self.database.connect(self.database.registry_path) as connection:
+                self.assertEqual(connection.execute(
+                    "SELECT count(*) FROM saved_odoo_version_use WHERE released_at IS NOT NULL",
+                ).fetchone(), (0,))
+                connection.execute("UPDATE saved_odoo_read_holder SET batch_hash = ? WHERE use_id = ?", [evidence.batch_hash, claims[1].use_id])
+            with count_duckdb_statements() as statements:
+                self.repository.release_version_uses(claims, actor=actor)
+            self.assertEqual(sum("UPDATE saved_odoo_version_use" in query for query in statements), 2)
+            self.assertFalse(any("SELECT u.use_id" in query for query in statements))
+            older = self.repository.get_read_use(*identity, 1, claims[0].use_id)
+            newer = self.repository.get_read_use(*identity, 2, claims[1].use_id)
+            self.assertIsNotNone(older[1])
+            self.assertEqual(older[1], newer[1])
 
 
 class SavedOdooRegistryUpgradeTests(unittest.TestCase):
