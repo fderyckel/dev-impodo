@@ -125,8 +125,16 @@ class WorkspacePageAdmissionTests(ProjectSetupBrowserTestCase):
                 "current_group_review",
                 side_effect=AssertionError("normalization read"),
             ),
+            patch(
+                "impodo.web.mapping_catalog_runtime.MappingCatalogSearchCoordinator.register",
+                side_effect=AssertionError("denied search changed an editor generation"),
+            ),
         ):
-            for area in ("files", "sources", "schema", "mapping", "summary", "normalization"):
+            for area in (
+                "files", "sources", "schema", "mapping", "summary", "normalization",
+                f"mapping/field-catalog?editor_id={uuid4()}&generation=2",
+                "mapping/field-catalog?generation=invalid",
+            ):
                 with (
                     self.subTest(area=area),
                     collect_duckdb_request_timings() as timings,
@@ -163,7 +171,7 @@ class WorkspacePageAdmissionTests(ProjectSetupBrowserTestCase):
             threads.clear()
 
         with patch.object(DuckDbConnectionFactory, "_connect_with_lock_wait", connect):
-            for area in ("schema", "mapping", "summary"):
+            for area in ("schema", "mapping", "summary", "mapping/field-catalog"):
                 with (
                     self.subTest(area=area),
                     collect_duckdb_request_timings() as timings,

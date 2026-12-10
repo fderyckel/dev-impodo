@@ -25,6 +25,7 @@ from tests.support.browser_scenarios import (
     ScalarFieldMapping,
     ScalarValueSource,
 )
+from tests.support.database_probe import count_duckdb_statements
 from tests.support.identity import resolve_local_actor
 from tests.support.mapping_catalog import mapped_catalog
 
@@ -471,8 +472,14 @@ class LargeMappingCatalogBrowserTests(ProjectSetupBrowserTestCase):
             "_render_mapping_field_catalog",
             wraps=original,
         ) as renderer:
-            current = search(3)
-            obsolete = search(2)
+            with collect_duckdb_request_timings() as current_io, count_duckdb_statements() as current_sql:
+                current = search(3)
+            with collect_duckdb_request_timings() as obsolete_io, count_duckdb_statements() as obsolete_sql:
+                obsolete = search(2)
+        self.assertEqual((current_io.connection_count, current_io.schema_check_count), (4, 3))
+        self.assertLessEqual(len(current_sql), 36)
+        self.assertEqual((obsolete_io.connection_count, obsolete_io.schema_check_count), (2, 1))
+        self.assertLessEqual(len(obsolete_sql), 7)
 
         self.assertEqual(current.status_code, 200)
         self.assertEqual(obsolete.status_code, 204)

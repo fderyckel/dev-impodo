@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import unittest
 
 from impodo.web.mapping_catalog_runtime import (
@@ -37,122 +36,52 @@ class MappingCatalogProjectionCacheTests(unittest.TestCase):
         self.assertEqual(cache.entry_count, 2)
 
 
-class MappingCatalogSearchCoordinatorTests(unittest.IsolatedAsyncioTestCase):
-    async def test_only_the_newest_waiting_generation_runs(self) -> None:
+class MappingCatalogSearchCoordinatorTests(unittest.TestCase):
+    def test_only_latest_generation_is_current_when_a_workspace_turn_arrives(self):
         coordinator = MappingCatalogSearchCoordinator(maximum_editors=4)
-        first_started = asyncio.Event()
-        release_first = asyncio.Event()
-        operations: list[int] = []
+        first = coordinator.register("one", 1, work_key="workspace")
+        middle = coordinator.register("one", 2, work_key="workspace")
+        latest = coordinator.register("one", 3, work_key="workspace")
+        other = coordinator.register("two", 1, work_key="workspace")
 
-        async def first_operation() -> int:
-            operations.append(1)
-            first_started.set()
-            await release_first.wait()
-            return 1
+        self.assertTrue(first.ready.done())
+        self.assertFalse(any(ticket.ready.done() for ticket in (middle, latest, other)))
+        self.assertIsNone(coordinator.register("one", 1, work_key="workspace"))
+        self.assertFalse(coordinator.finish(first))
+        self.assertTrue(middle.ready.done())
+        self.assertFalse(coordinator.is_current(middle))
+        self.assertFalse(coordinator.finish(middle))
+        self.assertTrue(latest.ready.done())
+        self.assertFalse(other.ready.done())
+        self.assertTrue(coordinator.finish(latest))
+        self.assertTrue(other.ready.done())
+        self.assertTrue(coordinator.finish(other))
 
-        async def operation(generation: int) -> int:
-            operations.append(generation)
-            return generation
+    def test_cancelled_waiter_never_releases_the_active_workspace_turn(self):
+        coordinator = MappingCatalogSearchCoordinator()
+        first = coordinator.register("one", 1, work_key="workspace")
+        waiting = coordinator.register("two", 1, work_key="workspace")
+        last = coordinator.register("three", 1, work_key="workspace")
+        coordinator.finish(waiting)
+        self.assertFalse(last.ready.done())
+        coordinator.finish(first)
+        self.assertTrue(last.ready.done())
+        coordinator.finish(last)
 
-        first = asyncio.create_task(
-            coordinator.run_latest("editor", 1, first_operation)
-        )
-        await first_started.wait()
-        second = asyncio.create_task(
-            coordinator.run_latest("editor", 2, lambda: operation(2))
-        )
-        await asyncio.sleep(0)
-        third = asyncio.create_task(
-            coordinator.run_latest("editor", 3, lambda: operation(3))
-        )
-        await asyncio.sleep(0)
-        release_first.set()
-
-        self.assertEqual(
-            await asyncio.gather(first, second, third),
-            [None, None, 3],
-        )
-        self.assertEqual(operations, [1, 3])
-
-    async def test_editor_tracking_is_bounded(self) -> None:
+    def test_capacity_keeps_active_editors_and_evicts_idle_editors(self):
         coordinator = MappingCatalogSearchCoordinator(maximum_editors=2)
-
-        async def operation() -> str:
-            return "done"
-
-        for editor in ("one", "two", "three"):
-            self.assertEqual(
-                await coordinator.run_latest(editor, 1, operation),
-                "done",
-            )
-
-        self.assertEqual(coordinator.editor_count, 2)
-
-    async def test_editors_share_one_workspace_projection_gate(self) -> None:
-        coordinator = MappingCatalogSearchCoordinator(maximum_editors=4)
-        first_started = asyncio.Event()
-        release_first = asyncio.Event()
-        operations: list[str] = []
-
-        async def first_operation() -> str:
-            operations.append("first")
-            first_started.set()
-            await release_first.wait()
-            return "first"
-
-        async def second_operation() -> str:
-            operations.append("second")
-            return "second"
-
-        first = asyncio.create_task(
-            coordinator.run_latest(
-                "editor-one",
-                1,
-                first_operation,
-                work_key="workspace",
-            )
-        )
-        await first_started.wait()
-        second = asyncio.create_task(
-            coordinator.run_latest(
-                "editor-two",
-                1,
-                second_operation,
-                work_key="workspace",
-            )
-        )
-        await asyncio.sleep(0)
-        self.assertEqual(operations, ["first"])
-        release_first.set()
-
-        self.assertEqual(await asyncio.gather(first, second), ["first", "second"])
-        self.assertEqual(operations, ["first", "second"])
-
-    async def test_active_editor_capacity_is_rejected_instead_of_growing(self) -> None:
-        coordinator = MappingCatalogSearchCoordinator(maximum_editors=1)
-        first_started = asyncio.Event()
-        release_first = asyncio.Event()
-
-        async def first_operation() -> str:
-            first_started.set()
-            await release_first.wait()
-            return "first"
-
-        first = asyncio.create_task(
-            coordinator.run_latest("editor-one", 1, first_operation)
-        )
-        await first_started.wait()
-
+        first = coordinator.register("one", 1, work_key="workspace")
+        second = coordinator.register("two", 1, work_key="elsewhere")
+        self.assertTrue(first.ready.done())
+        self.assertTrue(second.ready.done())
         with self.assertRaises(MappingCatalogCapacityError):
-            await coordinator.run_latest(
-                "editor-two",
-                1,
-                lambda: asyncio.sleep(0, result="second"),
-            )
-
-        self.assertEqual(coordinator.editor_count, 1)
-        release_first.set()
-        self.assertEqual(await first, "first")
+            coordinator.register("three", 1, work_key="third")
+        coordinator.finish(second)
+        third = coordinator.register("three", 1, work_key="third")
+        self.assertTrue(third.ready.done())
+        self.assertEqual(coordinator.editor_count, 2)
+        coordinator.finish(first)
+        coordinator.finish(third)
 
 
 if __name__ == "__main__":

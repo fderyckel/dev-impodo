@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from itertools import batched
 from pathlib import Path
 from threading import RLock
 from uuid import UUID
@@ -45,6 +46,185 @@ from .execution_load_control import (
 from .execution_operator_errors import read_operator_error, write_operator_error
 
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def _read_receipt_rows(
+    connection: duckdb.DuckDBPyConnection, run_id: str, rows: Sequence[ExecutionRowAttempt],
+) -> dict[str, ExecutionRowAttempt]:
+    stored = connection.execute(
+        """
+        SELECT row_id, row_json FROM execution_row
+         WHERE run_id = ? AND row_id IN (SELECT unnest(?::VARCHAR[]))
+        """,
+        [run_id, [row.row_id for row in rows]],
+    ).fetchall()
+    return {row_id: ExecutionRowAttempt.from_json(value) for row_id, value in stored}
+
+
+def _write_receipt_rows(
+    connection: duckdb.DuckDBPyConnection, run_id: str, rows: Collection[ExecutionRowAttempt],
+) -> None:
+    """Update the validated rows of one run inside the caller's transaction."""
+
+    connection.execute(
+        """
+        UPDATE execution_row AS stored
+           SET status = batch.status, attempt = batch.attempt, odoo_id = batch.odoo_id,
+               safe_error = batch.safe_error, row_json = batch.row_json, updated_at = $updated_at
+          FROM (SELECT unnest($ids::VARCHAR[]) AS row_id, unnest($statuses::VARCHAR[]) AS status,
+                       unnest($attempts::INTEGER[]) AS attempt, unnest($odoo_ids::BIGINT[]) AS odoo_id,
+                       unnest($errors::VARCHAR[]) AS safe_error, unnest($receipts::VARCHAR[]) AS row_json) AS batch
+         WHERE stored.run_id = $run_id AND stored.row_id = batch.row_id
+        """,
+        {
+            "updated_at": datetime.now(UTC).isoformat(),
+            "ids": [row.row_id for row in rows],
+            "statuses": [row.status.value for row in rows],
+            "attempts": [row.attempt for row in rows],
+            "odoo_ids": [row.odoo_id for row in rows],
+            "errors": [row.safe_error[:500] for row in rows],
+            "receipts": [row.to_json() for row in rows],
+            "run_id": run_id,
+        },
+    )
+
+
+def _validate_receipt_outcome(previous: ExecutionRowAttempt, item: ExecutionRowAttempt) -> None:
+    """Check the durable identity, transition and Odoo receipts before settlement."""
+
+    transition_allowed = (
+        previous.status
+        in {
+            ExecutionRowStatus.PLANNED,
+            ExecutionRowStatus.RETRY_READY,
+        }
+        and item.status is ExecutionRowStatus.BLOCKED
+    ) or previous.status is ExecutionRowStatus.IN_FLIGHT
+    transition_allowed = transition_allowed or (
+        previous.status is ExecutionRowStatus.PARTIALLY_APPLIED
+        and item.status
+        in {
+            ExecutionRowStatus.PARTIALLY_APPLIED,
+            ExecutionRowStatus.COMMITTED,
+            ExecutionRowStatus.OUTCOME_UNKNOWN,
+        }
+    )
+    if not transition_allowed:
+        raise WorkspaceError("Execution row was already attempted")
+    stable_before = (
+        previous.row_id,
+        previous.dataset,
+        previous.source_row,
+        previous.target_model,
+        previous.operation,
+        previous.field_names,
+        previous.proposed_external_id,
+        previous.attempt,
+        previous.schedule_component,
+        previous.transport_page,
+        previous.transport_batch,
+        previous.transport_phase,
+        previous.recovery_hash,
+    )
+    stable_after = (
+        item.row_id,
+        item.dataset,
+        item.source_row,
+        item.target_model,
+        item.operation,
+        item.field_names,
+        item.proposed_external_id,
+        item.attempt,
+        item.schedule_component,
+        item.transport_page,
+        item.transport_batch,
+        item.transport_phase,
+        item.recovery_hash,
+    )
+    if stable_before != stable_after:
+        raise WorkspaceError("Execution outcome transition is invalid")
+    previous_projected = {
+        (receipt.projection_field, receipt.target_model): receipt.odoo_id
+        for receipt in previous.projected_receipts
+    }
+    current_projected = {
+        (receipt.projection_field, receipt.target_model): receipt.odoo_id
+        for receipt in item.projected_receipts
+    }
+    if (
+        any(
+            current_projected.get(key) != identifier
+            for key, identifier in previous_projected.items()
+        )
+        or (
+            current_projected != previous_projected
+            and previous.status
+            is not ExecutionRowStatus.PARTIALLY_APPLIED
+        )
+    ):
+        raise WorkspaceError(
+            "Execution projected Odoo receipt changed"
+        )
+    if (
+        previous.status is ExecutionRowStatus.IN_FLIGHT
+        and previous.transport_phase in {"UPDATE", "COMPLETION"}
+        and item.odoo_id != previous.odoo_id
+    ) or (
+        previous.status is ExecutionRowStatus.PARTIALLY_APPLIED
+        and item.odoo_id != previous.odoo_id
+    ):
+        raise WorkspaceError("Execution Odoo receipt changed")
+
+
+def _validate_transport_start(previous: ExecutionRowAttempt, item: ExecutionRowAttempt) -> None:
+    """Check that the planned row can enter this exact transport batch."""
+
+    expected_status = (
+        ExecutionRowStatus.PARTIALLY_APPLIED
+        if item.transport_phase == "COMPLETION"
+        else (
+            ExecutionRowStatus.RETRY_READY
+            if previous.status is ExecutionRowStatus.RETRY_READY
+            else ExecutionRowStatus.PLANNED
+        )
+    )
+    if (
+        previous.status is not expected_status
+        or item.attempt != previous.attempt + 1
+        or item.schedule_component != previous.schedule_component
+        or item.row_id != previous.row_id
+        or item.dataset != previous.dataset
+        or item.source_row != previous.source_row
+        or item.target_model != previous.target_model
+        or item.operation != previous.operation
+        or item.field_names != previous.field_names
+        or item.proposed_external_id != previous.proposed_external_id
+        or item.recovery_hash != previous.recovery_hash
+        or item.projected_receipts != previous.projected_receipts
+        or item.safe_error
+        or (
+            item.transport_phase == "CREATE"
+            and (
+                item.operation != "CREATE"
+                or item.odoo_id is not None
+            )
+        )
+        or (
+            item.transport_phase == "UPDATE"
+            and (
+                item.operation != "UPDATE"
+                or item.odoo_id is None
+            )
+        )
+        or (
+            item.transport_phase == "COMPLETION"
+            and (
+                item.operation != "CREATE"
+                or item.odoo_id is None
+            )
+        )
+    ):
+        raise WorkspaceError("Execution transport transition is invalid")
 
 
 class ExecutionRepository(ExecutionLoadControlRecords):
@@ -407,124 +587,22 @@ class ExecutionRepository(ExecutionLoadControlRecords):
                     raise WorkspaceError("Execution run is not active")
                 control = read_load_control(connection, canonical_run_id)
                 settled: list[tuple[str, str, bool]] = []
-                for item in rows:
-                    stored = connection.execute(
-                        """
-                        SELECT row_json FROM execution_row
-                         WHERE run_id = ? AND row_id = ?
-                        """,
-                        [canonical_run_id, item.row_id],
-                    ).fetchone()
-                    if stored is None:
-                        raise WorkspaceError("Execution outcome row is missing")
-                    previous = ExecutionRowAttempt.from_json(str(stored[0]))
-                    transition_allowed = (
-                        previous.status
-                        in {
-                            ExecutionRowStatus.PLANNED,
-                            ExecutionRowStatus.RETRY_READY,
-                        }
-                        and item.status is ExecutionRowStatus.BLOCKED
-                    ) or previous.status is ExecutionRowStatus.IN_FLIGHT
-                    transition_allowed = transition_allowed or (
-                        previous.status is ExecutionRowStatus.PARTIALLY_APPLIED
-                        and item.status
-                        in {
-                            ExecutionRowStatus.PARTIALLY_APPLIED,
-                            ExecutionRowStatus.COMMITTED,
-                            ExecutionRowStatus.OUTCOME_UNKNOWN,
-                        }
-                    )
-                    if not transition_allowed:
-                        raise WorkspaceError("Execution row was already attempted")
-                    stable_before = (
-                        previous.row_id,
-                        previous.dataset,
-                        previous.source_row,
-                        previous.target_model,
-                        previous.operation,
-                        previous.field_names,
-                        previous.proposed_external_id,
-                        previous.attempt,
-                        previous.schedule_component,
-                        previous.transport_page,
-                        previous.transport_batch,
-                        previous.transport_phase,
-                        previous.recovery_hash,
-                    )
-                    stable_after = (
-                        item.row_id,
-                        item.dataset,
-                        item.source_row,
-                        item.target_model,
-                        item.operation,
-                        item.field_names,
-                        item.proposed_external_id,
-                        item.attempt,
-                        item.schedule_component,
-                        item.transport_page,
-                        item.transport_batch,
-                        item.transport_phase,
-                        item.recovery_hash,
-                    )
-                    if stable_before != stable_after:
-                        raise WorkspaceError("Execution outcome transition is invalid")
-                    previous_projected = {
-                        (receipt.projection_field, receipt.target_model): receipt.odoo_id
-                        for receipt in previous.projected_receipts
-                    }
-                    current_projected = {
-                        (receipt.projection_field, receipt.target_model): receipt.odoo_id
-                        for receipt in item.projected_receipts
-                    }
-                    if (
-                        any(
-                            current_projected.get(key) != identifier
-                            for key, identifier in previous_projected.items()
-                        )
-                        or (
-                            current_projected != previous_projected
-                            and previous.status
-                            is not ExecutionRowStatus.PARTIALLY_APPLIED
-                        )
-                    ):
-                        raise WorkspaceError(
-                            "Execution projected Odoo receipt changed"
-                        )
-                    if (
-                        previous.status is ExecutionRowStatus.IN_FLIGHT
-                        and previous.transport_phase in {"UPDATE", "COMPLETION"}
-                        and item.odoo_id != previous.odoo_id
-                    ) or (
-                        previous.status is ExecutionRowStatus.PARTIALLY_APPLIED
-                        and item.odoo_id != previous.odoo_id
-                    ):
-                        raise WorkspaceError("Execution Odoo receipt changed")
-                    connection.execute(
-                        """
-                        UPDATE execution_row
-                           SET status = ?, attempt = ?, odoo_id = ?,
-                               safe_error = ?, row_json = ?, updated_at = ?
-                         WHERE run_id = ? AND row_id = ?
-                        """,
-                        [
-                            item.status.value,
-                            item.attempt,
-                            item.odoo_id,
-                            item.safe_error[:500],
-                            item.to_json(),
-                            datetime.now(UTC).isoformat(),
-                            canonical_run_id,
-                            item.row_id,
-                        ],
-                    )
-                    if (
-                        control is not None
-                        and previous.status is ExecutionRowStatus.IN_FLIGHT
-                        and item.status in {ExecutionRowStatus.COMMITTED, ExecutionRowStatus.PARTIALLY_APPLIED, ExecutionRowStatus.FAILED}
-                    ):
-                        rejected = item.status is ExecutionRowStatus.FAILED or bool(item.diagnostic)
-                        settled.append((item.target_model, item.transport_phase, rejected))
+                for batch in batched(rows, MAX_CREATE_BATCH_ROWS):
+                    previous_by_id = _read_receipt_rows(connection, canonical_run_id, batch)
+                    for item in batch:
+                        previous = previous_by_id.get(item.row_id)
+                        if previous is None:
+                            raise WorkspaceError("Execution outcome row is missing")
+                        _validate_receipt_outcome(previous, item)
+                        previous_by_id[item.row_id] = item
+                        if (
+                            control is not None
+                            and previous.status is ExecutionRowStatus.IN_FLIGHT
+                            and item.status in {ExecutionRowStatus.COMMITTED, ExecutionRowStatus.PARTIALLY_APPLIED, ExecutionRowStatus.FAILED}
+                        ):
+                            rejected = item.status is ExecutionRowStatus.FAILED or bool(item.diagnostic)
+                            settled.append((item.target_model, item.transport_phase, rejected))
+                    _write_receipt_rows(connection, canonical_run_id, previous_by_id.values())
                 if control is not None and settled:
                     control = control.settle_many(settled)
                     write_load_control(connection, canonical_run_id, control)
@@ -583,82 +661,19 @@ class ExecutionRepository(ExecutionLoadControlRecords):
                 if control is not None:
                     control.require_running()
                 isolation = False
-                for item in rows:
-                    stored = connection.execute(
-                        "SELECT row_json FROM execution_row WHERE run_id = ? AND row_id = ?",
-                        [canonical_run_id, item.row_id],
-                    ).fetchone()
-                    if stored is None:
-                        raise WorkspaceError("Execution transport row is missing")
-                    previous = ExecutionRowAttempt.from_json(str(stored[0]))
-                    isolation = isolation or (
-                        previous.status is ExecutionRowStatus.RETRY_READY
-                        and previous.safe_error == "Odoo rolled back this batch; isolation pending"
-                    )
-                    expected_status = (
-                        ExecutionRowStatus.PARTIALLY_APPLIED
-                        if item.transport_phase == "COMPLETION"
-                        else (
-                            ExecutionRowStatus.RETRY_READY
-                            if previous.status is ExecutionRowStatus.RETRY_READY
-                            else ExecutionRowStatus.PLANNED
+                for batch in batched(rows, MAX_CREATE_BATCH_ROWS):
+                    previous_by_id = _read_receipt_rows(connection, canonical_run_id, batch)
+                    for item in batch:
+                        previous = previous_by_id.get(item.row_id)
+                        if previous is None:
+                            raise WorkspaceError("Execution transport row is missing")
+                        isolation = isolation or (
+                            previous.status is ExecutionRowStatus.RETRY_READY
+                            and previous.safe_error == "Odoo rolled back this batch; isolation pending"
                         )
-                    )
-                    if (
-                        previous.status is not expected_status
-                        or item.attempt != previous.attempt + 1
-                        or item.schedule_component != previous.schedule_component
-                        or item.row_id != previous.row_id
-                        or item.dataset != previous.dataset
-                        or item.source_row != previous.source_row
-                        or item.target_model != previous.target_model
-                        or item.operation != previous.operation
-                        or item.field_names != previous.field_names
-                        or item.proposed_external_id != previous.proposed_external_id
-                        or item.recovery_hash != previous.recovery_hash
-                        or item.projected_receipts != previous.projected_receipts
-                        or item.safe_error
-                        or (
-                            item.transport_phase == "CREATE"
-                            and (
-                                item.operation != "CREATE"
-                                or item.odoo_id is not None
-                            )
-                        )
-                        or (
-                            item.transport_phase == "UPDATE"
-                            and (
-                                item.operation != "UPDATE"
-                                or item.odoo_id is None
-                            )
-                        )
-                        or (
-                            item.transport_phase == "COMPLETION"
-                            and (
-                                item.operation != "CREATE"
-                                or item.odoo_id is None
-                            )
-                        )
-                    ):
-                        raise WorkspaceError("Execution transport transition is invalid")
-                    connection.execute(
-                        """
-                        UPDATE execution_row
-                           SET status = ?, attempt = ?, odoo_id = ?,
-                               safe_error = ?, row_json = ?, updated_at = ?
-                         WHERE run_id = ? AND row_id = ?
-                        """,
-                        [
-                            item.status.value,
-                            item.attempt,
-                            item.odoo_id,
-                            item.safe_error[:500],
-                            item.to_json(),
-                            datetime.now(UTC).isoformat(),
-                            canonical_run_id,
-                            item.row_id,
-                        ],
-                    )
+                        _validate_transport_start(previous, item)
+                        previous_by_id[item.row_id] = item
+                    _write_receipt_rows(connection, canonical_run_id, previous_by_id.values())
                 if isolation and control is not None:
                     write_load_control(connection, canonical_run_id, control.isolate())
                 connection.commit()

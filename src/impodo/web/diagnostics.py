@@ -101,6 +101,66 @@ DEFAULT_MAX_BUNDLE_RECORDS = 5_000
 DEFAULT_MAX_DIAGNOSTIC_LINE_BYTES = 64 * 1024
 _MAPPING_ACTIONS = {item.value for item in MappingMutationAction}
 
+# Only registered templates in this table may contribute an action to an export.
+_WORKSPACE_SUBMISSIONS = {
+    "datasets/freeze": "freeze_datasets",
+    "files": "upload_source_files",
+    "files/{file_id}/remove": "remove_source_file",
+    "register": "register_workspace",
+    "local-stack/select-config": "select_local_configuration",
+    "local-stack/refresh": "refresh_local_odoo",
+    "local-stack/start": "start_local_odoo",
+    "local-stack/control": "control_local_odoo",
+    "mapping/company": "select_mapping_company",
+    "mapping/company/choices": "list_mapping_companies",
+    "mapping/company/refresh": "refresh_mapping_company",
+    "mapping/duplicate-rows": "review_duplicate_rows",
+    "mapping/expectations": "save_matching_expectations",
+    "mapping/formula-validation": "validate_mapping_formula",
+    "mapping/linked-matching-fields": "look_up_linked_fields",
+    "mapping/odoo-fields/apply": "apply_odoo_fields",
+    "mapping/order": "save_matching_order",
+    "mapping/order/check": "check_matching_order",
+    "mapping/quality": "save_quality_checks",
+    "mapping/review-workbook": "create_matching_workbook",
+    "mapping/save": "submit_mapping",
+    "mapping/transformation-impact.csv": "download_transformation_impact",
+    "mapping/transformation-impact/acknowledge": "acknowledge_transformation_impact",
+    "mapping/transformation-impact/prepare": "prepare_transformation_impact",
+    "mapping/value-choices": "look_up_mapping_values",
+    "destination-matching": "check_destination_matches",
+    "destination-matching/company": "select_matching_destination_company",
+    "destination-matching/company/choices": "list_matching_destination_companies",
+    "destination-matching/create-fields": "select_destination_create_fields",
+    "destination-matching/defaults": "confirm_destination_defaults",
+    "destination-matching/field-scope": "select_destination_field_scope",
+    "destination-matching/record-scope": "select_destination_record_scope",
+    "destination-matching/rows-to-use/confirm": "confirm_destination_rows",
+    "transfer-destination": "set_transfer_destination",
+    "transfer-destination/company": "select_transfer_destination_company",
+    "transfer-destination/company/choices": "list_transfer_destination_companies",
+    "transfer-load": "execute_transfer_load",
+    "transfer-load/prepare": "prepare_transfer_load",
+    "transfer-load/reconcile": "reconcile_transfer_load",
+    "transfer-load/recover": "recover_transfer_load",
+    "transfer-load/recovery/check": "check_transfer_recovery_key",
+    "transfer-order": "build_transfer_order",
+    "transfer-preflight": "run_transfer_preflight",
+    "transfer-review/approve": "approve_transfer_review",
+    "transfer-review/build": "build_transfer_review",
+}
+
+
+def _workspace_request_action(method: object, template: object) -> str | None:
+    prefix = "/workspaces/{workspace_id}/"
+    if not isinstance(template, str) or not template.startswith(prefix):
+        return None
+    path = template[len(prefix):]
+    if method == "GET" and path == "mapping/field-catalog":
+        return "search_mapping_fields"
+    return _WORKSPACE_SUBMISSIONS.get(path) if method == "POST" else None
+
+
 _SAFE_SERVER_TIMINGS = frozenset(
     {
         "queue_wait",
@@ -482,6 +542,9 @@ class LocalDiagnosticRecorder:
             "duration_ms": round(duration, 3),
             "slow": duration >= self.slow_request_seconds * 1000,
         }
+        action = _workspace_request_action(payload["method"], payload["route_template"])
+        if action is not None:
+            payload["request_action"] = action
         if exception_class is not None:
             payload["exception_class"] = _safe_name(
                 exception_class,
@@ -1434,6 +1497,10 @@ def _sanitize_diagnostic_record(value: Any) -> dict[str, Any] | None:
         safe["route_class"] = _diagnostic_route_class(
             str(value["route_template"])
         )
+    if event == "request_completed":
+        action = _workspace_request_action(safe.get("method"), value.get("route_template"))
+        if action is not None:
+            safe["request_action"] = action
     for field in ("duration_ms",):
         if field in value:
             safe[field] = round(_safe_duration(value[field]), 3)

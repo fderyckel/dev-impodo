@@ -12,6 +12,7 @@ See ``docs/architecture/python-code-map.md`` and
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import hashlib
 import json
@@ -40,6 +41,7 @@ from impodo.adapters.artifacts.mapping_review import (
 )
 from impodo.application.shared.artifacts import ArtifactStoreError
 from impodo.application.shared.secrets import SecretStoreError
+from impodo.application.workspace.access import bind_workspace_access_context
 from impodo.application.workspace.mapping.incoming_dependencies import (
     repair_unambiguous_incoming_dependencies,
 )
@@ -156,6 +158,7 @@ from ..forms import (
 from ..mapping_catalog_runtime import (
     MappingCatalogCapacityError,
     MappingCatalogProjectionCache,
+    MappingCatalogSearch,
     MappingCatalogSearchCoordinator,
 )
 from ..mapping_formula_authoring import (
@@ -819,70 +822,69 @@ def build_mapping_router(context: WebContext) -> APIRouter:
 
         require_session(request)
         actor = request_identity(request, context.identity_resolver).actor
-        _require_mapping_idle(context, workspace_id)
-        search_generation = _mapping_catalog_search_generation(request)
-        queued_at = perf_counter()
+        # Admission attaches its timing to this response when another search holds the turn.
+        queued = Response()
+        queued_at = 0.0
+        search: MappingCatalogSearch | None = None
 
         def render_catalog():
-            queue_wait_ms = (perf_counter() - queued_at) * 1000
+            queue_wait_ms = request.state.workspace_page_queue_wait_ms
+            if queued_at:
+                queue_wait_ms += (perf_counter() - queued_at) * 1000
             response = _render_mapping_field_catalog(
-                request,
-                context,
-                workspace_id,
-                catalog_projection_cache,
+                request, context, workspace_id, catalog_projection_cache,
             )
             _append_server_timing(response, "queue_wait", queue_wait_ms)
             return response
 
-        if search_generation is None:
-            return await run_page_read(render_catalog)
-        editor_id, generation = search_generation
-        catalog_kind = (
-            "relation"
-            if request.query_params.get("catalog") == "relation"
-            else "scalar"
-        )
+        def admit_catalog() -> Response:
+            nonlocal search, queued_at
+            _require_mapping_idle(context, workspace_id)
+            search_generation = _mapping_catalog_search_generation(request)
+            if search_generation is None:
+                return render_catalog()
+            editor_id, generation = search_generation
+            work_key = (workspace_id, actor.identity.issuer, actor.identity.subject_id)
+            kind = "relation" if request.query_params.get("catalog") == "relation" else "scalar"
+            try:
+                search = catalog_searches.register(
+                    (*work_key, editor_id, kind), generation, work_key=work_key,
+                )
+            except MappingCatalogCapacityError:
+                return Response(
+                    "Field search is busy. Wait a moment and try again.",
+                    status_code=503, headers={"Cache-Control": "no-store", "Retry-After": "1"},
+                )
+            if search is None:
+                return _superseded_catalog(generation)
+            if search.ready.done():
+                return render_catalog()
+            queued_at = perf_counter()
+            return queued
 
-        async def render_latest_catalog():
-            return await run_page_read(render_catalog)
+        def render_waiting_search() -> Response:
+            with bind_workspace_access_context(request.state.workspace_access_context):
+                _require_mapping_idle(context, workspace_id)
+                return render_catalog()
 
         try:
-            response = await catalog_searches.run_latest(
-                (
-                    workspace_id,
-                    actor.identity.issuer,
-                    actor.identity.subject_id,
-                    editor_id,
-                    catalog_kind,
-                ),
-                generation,
-                render_latest_catalog,
-                work_key=(
-                    workspace_id,
-                    actor.identity.issuer,
-                    actor.identity.subject_id,
-                ),
-            )
-        except MappingCatalogCapacityError:
-            return Response(
-                "Field search is busy. Wait a moment and try again.",
-                status_code=503,
-                headers={
-                    "Cache-Control": "no-store",
-                    "Retry-After": "1",
-                },
-            )
-        if response is None:
-            return Response(
-                status_code=204,
-                headers={
-                    "Cache-Control": "no-store",
-                    "X-Impodo-Catalog-Generation": str(generation),
-                    "X-Impodo-Catalog-Result": "superseded",
-                },
-            )
-        response.headers["X-Impodo-Catalog-Generation"] = str(generation)
-        response.headers["X-Impodo-Catalog-Result"] = "current"
+            response = await run_workspace_page_read(request, admit_catalog)
+            if response is queued and search is not None:
+                await asyncio.shield(asyncio.wrap_future(search.ready))
+                if catalog_searches.is_current(search):
+                    response = await run_page_read(render_waiting_search)
+                    response.headers["Server-Timing"] = ", ".join(
+                        (response.headers["Server-Timing"], queued.headers["Server-Timing"])
+                    )
+        finally:
+            current = catalog_searches.finish(search) if search is not None else False
+        if search is not None:
+            if not current:
+                superseded = _superseded_catalog(search.generation)
+                superseded.headers["Server-Timing"] = response.headers.get("Server-Timing", "")
+                return superseded
+            response.headers["X-Impodo-Catalog-Generation"] = str(search.generation)
+            response.headers["X-Impodo-Catalog-Result"] = "current"
         return response
 
     @router.post("/workspaces/{workspace_id}/mapping/linked-matching-fields")
@@ -2815,6 +2817,17 @@ def build_mapping_router(context: WebContext) -> APIRouter:
         )
 
     return router
+
+
+def _superseded_catalog(generation: int) -> Response:
+    return Response(
+        status_code=204,
+        headers={
+            "Cache-Control": "no-store",
+            "X-Impodo-Catalog-Generation": str(generation),
+            "X-Impodo-Catalog-Result": "superseded",
+        },
+    )
 
 
 def _mapping_catalog_search_generation(

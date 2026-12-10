@@ -2,6 +2,7 @@
 
 from unittest import TestCase
 from unittest.mock import patch
+from uuid import uuid4
 
 from impodo.adapters.duckdb.request_timing import collect_duckdb_request_timings
 from impodo.domain.workspace.workbench import OdooConnectionMode
@@ -25,6 +26,7 @@ class MappingCatalogCompanyContextTests(TestCase):
                             "readiness_reader",
                             side_effect=AssertionError("Field search contacted Odoo"),
                         ):
+                            editor = str(uuid4())
                             for query, projection in (
                                 ("Payable", "miss"),
                                 ("Receivable", "hit"),
@@ -38,6 +40,7 @@ class MappingCatalogCompanyContextTests(TestCase):
                                         params={
                                             "catalog": "relation",
                                             "relation_query": query,
+                                            **({"editor_id": editor, "generation": "1"} if projection == "hit" else {}),
                                         },
                                     )
                                 self.assertEqual(
@@ -54,8 +57,8 @@ class MappingCatalogCompanyContextTests(TestCase):
                                     response.headers["x-impodo-catalog-projection"],
                                     projection,
                                 )
-                                self.assertLessEqual(timings.connection_count, 6)
-                                self.assertLessEqual(timings.schema_check_count, 4)
+                                self.assertLessEqual(timings.connection_count, 4)
+                                self.assertLessEqual(timings.schema_check_count, 3)
                                 self.assertLessEqual(len(statements), 100)
                                 self.assertEqual(timings.lock_retry_count, 0)
         finally:

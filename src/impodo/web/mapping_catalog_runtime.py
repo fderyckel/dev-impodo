@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Hashable
+from collections.abc import Callable, Hashable
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Lock
 from typing import TypeVar
 
@@ -78,98 +77,81 @@ class MappingCatalogProjectionCache[ResultT]:
 
 @dataclass(slots=True)
 class _EditorSearchState:
-    lock: asyncio.Lock
     latest_generation: int
+    pending: int = 0
+
+
+@dataclass(eq=False, slots=True)
+class MappingCatalogSearch:
+    """One authorized search. Its turn can be awaited without a database owner."""
+
+    editor: _EditorSearchState
+    generation: int
+    work_key: Hashable
+    ready: Future[None] = field(default_factory=Future)
 
 
 class MappingCatalogSearchCoordinator:
-    """Coalesce each editor and serialize projection work per workspace."""
+    """Coalesce authorized editor searches and serialize each workspace queue."""
 
     def __init__(self, *, maximum_editors: int = 256) -> None:
         if maximum_editors < 1:
             raise ValueError("maximum_editors must be positive")
         self.maximum_editors = maximum_editors
+        self._lock = Lock()
         self._states: OrderedDict[Hashable, _EditorSearchState] = OrderedDict()
-        self._work_locks: OrderedDict[Hashable, asyncio.Lock] = OrderedDict()
+        self._queues: dict[Hashable, dict[MappingCatalogSearch, None]] = {}
 
-    async def run_latest(
-        self,
-        key: Hashable,
-        generation: int,
-        operation: Callable[[], Awaitable[ResultT]],
-        *,
-        work_key: Hashable | None = None,
-    ) -> ResultT | None:
-        """Run ``operation`` only while ``generation`` remains authoritative."""
+    def register(
+        self, key: Hashable, generation: int, *, work_key: Hashable,
+    ) -> MappingCatalogSearch | None:
+        """Reserve a turn after access checks. An obsolete request needs no turn."""
 
         if generation < 1:
             raise ValueError("generation must be positive")
-        state = self._state_for(key, generation)
-        if generation < state.latest_generation:
-            return None
-        state.latest_generation = generation
-
-        async with state.lock:
-            if generation != state.latest_generation:
-                return None
-            work_lock = self._work_lock_for(work_key if work_key is not None else key)
-            async with work_lock:
-                if generation != state.latest_generation:
-                    return None
-                result = await operation()
-            if generation != state.latest_generation:
-                return None
-            return result
-
-    def _state_for(
-        self,
-        key: Hashable,
-        generation: int,
-    ) -> _EditorSearchState:
-        state = self._states.get(key)
-        if state is not None:
+        with self._lock:
+            state = self._states.get(key)
+            if state is None:
+                if len(self._states) >= self.maximum_editors:
+                    for editor, candidate in self._states.items():
+                        if candidate.pending == 0:
+                            del self._states[editor]
+                            break
+                    else:
+                        raise MappingCatalogCapacityError("Every catalogue editor slot is active")
+                state = _EditorSearchState(generation)
+                self._states[key] = state
             self._states.move_to_end(key)
-            return state
-        self._discard_idle_editors()
-        if len(self._states) >= self.maximum_editors:
-            raise MappingCatalogCapacityError(
-                "Every mapping catalogue editor slot is active"
-            )
-        state = _EditorSearchState(
-            lock=asyncio.Lock(),
-            latest_generation=generation,
-        )
-        self._states[key] = state
-        return state
+            if generation < state.latest_generation:
+                return None
+            state.latest_generation = generation
+            state.pending += 1
+            search = MappingCatalogSearch(state, generation, work_key)
+            queue = self._queues.setdefault(work_key, {})
+            if not queue:
+                search.ready.set_result(None)
+            queue[search] = None
+            return search
 
-    def _discard_idle_editors(self) -> None:
-        if len(self._states) < self.maximum_editors:
-            return
-        for key, state in tuple(self._states.items()):
-            if not state.lock.locked():
-                del self._states[key]
-                if len(self._states) < self.maximum_editors:
-                    return
-    def _work_lock_for(self, key: Hashable) -> asyncio.Lock:
-        lock = self._work_locks.get(key)
-        if lock is not None:
-            self._work_locks.move_to_end(key)
-            return lock
-        if len(self._work_locks) >= self.maximum_editors:
-            for candidate_key, candidate in tuple(self._work_locks.items()):
-                if not candidate.locked():
-                    del self._work_locks[candidate_key]
-                    break
-            if len(self._work_locks) >= self.maximum_editors:
-                raise MappingCatalogCapacityError(
-                    "Every mapping catalogue workspace slot is active"
-                )
-        lock = asyncio.Lock()
-        self._work_locks[key] = lock
-        return lock
+    def is_current(self, search: MappingCatalogSearch) -> bool:
+        with self._lock:
+            return search.generation == search.editor.latest_generation
+
+    def finish(self, search: MappingCatalogSearch) -> bool:
+        """Release a completed or cancelled turn and report its final authority."""
+
+        with self._lock:
+            queue = self._queues[search.work_key]
+            first = next(iter(queue)) is search
+            del queue[search]
+            search.editor.pending -= 1
+            if not queue:
+                del self._queues[search.work_key]
+            elif first:
+                next(iter(queue)).ready.set_result(None)
+            return search.editor.latest_generation == search.generation
 
     @property
     def editor_count(self) -> int:
-        """Return the currently tracked bounded editor count."""
-
-        return len(self._states)
+        with self._lock:
+            return len(self._states)

@@ -648,6 +648,12 @@ It checks for a requested stop between one-second wait slices. The diagnostic
 `request_wait` stage measures inclusive waiting separately from local journal
 work; it overlaps the parent worker and write or verification stages.
 No database owner remains open during admission waits or remote calls.
+
+For each side of an Odoo write, the local journal reads the affected rows in
+one query and validates their transitions and receipts in submission order.
+One SQL update persists the validated rows of each bounded chunk. All chunks
+on that side commit or roll back together. The in-flight receipt commits before
+dispatch, and the outcome commits after the response.
 The [load pacing tests](../../../tests/integration/odoo/test_load_request_pacing.py)
 cover shared cooldowns, unsent admission, uncertain writes, and read-back.
 The [admission recovery tests](../../../tests/application/workspace/execution/test_request_admission.py)

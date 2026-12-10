@@ -223,7 +223,7 @@ class WorkspaceAccessMiddleware(BaseHTTPMiddleware):
             and (request.url.path in {
                 f"/workspaces/{workspace_id}/{area}"
                 for area in (
-                    "schema", "mapping", "summary", "files", "sources", "overview",
+                    "schema", "mapping", "mapping/field-catalog", "summary", "files", "sources", "overview",
                     "normalization", "load", "load/review", "load/confirm", "load/outcome",
                     "load/fallout.xlsx",
                 )

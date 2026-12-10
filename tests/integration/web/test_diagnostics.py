@@ -369,6 +369,41 @@ class LocalDiagnosticRecorderTests(unittest.TestCase):
         self.assertNotIn("workspace_id", bundled_record)
         self.assertNotIn("odoo_model", bundled_record)
 
+    def test_workspace_actions_are_derived_only_from_registered_templates(self) -> None:
+        prefix = "/workspaces/{workspace_id}/"
+        cases = (
+            ("fields", "GET", prefix + "mapping/field-catalog", "search_mapping_fields"),
+            ("company", "POST", prefix + "mapping/company/choices", "list_mapping_companies"),
+            ("values", "POST", prefix + "mapping/value-choices", "look_up_mapping_values"),
+            ("files", "POST", prefix + "files/{file_id}/remove", "remove_source_file"),
+            ("wrong-method", "GET", prefix + "mapping/save", None),
+            ("unknown", "POST", prefix + "mapping/private-value", None),
+            ("raw-path", "POST", "/workspaces/private-value/files", None),
+        )
+        with _diagnostic_test_directory("impodo-action-diagnostics") as directory:
+            recorder = LocalDiagnosticRecorder(directory)
+            for request_id, method, template, _ in cases:
+                recorder.record_request(
+                    request_id=request_id, method=method, route_template=template,
+                    status_code=422, duration_ms=2500,
+                )
+            recorder.close()
+            log = directory / DIAGNOSTIC_LOG_NAME
+            raw = [json.loads(line) for line in log.read_text().splitlines()]
+            expected = {key: action for key, _, _, action in cases}
+            self.assertEqual({row["request_id"]: row.get("request_action") for row in raw}, expected)
+            # Old logs predate the action field. Imported or corrupted logs may forge it.
+            for row in raw:
+                row["request_action"] = "private-value"
+            log.write_text("\n".join(map(json.dumps, raw)) + "\n", encoding="utf-8")
+            payload = create_diagnostic_bundle(directory, build_contract=PROCESS_BUILD_CONTRACT)
+            with ZipFile(BytesIO(payload)) as archive:
+                general = [json.loads(line) for line in archive.read("diagnostics.jsonl").splitlines()]
+                for rows in (general, json.loads(archive.read("slow-requests.json")),
+                             json.loads(archive.read("recent-failures.json"))):
+                    self.assertEqual({row["request_id"]: row.get("request_action") for row in rows}, expected)
+                    self.assertNotIn("private-value", json.dumps(rows))
+
     def test_bundle_resanitizes_logs_and_contains_only_bounded_support_data(
         self,
     ) -> None:

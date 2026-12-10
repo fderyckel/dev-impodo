@@ -4,6 +4,7 @@ import asyncio
 import json
 import platform
 from contextlib import AsyncExitStack
+from threading import Event, Lock
 from time import perf_counter
 from unittest.mock import patch
 from uuid import uuid4
@@ -14,6 +15,7 @@ import httpx2 as httpx
 from impodo.application.shared.build_contract import PROCESS_BUILD_CONTRACT
 from impodo.web.diagnostics import parse_server_timing
 from impodo.web.mapping_catalog_runtime import MappingCatalogSearchCoordinator
+from impodo.web.routers import mapping as mapping_router
 from tests.integration.web.test_mapping_command_performance import command_entries
 from tests.support.browser_scenarios import POST_HEADERS, ProjectSetupBrowserTestCase
 from tests.support.mapping_catalog import mapped_catalog, peak_memory_bytes
@@ -31,31 +33,35 @@ async def measure(fixture, workspace, dataset, key):
     entered = 0
     projecting = 0
     maximum = 0
-    available = asyncio.Event()
+    available = Event()
     first_holds_gate = asyncio.Event()
-    original = MappingCatalogSearchCoordinator.run_latest
+    lock = Lock()
+    loop = asyncio.get_running_loop()
+    register = MappingCatalogSearchCoordinator.register
+    render = mapping_router._render_mapping_field_catalog
 
-    async def observe(coordinator, identity, generation, operation, *, work_key=None):
+    def observe(coordinator, identity, generation, *, work_key):
         nonlocal entered
-        entered += 1
-        if entered == generation_count:
-            available.set()
+        ticket = register(coordinator, identity, generation, work_key=work_key)
+        with lock:
+            entered += 1
+            if entered == generation_count:
+                available.set()
+        return ticket
 
-        async def project():
-            nonlocal projecting, maximum
+    def project(request, *args):
+        nonlocal projecting, maximum
+        with lock:
             projecting += 1
             maximum = max(maximum, projecting)
-            try:
-                if identity[-2] == ids[0] and generation == 1:
-                    first_holds_gate.set()
-                    await asyncio.wait_for(available.wait(), 10)
-                return await operation()
-            finally:
+        try:
+            if request.query_params.get("editor_id") == ids[0] and request.query_params.get("generation") == "1":
+                loop.call_soon_threadsafe(first_holds_gate.set)
+                assert available.wait(10), "Concurrent field searches did not reach admission"
+            return render(request, *args)
+        finally:
+            with lock:
                 projecting -= 1
-
-        return await original(
-            coordinator, identity, generation, project, work_key=work_key
-        )
 
     async def request(client, name, method, path, expected, **kwargs):
         before = perf_counter()
@@ -147,8 +153,9 @@ async def measure(fixture, workspace, dataset, key):
             clock = tasks.create_task(monitor())
             await asyncio.sleep(0)
             try:
-                with patch.object(
-                    MappingCatalogSearchCoordinator, "run_latest", observe
+                with (
+                    patch.object(MappingCatalogSearchCoordinator, "register", observe),
+                    patch.object(mapping_router, "_render_mapping_field_catalog", project),
                 ):
                     first = tasks.create_task(search(0, 1, 204))
                     await asyncio.wait_for(first_holds_gate.wait(), 10)

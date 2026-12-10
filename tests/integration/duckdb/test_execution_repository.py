@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from tests.support.paths import REPOSITORY_ROOT
+from tests.support.database_probe import count_duckdb_statements
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -375,6 +376,39 @@ class ExecutionRepositoryTests(unittest.TestCase):
                 """
             ).fetchall()
         self.assertEqual(events, [("ODOO_LOAD_STARTED",), ("ODOO_LOAD_FINISHED",)])
+
+    def test_multirow_journal_validates_and_writes_each_batch_in_two_row_statements(self):
+        seed = self._run()
+        run = replace(seed, rows=tuple(
+            replace(seed.rows[0], row_id="sha256:" + f"{i:064x}", source_row=i + 2,
+                    target_model="x_fixture", proposed_external_id=f"example.record_{i}")
+            for i in range(10)
+        ))
+        workspace = self.workspace_state.workspace_id
+        self.repository.start_run(workspace, run, actor=LOCAL_ACTOR)
+        with count_duckdb_statements() as before:
+            started = self._start_batch(run, run.rows, phase="CREATE", batch=0)
+        outcomes = tuple(
+            replace(row, status=ExecutionRowStatus.COMMITTED, odoo_id=i + 1)
+            for i, row in enumerate(started)
+        )
+        self.assertEqual(self.repository.get_run(workspace, run.run_id).rows, started)
+        # A stale receipt in a later chunk rolls back the entire local transaction.
+        with (
+            patch("impodo.adapters.duckdb.execution_repository.MAX_CREATE_BATCH_ROWS", 4),
+            self.assertRaisesRegex(WorkspaceError, "transition is invalid"),
+        ):
+            self.repository.record_outcomes(
+                workspace, run.run_id,
+                (*outcomes[:-1], replace(outcomes[-1], source_row=100)),
+            )
+        self.assertEqual(self.repository.get_run(workspace, run.run_id).rows, started)
+        with count_duckdb_statements() as after:
+            self.repository.record_outcomes(workspace, run.run_id, outcomes)
+        self.assertEqual(self.repository.get_run(workspace, run.run_id).rows, outcomes)
+        for statements in (before, after):
+            self.assertEqual(sum("FROM execution_row" in query for query in statements), 1)
+            self.assertEqual(sum("UPDATE execution_row" in query for query in statements), 1)
 
     def test_hot_write_transitions_validate_full_schema_once(self) -> None:
         run = self._run()

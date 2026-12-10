@@ -2372,8 +2372,18 @@ projection at a time per actor and workspace. This workspace gate prevents
 parallel DuckDB attachment work while a newer generation for the same editor
 can supersede older waiting work. The bounded coordinator retains at most 256
 editor and workspace entries. If every slot is actively serving a different
-editor or workspace, the route returns HTTP 503 with a one-second retry hint
-instead of growing an unbounded queue.
+editor, the route returns HTTP 503 with a one-second retry hint.
+
+An uncontended search checks workspace access, applies the journey policy and
+reads the catalogue on the same worker. When another search holds the turn,
+the waiter releases its database connections, then checks preparation activity
+again before rendering. An obsolete generation skips the catalogue read.
+
+Diagnostic exports label field searches and recognized mapping and workspace
+submissions with a fixed `request_action` derived from the registered route
+and HTTP method. The `mapping_action` still distinguishes Save progress from
+Check matches on the shared submit route. These labels also appear on retained
+slow requests and failures.
 
 `MappingCatalogProjectionCache` stores at most 64 search-neutral projections.
 Its key binds the source-selection hash, schema and governance hashes, physical
